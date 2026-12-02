@@ -1,0 +1,475 @@
+//! AI-OS kernel.
+//!
+//! The firmware loads this single image as `\EFI\BOOT\BOOTX64.EFI`. In the
+//! *firmware phase* (`efi_main`) we collect everything the firmware knows
+//! (framebuffer, ACPI, SMBIOS, memory map, boot-volume config), then leave
+//! the firmware for good and enter the *kernel phase* (`kernel_main`) on our
+//! own stack, GDT, IDT and page tables.
+
+#![no_std]
+#![allow(dead_code, function_casts_as_integer, unused_unsafe)]
+#![no_main]
+#![feature(abi_x86_interrupt)]
+
+extern crate alloc;
+
+mod ai;
+mod arch;
+mod drivers;
+mod gfx;
+mod hw;
+mod mm;
+mod net;
+mod sys;
+mod time;
+mod uefi;
+mod ui;
+
+use alloc::string::String;
+use core::fmt::Write;
+use core::sync::atomic::Ordering;
+use gfx::FbInfo;
+use hw::keyboard;
+use uefi::{memtype, Firmware, MemoryDescriptor};
+
+// ------------------------------------------------------------ boot hand-off
+
+struct BootData {
+    fb: FbInfo,
+    rsdp: Option<u64>,
+    smbios3: Option<u64>,
+    smbios: Option<u64>,
+    vendor: [u8; 64],
+    vendor_len: usize,
+    fw_rev: u32,
+    runtime: *mut uefi::RuntimeServices,
+    map_len: usize,
+    desc_size: usize,
+    config_len: usize,
+    image: (u64, u64),
+    tsc_start: u64,
+}
+
+const MAP_BYTES: usize = 64 * 1024;
+#[repr(C, align(16))]
+struct MapBuf([u8; MAP_BYTES]);
+static mut MEMMAP: MapBuf = MapBuf([0; MAP_BYTES]);
+static mut CONFIG_FILE: [u8; 4096] = [0; 4096];
+static mut BOOT: BootData = BootData {
+    fb: FbInfo { base: 0, size: 0, width: 0, height: 0, stride: 0, rgb: false },
+    rsdp: None,
+    smbios3: None,
+    smbios: None,
+    vendor: [0; 64],
+    vendor_len: 0,
+    fw_rev: 0,
+    runtime: core::ptr::null_mut(),
+    map_len: 0,
+    desc_size: 0,
+    config_len: 0,
+    image: (0, 0),
+    tsc_start: 0,
+};
+
+const KSTACK_BYTES: usize = 1024 * 1024;
+#[repr(C, align(4096))]
+struct KStack([u8; KSTACK_BYTES]);
+static mut KSTACK: KStack = KStack([0; KSTACK_BYTES]);
+
+static mut CRASH_FB: Option<FbInfo> = None;
+
+#[no_mangle]
+pub extern "efiapi" fn efi_main(image: uefi::Handle, st: *mut uefi::SystemTable) -> uefi::Status {
+    let tsc_start = arch::rdtsc();
+    let fw = Firmware { image, st };
+    fw.print("AI-OS: taking over the machine...\n");
+    unsafe {
+        (fw.bs().set_watchdog_timer)(0, 0, 0, core::ptr::null());
+        let b = &mut *(&raw mut BOOT);
+        b.tsc_start = tsc_start;
+
+        let Some(gop) = fw.gop() else {
+            fw.print("AI-OS needs a UEFI graphics framebuffer (GOP). None found.\n");
+            loop {
+                arch::sti_hlt();
+            }
+        };
+        fw.choose_mode(gop);
+        let mode = &*gop.mode;
+        let info = &*mode.info;
+        b.fb = FbInfo {
+            base: mode.fb_base,
+            size: mode.fb_size as u64,
+            width: info.hres,
+            height: info.vres,
+            stride: info.stride,
+            rgb: info.pixel_format == 0,
+        };
+        b.rsdp = fw.config_table(uefi::ACPI2_GUID).or_else(|| fw.config_table(uefi::ACPI1_GUID));
+        b.smbios3 = fw.config_table(uefi::SMBIOS3_GUID);
+        b.smbios = fw.config_table(uefi::SMBIOS_GUID);
+        b.vendor_len = fw.firmware_vendor(&mut b.vendor);
+        b.fw_rev = (*st).firmware_revision;
+        b.runtime = (*st).runtime;
+        b.image = fw.image_range();
+        b.config_len = fw.read_boot_file("\\aios\\config", &mut *(&raw mut CONFIG_FILE)).unwrap_or(0);
+
+        // Exit boot services. The map key changes whenever the firmware
+        // allocates, so retry a few times.
+        let map = &mut (*(&raw mut MEMMAP)).0;
+        let mut ok = false;
+        for _ in 0..8 {
+            let mut size = MAP_BYTES;
+            let mut key = 0usize;
+            let mut dsize = 0usize;
+            let mut dver = 0u32;
+            if (fw.bs().get_memory_map)(&mut size, map.as_mut_ptr(), &mut key, &mut dsize, &mut dver) != uefi::SUCCESS {
+                continue;
+            }
+            b.map_len = size;
+            b.desc_size = dsize;
+            if (fw.bs().exit_boot_services)(image, key) == uefi::SUCCESS {
+                ok = true;
+                break;
+            }
+        }
+        if !ok {
+            fw.print("AI-OS: firmware refused to hand over the machine.\n");
+            loop {
+                arch::sti_hlt();
+            }
+        }
+        // From here on: no firmware boot services. Switch to our own stack.
+        arch::interrupts_disable();
+        let top = (&raw const KSTACK as u64) + KSTACK_BYTES as u64;
+        core::arch::asm!(
+            "mov rsp, {top}",
+            "xor ebp, ebp",
+            "call {main}",
+            "ud2",
+            top = in(reg) top,
+            main = sym kernel_main,
+            options(noreturn)
+        );
+    }
+}
+
+fn memory_map() -> impl Iterator<Item = MemoryDescriptor> {
+    let b = unsafe { &*(&raw const BOOT) };
+    let base = unsafe { (*(&raw const MEMMAP)).0.as_ptr() };
+    let n = b.map_len / b.desc_size.max(1);
+    let ds = b.desc_size;
+    (0..n).map(move |i| unsafe { core::ptr::read_unaligned(base.add(i * ds) as *const MemoryDescriptor) })
+}
+
+extern "sysv64" fn kernel_main() -> ! {
+    let b = unsafe { &*(&raw const BOOT) };
+    unsafe { *(&raw mut CRASH_FB) = Some(b.fb) };
+
+    // CPU tables first: from now on faults are ours to handle.
+    arch::gdt::init();
+    arch::idt::init();
+    arch::pit::disable_pic();
+    let avx = arch::enable_simd();
+    sys::log::init_serial();
+    sys::log::serial_fmt(format_args!("\nAI-OS {} kernel phase\n", env!("CARGO_PKG_VERSION")));
+
+    // --- physical memory: conventional memory first (firmware page tables
+    // and our current state may still live in boot-services memory).
+    let mut stats = mm::MemStats::default();
+    let mut ram: [(u64, u64); 256] = [(0, 0); 256];
+    let mut nram = 0;
+    {
+        let mut phys = mm::regions::PHYS.lock();
+        for d in memory_map() {
+            let start = d.phys;
+            let end = d.phys + d.pages * 4096;
+            match d.ty {
+                memtype::CONVENTIONAL => phys.add(start, end),
+                memtype::RUNTIME_CODE | memtype::RUNTIME_DATA => stats.runtime_services += end - start,
+                memtype::ACPI_RECLAIM | memtype::ACPI_NVS => stats.acpi += end - start,
+                memtype::MMIO => stats.mmio += end - start,
+                _ => {}
+            }
+            if matches!(d.ty, 1..=7 | 9 | 10) {
+                stats.top_of_ram = stats.top_of_ram.max(end);
+                if nram < ram.len() {
+                    // merge adjacent RAM ranges
+                    if nram > 0 && ram[nram - 1].1 == start {
+                        ram[nram - 1].1 = end;
+                    } else {
+                        ram[nram] = (start, end);
+                        nram += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // --- our own page tables (identity map, WB RAM / WC framebuffer / UC MMIO)
+    let huge = arch::cpuid::cpuid(0x8000_0001, 0).edx & (1 << 26) != 0;
+    mm::paging::setup_pat();
+    let pt_bytes = mm::paging::build(&mm::paging::MapPlan {
+        ram: &ram[..nram],
+        fb: (b.fb.base, b.fb.base + b.fb.size),
+        map_top: 64 << 30,
+        huge_1g: huge,
+    });
+
+    // --- now boot-services memory is ours too
+    {
+        let mut phys = mm::regions::PHYS.lock();
+        for d in memory_map() {
+            if d.ty == memtype::BOOT_CODE || d.ty == memtype::BOOT_DATA {
+                phys.add(d.phys, d.phys + d.pages * 4096);
+            }
+        }
+        stats.total_usable = phys.total_bytes;
+    }
+    sys::log::heap_ready();
+
+    // --- clocks
+    time::calibrate();
+    time::mark_boot_at(b.tsc_start);
+    info!("TSC {} MHz", time::tsc_hz() / 1_000_000);
+
+    // --- discovery
+    let cpu = arch::cpuid::detect();
+    info!("CPU: {} ({} {:#x}/{:#x})", cpu.brand, cpu.vendor, cpu.family, cpu.model);
+    let acpi = b.rsdp.and_then(hw::acpi::parse);
+    let mut max_bus = 255u8;
+    if let Some(a) = &acpi {
+        info!("ACPI: {} tables, {} CPUs, {} IOAPICs", a.tables.len(), a.lapic_ids.len(), a.ioapics.len());
+        if let Some(e) = a.ecam.iter().find(|e| e.1 == 0) {
+            hw::pci::set_ecam(e.0);
+            max_bus = e.3;
+        }
+    }
+    let pci = hw::pci::scan(max_bus);
+    info!("PCI: {} functions", pci.len());
+    let smbios = hw::smbios::parse(b.smbios3, b.smbios);
+    if let Some(s) = &smbios {
+        info!("SMBIOS: {} {} / BIOS {} {}", s.manufacturer, s.product, s.bios_vendor, s.bios_version);
+    }
+
+    // --- interrupts
+    arch::apic::init();
+    let bsp = arch::apic::id();
+    let mut kbd = "none";
+    if let Some(a) = &acpi {
+        for io in &a.ioapics {
+            let ioa = arch::apic::IoApic { base: io.1, gsi_base: io.2 };
+            ioa.mask_all();
+        }
+        if keyboard::init_ps2() {
+            let (gsi, level, low) = a.irq_to_gsi(1);
+            if let Some(io) = a.ioapics.iter().find(|i| gsi >= i.2) {
+                let ioa = arch::apic::IoApic { base: io.1, gsi_base: io.2 };
+                ioa.route(gsi, arch::idt::VEC_KEYBOARD, bsp, level, low);
+                kbd = "PS/2 keyboard (i8042)";
+            }
+        }
+    }
+    arch::idt::register(arch::idt::VEC_TIMER, arch::apic::timer_irq);
+    arch::idt::register(arch::idt::VEC_KEYBOARD, keyboard::ps2_irq);
+    arch::apic::start_timer(250);
+    arch::interrupts_enable();
+    info!("LAPIC {} ({} ticks/ms), timer 250 Hz", if arch::apic::is_x2apic() { "x2APIC" } else { "xAPIC" }, arch::apic::TICKS_PER_MS.load(Ordering::Relaxed));
+
+    // --- configuration and wall clock
+    unsafe { *(&raw mut sys::config::RUNTIME) = uefi::Runtime(b.runtime) };
+    if b.config_len > 0 {
+        let raw: &[u8] = unsafe { core::slice::from_raw_parts(&raw const CONFIG_FILE as *const u8, b.config_len) };
+        if let Ok(t) = core::str::from_utf8(raw) {
+            sys::config::load_text(t);
+            info!("config: loaded \\aios\\config from boot volume");
+        }
+    }
+    sys::config::load_nvram();
+    if let Some(t) = sys::config::runtime().time() {
+        time::WALL_AT_BOOT.store(time::unix_from(t.year as i64, t.month as u32, t.day as u32, t.hour as u32, t.minute as u32, t.second as u32), Ordering::Relaxed);
+    }
+
+    let mut firmware = String::new();
+    for &c in &b.vendor[..b.vendor_len] {
+        firmware.push(c as char);
+    }
+    unsafe {
+        hw::install(hw::Machine {
+            cpu,
+            acpi,
+            smbios,
+            pci,
+            mem: stats,
+            fb: b.fb,
+            firmware,
+            firmware_rev: b.fw_rev,
+            tsc_hz: time::tsc_hz(),
+            lapic_ticks_per_ms: arch::apic::TICKS_PER_MS.load(Ordering::Relaxed),
+            x2apic: arch::apic::is_x2apic(),
+            avx_enabled: avx,
+            boot_ms: 0,
+            pagetable_bytes: pt_bytes,
+            image: b.image,
+            keyboard: kbd,
+        });
+    }
+    net::init();
+    sys::telemetry::init();
+    hw::machine_mut().boot_ms = time::uptime_ms();
+    info!("boot complete in {} ms (firmware hand-off to UI)", hw::machine().boot_ms);
+
+    let mut app = ui::App::new(gfx::Screen { info: b.fb });
+    if let Some(cmd) = sys::config::get("autorun") {
+        for c in cmd.split(';') {
+            if let Some(o) = app.submit(c) {
+                handle(&mut app, o);
+            }
+            app.run_pending();
+        }
+    }
+    sys::log::serial_fmt(format_args!("AIOS-READY\n"));
+    run_loop(app)
+}
+
+fn handle(app: &mut ui::App, o: ui::shell::Outcome) {
+    match o {
+        ui::shell::Outcome::Reboot => {
+            info!("reboot requested");
+            app.push(ui::Entry::new(ui::Kind::System, "restarting...", alloc::vec![]));
+            app.render();
+            reboot()
+        }
+        ui::shell::Outcome::Shutdown => {
+            info!("shutdown requested");
+            app.push(ui::Entry::new(ui::Kind::System, "powering off...", alloc::vec![]));
+            app.render();
+            shutdown()
+        }
+        ui::shell::Outcome::Ai(prompt) => {
+            for e in ai::ask(&prompt) {
+                app.push(e);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn run_loop(mut app: ui::App) -> ! {
+    let mut next_sample = 0u64;
+    let mut next_caret = 0u64;
+    loop {
+        while let Some(ev) = keyboard::EVENTS.pop() {
+            if let Some(o) = app.key(ev) {
+                handle(&mut app, o);
+            }
+        }
+        if app.pending.is_some() && !app.dirty {
+            app.run_pending();
+        }
+        net::poll();
+        let now = time::uptime_ms();
+        if now >= next_sample {
+            sys::telemetry::sample();
+            app.dirty = true;
+            next_sample = now + sys::tune::UI_REFRESH_MS.load(Ordering::Relaxed) as u64;
+        }
+        if now >= next_caret {
+            app.tick_caret();
+            next_caret = now + 530;
+        }
+        if app.dirty {
+            app.render();
+            continue;
+        }
+        idle();
+    }
+}
+
+fn idle() {
+    let t0 = arch::rdtsc();
+    match sys::tune::IDLE_MODE.load(Ordering::Relaxed) {
+        1 => unsafe {
+            // Wake on interrupt even with IF=0 (ecx bit 0), then let it run.
+            static WATCH: u64 = 0;
+            arch::interrupts_disable();
+            core::arch::asm!("monitor", in("rax") &WATCH as *const u64 as u64, in("ecx") 0, in("edx") 0, options(nostack));
+            core::arch::asm!("mwait", in("eax") 0u32, in("ecx") 1u32, options(nostack));
+            arch::interrupts_enable();
+        },
+        2 => {
+            let end = t0 + time::tsc_hz() / 2000;
+            while arch::rdtsc() < end {
+                arch::pause();
+            }
+        }
+        _ => arch::sti_hlt(),
+    }
+    sys::telemetry::IDLE_CYCLES.fetch_add(arch::rdtsc() - t0, Ordering::Relaxed);
+}
+
+pub fn reboot() -> ! {
+    // UEFI runtime reset is the most reliable path on real firmware; fall
+    // back to the ACPI reset register, then the 0xCF9 reset control.
+    if !sys::config::runtime().0.is_null() {
+        sys::config::runtime().reset(0);
+    }
+    unsafe {
+        arch::outb(0xcf9, 0x06);
+    }
+    loop {
+        arch::sti_hlt();
+    }
+}
+
+pub fn shutdown() -> ! {
+    if !sys::config::runtime().0.is_null() {
+        sys::config::runtime().reset(2);
+    }
+    // ACPI S5 via PM1a_CNT as a fallback
+    if let Some(a) = &hw::machine().acpi {
+        if let (Some(port), Some((typ, _))) = (a.pm1a_cnt, a.s5) {
+            unsafe { arch::outw(port, ((typ as u16) << 10) | (1 << 13)) };
+        }
+    }
+    loop {
+        arch::sti_hlt();
+    }
+}
+
+// ------------------------------------------------------------ failure path
+
+struct FixedBuf {
+    buf: [u8; 512],
+    len: usize,
+}
+impl Write for FixedBuf {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        for &c in s.as_bytes() {
+            if self.len < self.buf.len() {
+                self.buf[self.len] = c;
+                self.len += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn crash(args: core::fmt::Arguments) -> ! {
+    arch::interrupts_disable();
+    let mut fb = FixedBuf { buf: [0; 512], len: 0 };
+    let _ = fb.write_fmt(args);
+    let msg = core::str::from_utf8(&fb.buf[..fb.len]).unwrap_or("(unprintable)");
+    sys::log::serial_fmt(format_args!("\n*** AI-OS CRASH: {}\n", msg));
+    if let Some(info) = unsafe { *(&raw const CRASH_FB) } {
+        gfx::panic_paint(&info, msg);
+    }
+    loop {
+        unsafe { core::arch::asm!("cli; hlt") };
+    }
+}
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    crash(format_args!("panic: {}", info))
+}

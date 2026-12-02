@@ -1,0 +1,14 @@
+//! Driver registry: which driver (if any) owns each PCI function.
+
+use crate::hw::pci::Device;
+
+pub fn driver_for(d: &Device) -> &'static str {
+    match (d.class, d.subclass, d.prog_if) {
+        (0x03, _, _) => "gop-fb",
+        (0x02, 0x00, _) if crate::net::owns(d) => "e1000e",
+        (0x02, _, _) => "-",
+        (0x06, _, _) => "bridge",
+        (0x0c, 0x03, 0x30) => "-",
+        _ => "-",
+    }
+}

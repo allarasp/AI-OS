@@ -1,0 +1,445 @@
+//! The intent shell: commands, plus a small local intent matcher so plain
+//! language works even when the AI is offline.
+
+use super::{Entry, Kind};
+use crate::sys::{bench, config, model, optimize, telemetry, tune};
+use crate::hw::machine;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
+pub const COMMANDS: &[(&str, &str)] = &[
+    ("help", "what you can do here"),
+    ("status", "live state: load, clocks, temperature, power"),
+    ("hw", "hardware overview (the machine as the OS sees it)"),
+    ("cpu", "processor details, caches, frequency ratios"),
+    ("mem", "memory map, DIMMs, allocator"),
+    ("pci", "every PCI device and its driver"),
+    ("acpi", "firmware tables"),
+    ("bench", "run the built-in benchmark suite"),
+    ("optimize", "measure, experiment, keep what is faster"),
+    ("tune", "list tunables  |  tune <key> <value>"),
+    ("journal", "every change made to the system, and why"),
+    ("model", "the self-model JSON the AI reasons over"),
+    ("ai", "AI status  |  ai <question>"),
+    ("connect", "connect <anthropic-api-key>: link your Claude account"),
+    ("log", "kernel log"),
+    ("clear", "clear the canvas"),
+    ("reboot", "restart the machine"),
+    ("shutdown", "power off"),
+];
+
+pub enum Outcome {
+    Entries(Vec<Entry>),
+    /// Long-running work: show the placeholder now, run on the next frame.
+    Defer(Entry, String),
+    Clear,
+    Reboot,
+    Shutdown,
+    Ai(String),
+}
+
+fn e(kind: Kind, title: &str, lines: Vec<String>) -> Entry {
+    Entry::new(kind, title, lines)
+}
+
+fn mb(b: u64) -> String {
+    if b >= 10 << 30 {
+        format!("{:.1} GB", b as f32 / (1u64 << 30) as f32)
+    } else if b >= 1 << 30 {
+        format!("{:.2} GB", b as f32 / (1u64 << 30) as f32)
+    } else {
+        format!("{} MB", b >> 20)
+    }
+}
+
+/// Map plain language onto a command when it is obviously one.
+fn intent(s: &str) -> Option<&'static str> {
+    let l = s.to_ascii_lowercase();
+    let has = |w: &[&str]| w.iter().any(|x| l.contains(x));
+    if has(&["faster", "optimi", "speed up", "tune the", "improve perf"]) {
+        Some("optimize")
+    } else if has(&["benchmark", "how fast"]) {
+        Some("bench")
+    } else if has(&["temperature", "how hot", "power draw", "watts", "load"]) {
+        Some("status")
+    } else if has(&["memory", " ram", "ram "]) {
+        Some("mem")
+    } else if has(&["processor", "cpu"]) {
+        Some("cpu")
+    } else if has(&["device", "hardware", "what is this machine", "what machine"]) {
+        Some("hw")
+    } else if has(&["restart", "reboot"]) {
+        Some("reboot")
+    } else if has(&["shut down", "shutdown", "power off", "turn off"]) {
+        Some("shutdown")
+    } else {
+        None
+    }
+}
+
+pub fn run(line: &str) -> Outcome {
+    let line = line.trim();
+    let (cmd, rest) = match line.split_once(' ') {
+        Some((c, r)) => (c, r.trim()),
+        None => (line, ""),
+    };
+    let cmd_l = cmd.to_ascii_lowercase();
+    match cmd_l.as_str() {
+        "help" | "?" => {
+            let mut v: Vec<String> = COMMANDS.iter().map(|(c, d)| format!("{:<10} {}", c, d)).collect();
+            v.push(String::new());
+            v.push("Or just type what you want: \"make this faster\", \"how hot is the CPU?\".".to_string());
+            v.push("Keys: PgUp/PgDn scroll, Up/Down history, Tab completes, Ctrl+L clears.".to_string());
+            Outcome::Entries(vec![e(Kind::System, "AI-OS help", v)])
+        }
+        "status" => Outcome::Entries(vec![status()]),
+        "hw" | "hardware" => Outcome::Entries(vec![hw()]),
+        "cpu" => Outcome::Entries(vec![cpu()]),
+        "mem" | "memory" => Outcome::Entries(vec![mem()]),
+        "pci" | "devices" => Outcome::Entries(vec![pci()]),
+        "acpi" => Outcome::Entries(vec![acpi()]),
+        "log" => Outcome::Entries(vec![e(Kind::System, "kernel log", crate::sys::log::tail(40))]),
+        "model" => {
+            let j = model::self_model();
+            let mut lines = vec![format!("{} bytes. This is exactly what the AI receives:", j.len())];
+            lines.extend(pretty(&j).lines().map(String::from));
+            Outcome::Entries(vec![e(Kind::System, "self-model", lines)])
+        }
+        "bench" => Outcome::Defer(e(Kind::System, "benchmark", vec!["running memory, latency and integer benchmarks...".into()]), "!bench".into()),
+        "!bench" => {
+            let r = bench::run();
+            Outcome::Entries(vec![e(
+                Kind::Good,
+                "benchmark",
+                vec![
+                    format!("memcpy bandwidth   {:>7} MB/s", r.copy_mbs),
+                    format!("memory latency     {:>4}.{} ns   (random, > L3)", r.lat_ps / 1000, r.lat_ps % 1000 / 100),
+                    format!("integer throughput {:>7} Mops/s", r.int_mops),
+                    format!("L1 streaming       {:>7} MB/s", r.l1_mbs),
+                    format!("took {} ms", r.took_ms),
+                ],
+            )])
+        }
+        "optimize" | "optimise" => Outcome::Defer(
+            e(Kind::System, "optimizer", vec!["measuring baseline, then running experiments; each one is rolled back unless it wins...".into()]),
+            "!optimize".into(),
+        ),
+        "!optimize" => {
+            let r = optimize::optimize();
+            Outcome::Entries(vec![e(Kind::Good, "optimizer report", r.lines)])
+        }
+        "tune" => {
+            if rest.is_empty() {
+                Outcome::Entries(vec![tunables()])
+            } else {
+                let mut it = rest.split_whitespace();
+                let key = it.next().unwrap_or("");
+                let val = it.next().unwrap_or("");
+                let Some(t) = tune::find(key) else {
+                    return Outcome::Entries(vec![e(Kind::Error, "tune", vec![format!("unknown tunable '{}'. Type 'tune' to list them.", key)])]);
+                };
+                let Some(v) = tune::parse_value(t, val) else {
+                    return Outcome::Entries(vec![e(Kind::Error, "tune", vec![format!("'{}' is not a valid value for {}", val, key)])]);
+                };
+                match tune::apply(t.key, v, "user", "manual") {
+                    Ok(from) => Outcome::Entries(vec![e(
+                        Kind::Good,
+                        "tune",
+                        vec![format!("{}: {} -> {}", t.key, from.map(|f| tune::fmt_value(t, f)).unwrap_or("-".into()), tune::fmt_value(t, v))],
+                    )]),
+                    Err(err) => Outcome::Entries(vec![e(Kind::Error, "tune", vec![err])]),
+                }
+            }
+        }
+        "journal" => {
+            let j = tune::JOURNAL.lock();
+            let mut v: Vec<String> = j
+                .iter()
+                .map(|c| format!("{:>6}.{:01}s  {:<16} {:>5} -> {:<5} by {:<9} {}", c.at_ms / 1000, c.at_ms % 1000 / 100, c.key, c.from.map(|f| format!("{}", f)).unwrap_or("-".into()), c.to, c.by, c.reason))
+                .collect();
+            if v.is_empty() {
+                v.push("no changes yet: the system is running on its boot defaults".into());
+            }
+            Outcome::Entries(vec![e(Kind::System, "change journal", v)])
+        }
+        "connect" => {
+            if rest.is_empty() {
+                return Outcome::Entries(vec![e(
+                    Kind::Ai,
+                    "connect Claude",
+                    vec![
+                        "Usage: connect sk-ant-...".into(),
+                        "Create an API key at console.anthropic.com (Settings -> API keys).".into(),
+                        "The key is stored in this machine's UEFI NVRAM, never on disk.".into(),
+                        "Alternatively put  anthropic_key=sk-ant-...  in \\aios\\config on the boot drive.".into(),
+                    ],
+                )]);
+            }
+            let ok = config::set("anthropic_key", rest);
+            crate::ai::key_changed();
+            Outcome::Entries(vec![e(
+                if ok { Kind::Good } else { Kind::Warn },
+                "connect Claude",
+                vec![
+                    format!("key {} saved{}", crate::ai::mask(rest), if ok { " to NVRAM" } else { " for this session (NVRAM write failed)" }),
+                    crate::ai::status_line(),
+                ],
+            )])
+        }
+        "ai" | "claude" => {
+            if rest.is_empty() {
+                Outcome::Entries(vec![e(Kind::Ai, "AI", crate::ai::describe())])
+            } else {
+                Outcome::Ai(rest.to_string())
+            }
+        }
+        "set" => match rest.split_once('=') {
+            Some((k, v)) => {
+                let ok = config::set(k.trim(), v.trim());
+                Outcome::Entries(vec![e(if ok { Kind::Good } else { Kind::Warn }, "config", vec![format!("{} = {} ({})", k.trim(), v.trim(), if ok { "saved" } else { "not persisted" })])])
+            }
+            None => Outcome::Entries(vec![e(Kind::Error, "config", vec!["usage: set key=value".into()])]),
+        },
+        "clear" | "cls" => Outcome::Clear,
+        "reboot" | "restart" => Outcome::Reboot,
+        "shutdown" | "poweroff" => Outcome::Shutdown,
+        "" => Outcome::Entries(vec![]),
+        _ => {
+            if crate::ai::ready() {
+                return Outcome::Ai(line.to_string());
+            }
+            if let Some(c) = intent(line) {
+                let mut out = run(c);
+                if let Outcome::Entries(ref mut v) = out {
+                    if let Some(first) = v.first_mut() {
+                        first.title = format!("{}  (understood as '{}')", first.title, c);
+                    }
+                }
+                if let Outcome::Defer(ref mut en, _) = out {
+                    en.title = format!("{}  (understood as '{}')", en.title, c);
+                }
+                return out;
+            }
+            Outcome::Entries(vec![e(
+                Kind::Warn,
+                "not understood (yet)",
+                vec![
+                    format!("'{}' isn't a command, and the AI is not connected.", line),
+                    crate::ai::status_line(),
+                    "Type 'help' for commands.".into(),
+                ],
+            )])
+        }
+    }
+}
+
+pub fn status() -> Entry {
+    let s = telemetry::last();
+    let m = machine();
+    let mut v = vec![
+        format!("load          {}%", s.load_pct),
+        format!(
+            "core clock    {}",
+            if s.eff_mhz > 0 { format!("{} MHz (measured, APERF/MPERF)", s.eff_mhz) } else { "not observable (virtualised)".into() }
+        ),
+        format!("temperature   {}", s.temp_c.map(|t| format!("{} °C", t)).unwrap_or("no sensor".into())),
+        format!("package power {}", s.pkg_watts_x10.map(|w| format!("{}.{} W (RAPL)", w / 10, w % 10)).unwrap_or("no sensor".into())),
+        format!("memory        {} used of {}", mb(s.mem_used), mb(m.mem.total_usable)),
+        format!("timer         {} Hz, idle via {}", crate::arch::apic::TICK_HZ.load(core::sync::atomic::Ordering::Relaxed), ["hlt", "mwait", "poll"][tune::IDLE_MODE.load(core::sync::atomic::Ordering::Relaxed) as usize]),
+        format!("frame time    {} us", s.frame_us),
+    ];
+    let up = crate::time::uptime_ms() / 1000;
+    v.push(format!("uptime        {}h {:02}m {:02}s (booted in {} ms)", up / 3600, up / 60 % 60, up % 60, m.boot_ms));
+    e(Kind::System, "status", v)
+}
+
+pub fn hw() -> Entry {
+    let m = machine();
+    let mut v = vec![
+        format!("machine   {}", m.product()),
+        format!("cpu       {} ({} cores)", m.cpu.brand, m.cores()),
+        format!("memory    {} usable", mb(m.mem.total_usable)),
+        format!("display   {}x{} via UEFI GOP framebuffer (write-combining)", m.fb.width, m.fb.height),
+        format!("firmware  {} rev {:#x}", m.firmware, m.firmware_rev),
+        format!("input     {}", m.keyboard),
+    ];
+    if let Some(s) = &m.smbios {
+        v.push(format!("bios      {} {} ({})", s.bios_vendor, s.bios_version, s.bios_date));
+        for d in &s.dimms {
+            v.push(format!("dimm      {}: {} MB {} MT/s {} {}", d.locator, d.size_mb, d.configured_mts.max(d.speed_mts), d.manufacturer, d.part));
+        }
+    }
+    for d in &m.pci {
+        let drv = crate::drivers::driver_for(d);
+        if matches!(d.class, 0x01 | 0x02 | 0x03 | 0x0c) {
+            v.push(format!("{:<9} {} [{}]", short_class(d.class), d.name(), drv));
+        }
+    }
+    if m.is_virtual() {
+        v.push(format!("note      running under a hypervisor ({})", m.cpu.hypervisor.clone().unwrap_or_default()));
+    }
+    e(Kind::System, "hardware", v)
+}
+
+fn short_class(c: u8) -> &'static str {
+    match c {
+        0x01 => "storage",
+        0x02 => "network",
+        0x03 => "display",
+        0x0c => "usb/bus",
+        _ => "device",
+    }
+}
+
+pub fn cpu() -> Entry {
+    let m = machine();
+    let c = &m.cpu;
+    let mut v = vec![
+        format!("{}", c.brand),
+        format!("{} family {:#x} model {:#x} stepping {}", c.vendor, c.family, c.model, c.stepping),
+        format!("{} cores, TSC {} MHz (calibrated), base {} MHz, max {} MHz", m.cores(), m.tsc_hz / 1_000_000, c.base_mhz, c.max_mhz),
+        format!("features: {}", c.features.join(" ")),
+    ];
+    for k in &c.caches {
+        v.push(format!("L{} {:<11} {:>6} KB  {:>2}-way  shared by {}", k.level, k.kind, k.size_kb, k.ways, k.shared_by));
+    }
+    if let Some((min, nt, t)) = tune::ratio_bounds() {
+        v.push(format!("ratios: min {}00 MHz, base {}00 MHz, max turbo {}00 MHz", min, nt, t));
+    }
+    v.push(format!("APIC: {} , LAPIC timer {} kHz", if m.x2apic { "x2APIC" } else { "xAPIC" }, m.lapic_ticks_per_ms));
+    v.push(format!("AVX state {}", if m.avx_enabled { "enabled" } else { "not available" }));
+    e(Kind::System, "processor", v)
+}
+
+pub fn mem() -> Entry {
+    let m = machine();
+    let p = crate::mm::regions::PHYS.lock();
+    let (free, total, ext, largest) = (p.free_bytes, p.total_bytes, p.extents(), p.largest());
+    drop(p);
+    let mut v = vec![
+        format!("usable RAM        {}", mb(total)),
+        format!("free              {}  in {} extents (largest {})", mb(free), ext, mb(largest)),
+        format!("heap live         {}  ({} allocations so far)", mb(crate::mm::heap::ALLOCATED.load(core::sync::atomic::Ordering::Relaxed)), crate::mm::heap::ALLOCS.load(core::sync::atomic::Ordering::Relaxed)),
+        format!("firmware runtime  {}", mb(m.mem.runtime_services)),
+        format!("ACPI              {}", mb(m.mem.acpi)),
+        format!("top of RAM        {:#x}", m.mem.top_of_ram),
+        format!("page tables       {} KB (identity map, 2M/1G pages)", m.pagetable_bytes / 1024),
+        format!("kernel image      {} KB at {:#x}", m.image.1 / 1024, m.image.0),
+    ];
+    if let Some(s) = &m.smbios {
+        for d in &s.dimms {
+            v.push(format!("{}: {} MB @ {} MT/s  {}", d.locator, d.size_mb, d.configured_mts.max(d.speed_mts), d.part));
+        }
+    }
+    e(Kind::System, "memory", v)
+}
+
+pub fn pci() -> Entry {
+    let m = machine();
+    let v = m
+        .pci
+        .iter()
+        .map(|d| format!("{:02x}:{:02x}.{}  {:04x}:{:04x}  {:<34} {}", d.bus, d.dev, d.func, d.vendor, d.device, d.name(), crate::drivers::driver_for(d)))
+        .collect();
+    e(Kind::System, &format!("{} PCI devices", m.pci.len()), v)
+}
+
+pub fn acpi() -> Entry {
+    let m = machine();
+    let Some(a) = &m.acpi else {
+        return e(Kind::Warn, "ACPI", vec!["no ACPI tables found".into()]);
+    };
+    let mut v = vec![
+        format!("OEM {} rev {}", a.oem, a.revision),
+        format!("tables: {}", a.tables.iter().map(|t| t.0.as_str()).collect::<Vec<_>>().join(" ")),
+        format!("CPUs (LAPIC ids): {:?}", a.lapic_ids),
+        format!("IOAPICs: {}", a.ioapics.iter().map(|i| format!("#{} @{:#x} gsi {}", i.0, i.1, i.2)).collect::<Vec<_>>().join(", ")),
+        format!("PCIe ECAM: {}", a.ecam.iter().map(|e| format!("{:#x} bus {}-{}", e.0, e.2, e.3)).collect::<Vec<_>>().join(", ")),
+        format!("HPET {}  PM timer {}  8042 {}  S5 {:?}", a.hpet.map(|h| format!("{:#x}", h)).unwrap_or("-".into()), a.pm_timer_port.map(|p| format!("{:#x}", p)).unwrap_or("-".into()), a.has_8042, a.s5),
+    ];
+    if let Some(r) = a.reset_reg {
+        v.push(format!("reset register: space {} addr {:#x} value {:#x}", r.0, r.1, r.2));
+    }
+    e(Kind::System, "ACPI", v)
+}
+
+pub fn tunables() -> Entry {
+    let mut v = Vec::new();
+    for t in tune::TUNABLES {
+        let cur = (t.get)();
+        let range = if t.choices.is_empty() { format!("{}..{}", t.min, t.max) } else { t.choices.join("|") };
+        let risk = match t.risk {
+            tune::Risk::Safe => "",
+            tune::Risk::Hardware => " [hw]",
+            tune::Risk::OneWay => " [one-way]",
+        };
+        v.push(format!("{:<17} {:<7} {:<14} {}{}", t.key, cur.map(|c| tune::fmt_value(t, c)).unwrap_or("n/a".into()), range, t.desc, risk));
+    }
+    v.push(String::new());
+    v.push("set with: tune <key> <value>    (every change is journaled; see 'journal')".into());
+    e(Kind::System, "tunables", v)
+}
+
+/// Indent JSON for display (does not validate). Objects and arrays of
+/// objects are broken over lines; flat arrays stay on one line.
+pub fn pretty(j: &str) -> String {
+    let b: Vec<char> = j.chars().collect();
+    let mut o = String::with_capacity(j.len() * 2);
+    // stack of (is_object, breaks_lines)
+    let mut st: Vec<(bool, bool)> = Vec::new();
+    let mut in_str = false;
+    let mut esc = false;
+    let nl = |o: &mut String, d: usize| {
+        o.push('\n');
+        for _ in 0..d {
+            o.push_str("  ");
+        }
+    };
+    for i in 0..b.len() {
+        let c = b[i];
+        if in_str {
+            o.push(c);
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_str = true;
+                o.push(c);
+            }
+            '{' | '[' => {
+                o.push(c);
+                let brk = c == '{' || matches!(b.get(i + 1), Some('{') | Some('['));
+                st.push((c == '{', brk));
+                if brk {
+                    nl(&mut o, st.len());
+                }
+            }
+            '}' | ']' => {
+                let (_, brk) = st.pop().unwrap_or((false, false));
+                if brk {
+                    nl(&mut o, st.len());
+                }
+                o.push(c);
+            }
+            ',' => {
+                o.push(',');
+                match st.last() {
+                    Some(&(_, true)) => nl(&mut o, st.len()),
+                    _ => o.push(' '),
+                }
+            }
+            ':' => o.push_str(": "),
+            c => o.push(c),
+        }
+    }
+    o
+}

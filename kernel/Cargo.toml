@@ -1,0 +1,26 @@
+[package]
+name = "aios-kernel"
+version = "0.1.0"
+edition = "2021"
+description = "AI-OS: an AI-native operating system kernel"
+license = "MIT"
+
+[[bin]]
+name = "aios"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+noto-sans-mono-bitmap = { version = "0.4", default-features = false, features = ["regular", "bold", "size_16", "size_20", "size_24", "size_32", "unicode_ranges_all"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
