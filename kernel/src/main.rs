@@ -372,6 +372,7 @@ fn handle(app: &mut ui::App, o: ui::shell::Outcome) {
 }
 
 fn run_loop(mut app: ui::App) -> ! {
+    let mut live_seen = 0u64;
     let mut next_sample = 0u64;
     let mut next_caret = 0u64;
     loop {
@@ -387,6 +388,12 @@ fn run_loop(mut app: ui::App) -> ! {
         net::poll();
         if sys::task::poll_all() {
             net::poll();
+        }
+        let lv = ai::live_version();
+        if lv != live_seen {
+            live_seen = lv;
+            app.live = ai::live();
+            app.dirty = true;
         }
         {
             let mut out = ai::OUTBOX.lock();

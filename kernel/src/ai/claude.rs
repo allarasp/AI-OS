@@ -153,7 +153,7 @@ pub async fn converse(prompt: String) {
         let body = {
             let h = HISTORY.lock();
             format!(
-                "{{\"model\":{},\"max_tokens\":16000,\"output_config\":{{\"effort\":{}}},\"fallbacks\":\"default\",\"system\":{},\"tools\":{},\"messages\":[{}]}}",
+                "{{\"model\":{},\"max_tokens\":32000,\"stream\":true,\"output_config\":{{\"effort\":{}}},\"fallbacks\":\"default\",\"system\":{},\"tools\":{},\"messages\":[{}]}}",
                 esc(&model),
                 esc(&effort),
                 esc(SYSTEM),
@@ -163,10 +163,23 @@ pub async fn converse(prompt: String) {
         };
         let t0 = crate::time::uptime_ms();
         let hdrs = [("x-api-key", key.as_str()), ("anthropic-version", "2026-10-21"), ("anthropic-beta", "server-side-fallback-2026-07-01"), ("content-type", "application/json")];
-        let resp = match test_endpoint() {
-            Some((h, port)) => crate::net::https::request_plain("POST", &h, port, "/v1/messages", &hdrs, body.as_bytes(), |_| {}).await,
-            None => crate::net::https::request("POST", HOST, "/v1/messages", &hdrs, body.as_bytes(), |_| {}).await,
+        let mut acc = super::sse::Acc::default();
+        let mut on_chunk = |b: &[u8]| {
+            let was_thinking = acc.thinking();
+            if acc.feed(b) || acc.thinking() != was_thinking {
+                let t = acc.text();
+                let lines: Vec<String> = if t.is_empty() { vec![String::from("...")] } else { t.lines().map(strip_md).collect() };
+                super::set_live(Some(Entry::new(Kind::Ai, "Claude", lines)));
+                if !t.is_empty() {
+                    super::set_activity("writing");
+                }
+            }
         };
+        let resp = match test_endpoint() {
+            Some((h, port)) => crate::net::https::request_plain("POST", &h, port, "/v1/messages", &hdrs, body.as_bytes(), &mut on_chunk).await,
+            None => crate::net::https::request("POST", HOST, "/v1/messages", &hdrs, body.as_bytes(), &mut on_chunk).await,
+        };
+        super::set_live(None);
         let resp = match resp {
             Ok(r) => r,
             Err(e) => {
@@ -175,12 +188,13 @@ pub async fn converse(prompt: String) {
                 return post(Entry::new(Kind::Error, "AI request failed", vec![e]));
             }
         };
-        let text = resp.text();
+        let streamed = resp.status == 200 && resp.header("content-type").map(|c| c.contains("event-stream")).unwrap_or(false);
+        let text = if streamed { acc.to_json() } else { resp.text() };
         let Ok(doc) = json::parse(&text) else {
             super::set_activity("");
             return post(Entry::new(Kind::Error, "AI: unreadable response", vec![format!("HTTP {}", resp.status), text.chars().take(400).collect()]));
         };
-        if resp.status != 200 {
+        if resp.status != 200 || doc.get("type").and_then(|n| n.str()) == Some("error") {
             HISTORY.lock().truncate(base_len);
             super::set_activity("");
             let msg = doc.path("error.message").and_then(|n| n.str()).unwrap_or("unknown error").to_string();
@@ -191,6 +205,7 @@ pub async fn converse(prompt: String) {
                 529 | 503 => "The API is overloaded; try again shortly.",
                 _ => "",
             };
+            let kind = if kind == "overloaded_error" && resp.status == 200 { String::from("overloaded_error (mid-stream)") } else { kind };
             let mut lines = vec![format!("HTTP {} {}: {}", resp.status, kind, msg)];
             if !hint.is_empty() {
                 lines.push(hint.into());

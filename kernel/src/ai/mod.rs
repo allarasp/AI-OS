@@ -26,6 +26,7 @@ pub fn mask(k: &str) -> String {
 }
 
 pub mod claude;
+pub mod sse;
 
 pub fn key_changed() {
     claude::reset();
@@ -37,6 +38,23 @@ static ACTIVITY: crate::sys::sync::IrqLock<String> = crate::sys::sync::IrqLock::
 
 pub fn set_activity(s: &str) {
     *ACTIVITY.lock() = String::from(s);
+}
+
+static LIVE: crate::sys::sync::IrqLock<(u64, Option<crate::ui::Entry>)> = crate::sys::sync::IrqLock::new((0, None));
+
+/// The card currently being streamed (None when idle).
+pub fn set_live(e: Option<crate::ui::Entry>) {
+    let mut g = LIVE.lock();
+    g.0 += 1;
+    g.1 = e;
+}
+
+pub fn live_version() -> u64 {
+    LIVE.lock().0
+}
+
+pub fn live() -> Option<crate::ui::Entry> {
+    LIVE.lock().1.clone()
 }
 
 pub fn activity() -> String {

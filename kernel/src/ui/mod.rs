@@ -74,6 +74,7 @@ pub struct App {
     canvas: Canvas,
     screen: Screen,
     side_w: i32,
+    pub live: Option<Entry>,
 }
 
 impl App {
@@ -94,6 +95,7 @@ impl App {
             canvas: Canvas::new(w, h),
             screen,
             side_w,
+            live: None,
         };
         a.welcome();
         a
@@ -327,7 +329,7 @@ impl App {
             last: bool,
         }
         let mut lines: Vec<L> = Vec::new();
-        for e in &self.entries {
+        for e in self.entries.iter().chain(self.live.iter()) {
             let start = lines.len();
             lines.push(L { text: &e.title, kind: e.kind, title: true, first: true, last: false });
             for l in &e.lines {
@@ -351,7 +353,7 @@ impl App {
         }
         // each card: 10px top pad, lines, 10px bottom pad, 10px gap
         let visible = (h - PAD) / LH;
-        let max_scroll = (lines.len() as i32 + self.entries.len() as i32 * 2 - visible).max(0);
+        let max_scroll = (lines.len() as i32 + (self.entries.len() + self.live.is_some() as usize) as i32 * 2 - visible).max(0);
         if self.scroll > max_scroll {
             self.scroll = max_scroll;
         }

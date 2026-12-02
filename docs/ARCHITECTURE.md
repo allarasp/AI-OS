@@ -59,12 +59,42 @@ sandboxed interpreter/VM, not in hardware rings.
 
 ## Execution model
 
-One event loop on the bootstrap CPU: input events from IRQ handlers are queued
-in lock-free rings, the loop drains them, samples telemetry, renders when
-dirty, and otherwise idles (`hlt`, `mwait` or polling: a tunable). Long work
-(benchmarks, optimizer) is deferred one frame so the UI shows progress first.
-SMP will add per-core run loops with work stealing; the APs currently sit
-parked by the firmware.
+One event loop on the bootstrap CPU: input events (PS/2 IRQ, polled xHCI
+event ring) are queued in lock-free rings; the loop drains them, polls the
+network stack, polls async tasks, samples telemetry, renders when dirty, and
+otherwise idles (`hlt`, `mwait` or polling: a tunable).
+
+* **Async tasks** (`sys::task`): network work (TLS sessions, Claude
+  conversations, `fetch`) are plain `async fn`s polled by the loop; leaf
+  futures are socket readiness checks, so no wakers are needed.
+* **Application processors** (`arch::smp`) come up through a real-mode →
+  long-mode trampoline at 0x8000, share the GDT/IDT/page tables, and park in
+  a job loop (`run_on_all`), sleeping in `mwait`/`hlt` until an IPI. Today they
+  run parallel benchmarks; they are the substrate for offloading work from
+  the UI core.
+
+## Network and AI path
+
+```
+Claude ⇄ TLS 1.3 (embedded-tls, pinned GTS Root R4 / ISRG Root X2)
+       ⇄ HTTP/1.1 (chunked) ⇄ smoltcp TCP/DHCP/DNS ⇄ e1000e/I219 driver (polled)
+```
+
+`ai::claude::converse` runs the agent loop: the first user turn carries the
+self-model, requests stream over SSE (`ai::sse` rebuilds the full message so
+thinking blocks and tool inputs are echoed back unchanged), tool calls are
+executed against the kernel's bounded APIs, and the history is append-only.
+`ai_endpoint=http://<private-ip>:port` redirects to a local mock for testing
+(`tools/test_ai.sh`).
+
+## Installer
+
+`installer.rs` runs in the firmware phase, so it uses the firmware's own
+NVMe/SATA, FAT and keyboard drivers. It either copies the image into an
+existing EFI system partition and adds a UEFI boot entry (non-destructive),
+or writes a fresh GPT with a 512 MiB FAT32 ESP (formatted by AI-OS itself)
+after the user types `ERASE`. `tools/test_install.py` runs both paths
+against an emulated NVMe disk.
 
 ## The self-model
 
@@ -101,18 +131,25 @@ Current knobs: `ui.refresh_ms`, `sched.tick_hz`, `cpu.idle`,
 * i5-7500: 4C/4T Kaby Lake, 3.4 GHz base / 3.8 GHz turbo, AVX2, HWP (Speed
   Shift), RAPL energy counters, digital thermal sensor. All exposed live.
 * Q270 PCH: xHCI USB 3.0, AHCI SATA, Intel I219-LM gigabit Ethernet.
-* No PS/2 ports: keyboards are USB. Until the native xHCI driver lands, AI-OS
-  relies on the firmware's legacy USB emulation (enable "Legacy USB support").
-* Storage: M.2 NVMe and/or 2.5" SATA. The installer will copy the single
-  image to the SSD's EFI system partition and add a UEFI boot entry.
+* No PS/2 ports: keyboards are USB, handled by AI-OS's own xHCI driver
+  (Intel's controller uses 64-byte contexts and needs a BIOS ownership
+  handoff and scratchpad buffers, all implemented). Keyboards behind an
+  external hub are not supported yet.
+* The 8254 PIT may be clock-gated by firmware; AI-OS calibrates against the
+  ACPI PM timer instead.
+* Storage: M.2 NVMe and/or 2.5" SATA, both handled by the firmware-phase
+  installer.
 
 ## Roadmap
 
-1. Network: Intel e1000e/I219-LM driver → smoltcp TCP/IP → DHCP/DNS.
-2. TLS 1.3 + HTTP/1.1 → Anthropic Messages API with tool use: the AI calls
-   `get_self_model`, `run_benchmark`, `set_tunable`, `run_experiment`.
-3. Native xHCI + USB HID keyboard/mouse.
-4. SMP: per-core event loops; benchmarks and AI work off the UI core.
-5. NVMe/AHCI + installer to SSD.
-6. AI-generated tools: small sandboxed programs Claude writes on request,
+Done: network + TLS + Claude agent loop with streaming; native xHCI keyboard;
+SMP; installer; PM-timer clock calibration.
+
+1. Validation on the physical EliteDesk 800 G3 Mini (I219-LM PHY/ULP quirks,
+   Intel xHCI, Speed Shift and RAPL telemetry on real silicon).
+2. USB hubs and mice; xHCI and NIC interrupts (MSI) instead of polling.
+3. Native NVMe driver + an AI-OS data partition (persistent journal, logs,
+   conversation memory).
+4. Move network/AI work onto an application processor.
+5. AI-generated tools: small sandboxed programs Claude writes on request,
    verified and run by the OS.

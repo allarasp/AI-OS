@@ -9,6 +9,7 @@ sends: headers, model, tools, role alternation, and that assistant content
 """
 import argparse
 import json
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 THINK = {"type": "thinking", "thinking": "", "signature": "sig-ABC123+/=="}
@@ -72,14 +73,42 @@ class H(BaseHTTPRequestHandler):
             if "ok:" not in res:
                 problems.append(f"set_tunable did not succeed: {res}")
             out = reply([THINK, {"type": "text", "text": "Done. **Timer** lowered to 100 Hz:\n- 60% fewer wakeups\n- input stays instant"}], "end_turn")
-        data = json.dumps(out).encode()
+        if not req.get("stream"):
+            problems.append("request was not streaming")
         self.send_response(200)
-        self.send_header("content-type", "application/json")
+        self.send_header("content-type", "text/event-stream")
         self.send_header("transfer-encoding", "chunked")
         self.end_headers()
-        # send in two chunks to exercise the chunked decoder
-        for part in (data[:50], data[50:]):
-            self.wfile.write(b"%x\r\n" % len(part) + part + b"\r\n")
+
+        def send(obj):
+            data = f"event: {obj['type']}\ndata: {json.dumps(obj)}\n\n".encode()
+            # split each event across two chunks to exercise reassembly
+            for part in (data[:7], data[7:]):
+                self.wfile.write(b"%x\r\n" % len(part) + part + b"\r\n")
+            self.wfile.flush()
+
+        msg = dict(out, content=[], stop_reason=None)
+        send({"type": "message_start", "message": msg})
+        for i, blk in enumerate(out["content"]):
+            if blk["type"] == "thinking":
+                send({"type": "content_block_start", "index": i, "content_block": {"type": "thinking", "thinking": "", "signature": ""}})
+                sig = blk["signature"]
+                send({"type": "content_block_delta", "index": i, "delta": {"type": "signature_delta", "signature": sig[:5]}})
+                send({"type": "content_block_delta", "index": i, "delta": {"type": "signature_delta", "signature": sig[5:]}})
+            elif blk["type"] == "text":
+                send({"type": "content_block_start", "index": i, "content_block": {"type": "text", "text": ""}})
+                t = blk["text"]
+                for k in range(0, len(t), 12):
+                    send({"type": "content_block_delta", "index": i, "delta": {"type": "text_delta", "text": t[k:k + 12]}})
+                    time.sleep(0.05)
+            elif blk["type"] == "tool_use":
+                send({"type": "content_block_start", "index": i, "content_block": {"type": "tool_use", "id": blk["id"], "name": blk["name"], "input": {}}})
+                js = json.dumps(blk["input"])
+                for k in range(0, len(js), 9):
+                    send({"type": "content_block_delta", "index": i, "delta": {"type": "input_json_delta", "partial_json": js[k:k + 9]}})
+            send({"type": "content_block_stop", "index": i})
+        send({"type": "message_delta", "delta": {"stop_reason": out["stop_reason"], "stop_details": None}, "usage": {"output_tokens": 42}})
+        send({"type": "message_stop"})
         self.wfile.write(b"0\r\n\r\n")
         with open(self.server.report, "w") as f:
             json.dump({"rounds": len(log), "problems": problems, "log": log}, f, indent=1)
