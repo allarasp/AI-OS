@@ -86,7 +86,7 @@ class Vm:
             "-vga", "std", "-monitor", f"unix:{self.sock},server,nowait", "-no-reboot",
         ]
         if nic:
-            cmd += ["-netdev", "user,id=n0", "-device", f"{nic},netdev=n0"]
+            cmd += ["-netdev", "user,id=n0" + os.environ.get("AIOS_NETDEV_EXTRA", ""), "-device", f"{nic},netdev=n0"]
         cmd += extra
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         for _ in range(100):

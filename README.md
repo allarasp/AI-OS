@@ -60,15 +60,21 @@ Requirements: Rust nightly (`rust-toolchain.toml` pins it), `mtools`, `xorriso`,
 3. Boot from the stick (F9 boot menu). Press **I** within 5 seconds to install
    to the internal SSD (alongside Windows, or erase the disk), or let it start
    from the stick.
-4. Optionally, before booting, put `anthropic_key=sk-ant-...` into
-   `\aios\config` on the stick's EFI partition, or run `connect sk-ant-...` once
-   in AI-OS (stored in NVRAM).
+4. Link Claude: type `connect`. AI-OS shows an address and a 6-digit code;
+   open the address on a phone or PC on the same network, enter the code and
+   paste an API key from console.anthropic.com. The key is stored in NVRAM.
+   (Or type `connect sk-ant-...`, or put `anthropic_key=sk-ant-...` in
+   `\aios\config` on the EFI partition.) Claude.ai / Claude Code subscription
+   logins are not available to third-party systems, so an API key is needed.
+
+If the network stays at "waiting for DHCP", run `net`: the traffic, errors and
+register lines show whether frames are being sent and received.
 
 ## Commands
 
 `help` · `status` · `hw` · `cpu` · `mem` · `pci` · `acpi` · `bench` ·
 `optimize` · `tune [key value]` · `journal` · `model` · `ai [question]` ·
-`connect <key>` · `net` · `fetch <host> [path]` · `log` · `clear` · `reboot` · `shutdown`
+`connect [key]` · `net` · `fetch <host> [path]` · `log` · `clear` · `reboot` · `shutdown`
 
 Plain language works too ("make this faster", "how hot is the CPU?"). Without
 the AI it is matched locally; with Claude connected it goes to the model.

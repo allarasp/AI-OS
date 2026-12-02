@@ -27,7 +27,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("usb", "USB controllers and devices"),
     ("cpus", "per-core status (SMP)"),
     ("fetch", "fetch <host> [path]: HTTPS GET with verified TLS"),
-    ("connect", "connect <anthropic-api-key>: link your Claude account"),
+    ("connect", "link Claude: opens a pairing page for your phone, or connect <api-key>"),
     ("log", "kernel log"),
     ("clear", "clear the canvas"),
     ("reboot", "restart the machine"),
@@ -110,9 +110,16 @@ pub fn run(line: &str) -> Outcome {
             v
         })]),
         "fetch" => {
+            // accepts "host [path]" or a full "https://host/path" URL
             let mut it = rest.split_whitespace();
-            let host = String::from(it.next().unwrap_or("api.anthropic.com"));
-            let path = String::from(it.next().unwrap_or("/"));
+            let first = it.next().unwrap_or("api.anthropic.com");
+            let first = first.strip_prefix("https://").or_else(|| first.strip_prefix("http://")).unwrap_or(first);
+            let (h, p) = match first.find('/') {
+                Some(i) => (&first[..i], &first[i..]),
+                None => (first, "/"),
+            };
+            let host = String::from(h);
+            let path = String::from(it.next().unwrap_or(p));
             if !crate::net::is_up() {
                 return Outcome::Entries(vec![e(Kind::Warn, "fetch", vec![crate::net::status()])]);
             }
@@ -220,10 +227,15 @@ pub fn run(line: &str) -> Outcome {
         }
         "connect" => {
             if rest.is_empty() {
+                if let Some(lines) = crate::net::pair::start() {
+                    return Outcome::Entries(vec![e(Kind::Ai, "connect Claude", lines)]);
+                }
                 return Outcome::Entries(vec![e(
                     Kind::Ai,
                     "connect Claude",
                     vec![
+                        format!("network: {}", crate::net::status()),
+                        "Once the network is up, 'connect' opens a pairing page you can use from your phone.".into(),
                         "Usage: connect sk-ant-...".into(),
                         "Create an API key at console.anthropic.com (Settings -> API keys).".into(),
                         "The key is stored in this machine's UEFI NVRAM, never on disk.".into(),

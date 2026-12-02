@@ -22,7 +22,7 @@ pub fn mask(k: &str) -> String {
     if k.len() <= 12 {
         return String::from("****");
     }
-    format!("{}…{}", &k[..7], &k[k.len() - 4..])
+    format!("{}...{}", &k[..7], &k[k.len() - 4..])
 }
 
 pub mod claude;
@@ -73,7 +73,7 @@ pub fn status_line() -> String {
     match (key().is_some(), net_up()) {
         (true, true) => String::from("Claude is connected: anything that isn't a command goes to the AI."),
         (true, false) => format!("Claude key present; waiting for network ({}).", crate::net::status()),
-        (false, _) => String::from("Claude is not connected yet. Run 'connect <api-key>' to link your account."),
+        (false, _) => String::from("Claude is not connected yet. Type 'connect' to link it from your phone, or 'connect sk-ant-...'."),
     }
 }
 

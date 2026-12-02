@@ -6,6 +6,7 @@
 
 pub mod e1000e;
 pub mod https;
+pub mod pair;
 pub mod tcp;
 
 use crate::sys::sync::IrqLock;
@@ -141,7 +142,7 @@ fn status_inner() -> String {
         Some(n) if !n.nic.link_up() => format!("{}: cable unplugged / no link", n.nic.model),
         Some(n) => match n.ip {
             Some(ip) => format!("{} {} Mbit/s, {} via {}", n.nic.model, n.nic.speed_mbps(), ip, n.gateway.map(|g| format!("{}", g)).unwrap_or("-".into())),
-            None => format!("{} link up, waiting for DHCP", n.nic.model),
+            None => format!("{} link up, waiting for DHCP (sent {}, received {} packets)", n.nic.model, n.nic.tx_packets, n.nic.rx_packets),
         },
     }
 }
@@ -158,6 +159,8 @@ pub fn describe() -> Vec<String> {
         format!("gateway   {}", n.gateway.map(|i| format!("{}", i)).unwrap_or("-".into())),
         format!("dns       {}", n.dns_servers.iter().map(|d| format!("{}", d)).collect::<Vec<_>>().join(", ")),
         format!("traffic   rx {} pkts / {} KB, tx {} pkts / {} KB", n.nic.rx_packets, n.nic.rx_bytes / 1024, n.nic.tx_packets, n.nic.tx_bytes / 1024),
+        format!("errors    rx {}{}", n.nic.rx_errors, if n.nic.promisc { "  (promiscuous fallback on)" } else { "" }),
+        format!("regs      {}", n.nic.regs()),
         format!("mgmt      {}", if n.nic.pch { if n.nic.me_present() { "PCH LAN, Intel ME firmware present" } else { "PCH LAN" } } else { "discrete MAC" }),
     ]
 }
@@ -179,6 +182,13 @@ pub fn poll() {
         } else {
             i += 1;
         }
+    }
+    // No lease after 15 s with the link up: open the receive filter in case
+    // the firmware left it in a state that drops our unicast DHCP offers.
+    if n.ip.is_none() && !n.nic.promisc && ms > 15_000 && n.nic.link_up() {
+        n.nic.set_promisc(true);
+        crate::warn!("net: no DHCP lease after 15 s (rx {} tx {} pkts); receive filter opened", n.nic.rx_packets, n.nic.tx_packets);
+        crate::info!("net: {}", n.nic.regs());
     }
     let ev = match n.sockets.get_mut::<dhcpv4::Socket>(n.dhcp).poll() {
         Some(dhcpv4::Event::Configured(c)) => Some(Some((c.address, c.router, c.dns_servers.iter().cloned().collect::<Vec<_>>()))),
@@ -214,6 +224,7 @@ pub fn poll() {
             UP.store(true, Ordering::Relaxed);
             crate::info!("net: DHCP {} gw {:?} dns {:?}", c.address, c.router, n.dns_servers);
         }
+        Some(None) if n.ip.is_none() => {} // initial reset, nothing to undo
         Some(None) => {
             n.iface.update_ip_addrs(|a| a.clear());
             n.iface.routes_mut().remove_default_ipv4_route();

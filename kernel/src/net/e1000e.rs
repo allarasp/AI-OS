@@ -16,16 +16,21 @@ const IMC: u32 = 0x00d8;
 const RCTL: u32 = 0x0100;
 const TCTL: u32 = 0x0400;
 const TIPG: u32 = 0x0410;
+const IOSFPC: u32 = 0x0f28;
 const RDBAL: u32 = 0x2800;
 const RDBAH: u32 = 0x2804;
 const RDLEN: u32 = 0x2808;
 const RDH: u32 = 0x2810;
 const RDT: u32 = 0x2818;
+const RXDCTL: u32 = 0x2828;
 const TDBAL: u32 = 0x3800;
 const TDBAH: u32 = 0x3804;
 const TDLEN: u32 = 0x3808;
 const TDH: u32 = 0x3810;
 const TDT: u32 = 0x3818;
+const TXDCTL: u32 = 0x3828;
+const TARC0: u32 = 0x3840;
+const RFCTL: u32 = 0x5008;
 const MTA: u32 = 0x5200;
 const RAL0: u32 = 0x5400;
 const RAH0: u32 = 0x5404;
@@ -73,6 +78,8 @@ pub struct E1000 {
     pub tx_packets: u64,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
+    pub rx_errors: u64,
+    pub promisc: bool,
 }
 
 unsafe impl Send for E1000 {}
@@ -128,6 +135,8 @@ impl E1000 {
             tx_packets: 0,
             rx_bytes: 0,
             tx_bytes: 0,
+            rx_errors: 0,
+            promisc: false,
         };
         n.init();
         Some(n)
@@ -157,6 +166,9 @@ impl E1000 {
         self.w(CTRL, ctrl);
 
         self.read_mac();
+        // The firmware's UNDI driver may leave extended Rx descriptors on;
+        // we use the legacy format.
+        self.w(RFCTL, self.r(RFCTL) & !(1 << 15));
         for i in 0..128 {
             self.w(MTA + i * 4, 0);
         }
@@ -175,6 +187,11 @@ impl E1000 {
         self.w(RDH, 0);
         self.w(RDT, (N_RX - 1) as u32);
         self.rx_next = 0;
+        // Queue enable (bit 25) is ignored by the 82574 but required on the
+        // PCH parts: the firmware driver disables the queues when it stops.
+        // GRAN=1 (descriptor units), WTHRESH=1 so every descriptor is
+        // written back promptly.
+        self.w(RXDCTL, (self.r(RXDCTL) & !0x003f_3f3f) | (1 << 25) | (1 << 24) | (1 << 16));
         // EN | BAM (broadcast) | SECRC (strip CRC) | 2 KiB buffers
         self.w(RCTL, (1 << 1) | (1 << 15) | (1 << 26));
 
@@ -184,6 +201,13 @@ impl E1000 {
         self.w(TDH, 0);
         self.w(TDT, 0);
         self.tx_next = 0;
+        self.w(TXDCTL, (self.r(TXDCTL) & !0x003f_3f3f) | (1 << 25) | (1 << 24) | (1 << 16) | 0x1f);
+        if self.pch {
+            // Sunrise Point+ errata (as Linux e1000e pch_spt): Rx descriptor
+            // minimum-threshold in the IOSF path and multi-queue arbitration.
+            self.w(IOSFPC, self.r(IOSFPC) | (1 << 16));
+            self.w(TARC0, self.r(TARC0) | (3 << 28));
+        }
         self.w(TIPG, 0x0060_2008);
         // EN | PSP | CT=15 | COLD=63 (full duplex) | RTLC
         self.w(TCTL, (1 << 1) | (1 << 3) | (0x0f << 4) | (0x3f << 12) | (1 << 24));
@@ -194,6 +218,9 @@ impl E1000 {
         let hi = self.r(RAH0);
         if lo != 0 && lo != 0xffff_ffff {
             self.mac = [lo as u8, (lo >> 8) as u8, (lo >> 16) as u8, (lo >> 24) as u8, hi as u8, (hi >> 8) as u8];
+            // the address filter only matches when Address Valid is set;
+            // firmware may have cleared it when it stopped
+            self.w(RAH0, (hi & 0xffff) | (1 << 31));
         } else {
             // EEPROM words 0..2 (82574 EERD format)
             for i in 0..3u32 {
@@ -227,6 +254,33 @@ impl E1000 {
         }
     }
 
+    /// Accept every unicast/multicast frame (fallback when the address
+    /// filter is suspected; smoltcp filters by MAC itself).
+    pub fn set_promisc(&mut self, on: bool) {
+        let r = self.r(RCTL);
+        self.w(RCTL, if on { r | (1 << 3) | (1 << 4) } else { r & !((1 << 3) | (1 << 4)) });
+        self.promisc = on;
+    }
+
+    /// Raw register snapshot for diagnostics.
+    pub fn regs(&self) -> alloc::string::String {
+        alloc::format!(
+            "CTRL {:08x} STATUS {:08x} RCTL {:08x} TCTL {:08x} RXDCTL {:08x} TXDCTL {:08x} RDH/T {}/{} TDH/T {}/{} RAH {:08x} FWSM {:08x}",
+            self.r(CTRL),
+            self.r(STATUS),
+            self.r(RCTL),
+            self.r(TCTL),
+            self.r(RXDCTL),
+            self.r(TXDCTL),
+            self.r(RDH),
+            self.r(RDT),
+            self.r(TDH),
+            self.r(TDT),
+            self.r(RAH0),
+            self.r(FWSM)
+        )
+    }
+
     pub fn me_present(&self) -> bool {
         self.pch && self.r(FWSM) & (1 << 15) != 0
     }
@@ -241,6 +295,9 @@ impl E1000 {
         }
         let len = d.len as usize;
         let ok = d.status & 2 != 0 && d.errors == 0 && len <= BUF;
+        if !ok {
+            self.rx_errors += 1;
+        }
         let frame = if ok {
             let src = unsafe { core::slice::from_raw_parts((self.rx_bufs + (i * BUF) as u64) as *const u8, len) };
             Some(src.to_vec())
