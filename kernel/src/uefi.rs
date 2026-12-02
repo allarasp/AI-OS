@@ -68,6 +68,53 @@ pub struct ConfigurationTable {
 pub struct SimpleTextOutput {
     pub reset: extern "efiapi" fn(*mut SimpleTextOutput, bool) -> Status,
     pub output_string: extern "efiapi" fn(*mut SimpleTextOutput, *const u16) -> Status,
+    test_string: usize,
+    query_mode: usize,
+    set_mode: usize,
+    pub set_attribute: extern "efiapi" fn(*mut SimpleTextOutput, usize) -> Status,
+    pub clear_screen: extern "efiapi" fn(*mut SimpleTextOutput) -> Status,
+}
+
+#[repr(C)]
+pub struct SimpleTextInput {
+    pub reset: extern "efiapi" fn(*mut SimpleTextInput, bool) -> Status,
+    pub read_key_stroke: extern "efiapi" fn(*mut SimpleTextInput, *mut InputKey) -> Status,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct InputKey {
+    pub scan: u16,
+    pub unicode: u16,
+}
+
+pub const BLOCK_IO_GUID: Guid = Guid(0x964e5b21, 0x6459, 0x11d2, [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
+pub const DEVICE_PATH_GUID: Guid = Guid(0x09576e91, 0x6d3f, 0x11d2, [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b]);
+pub const GLOBAL_VAR_GUID: Guid = Guid(0x8be4df61, 0x93ca, 0x11d2, [0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c]);
+
+#[repr(C)]
+pub struct BlockMedia {
+    pub media_id: u32,
+    pub removable: u8,
+    pub present: u8,
+    pub logical_partition: u8,
+    pub read_only: u8,
+    pub write_caching: u8,
+    pad: [u8; 3],
+    pub block_size: u32,
+    pub io_align: u32,
+    pad2: u32,
+    pub last_block: u64,
+}
+
+#[repr(C)]
+pub struct BlockIo {
+    pub revision: u64,
+    pub media: *mut BlockMedia,
+    pub reset: extern "efiapi" fn(*mut BlockIo, bool) -> Status,
+    pub read_blocks: extern "efiapi" fn(*mut BlockIo, u32, u64, usize, *mut u8) -> Status,
+    pub write_blocks: extern "efiapi" fn(*mut BlockIo, u32, u64, usize, *const u8) -> Status,
+    pub flush_blocks: extern "efiapi" fn(*mut BlockIo) -> Status,
 }
 
 #[repr(C)]
@@ -103,14 +150,17 @@ pub struct BootServices {
     get_next_monotonic_count: usize,
     pub stall: extern "efiapi" fn(usize) -> Status,
     pub set_watchdog_timer: extern "efiapi" fn(usize, u64, usize, *const u16) -> Status,
-    connect_controller: usize,
-    disconnect_controller: usize,
+    pub connect_controller: extern "efiapi" fn(Handle, *const Handle, *const c_void, bool) -> Status,
+    pub disconnect_controller: extern "efiapi" fn(Handle, Handle, Handle) -> Status,
     open_protocol: usize,
     close_protocol: usize,
     open_protocol_information: usize,
     protocols_per_handle: usize,
-    locate_handle_buffer: usize,
+    pub locate_handle_buffer: extern "efiapi" fn(u32, *const Guid, *const c_void, *mut usize, *mut *mut Handle) -> Status,
     pub locate_protocol: extern "efiapi" fn(*const Guid, *mut c_void, *mut *mut c_void) -> Status,
+    install_multiple: usize,
+    uninstall_multiple: usize,
+    pub calculate_crc32: extern "efiapi" fn(*const u8, usize, *mut u32) -> Status,
 }
 
 #[repr(C)]
@@ -175,11 +225,11 @@ pub struct GopModeInfo {
 }
 
 #[repr(C)]
-struct LoadedImage {
+pub struct LoadedImage {
     revision: u32,
     parent: Handle,
     system_table: *mut SystemTable,
-    device_handle: Handle,
+    pub device_handle: Handle,
     file_path: *mut c_void,
     reserved: *mut c_void,
     load_options_size: u32,
@@ -189,19 +239,19 @@ struct LoadedImage {
 }
 
 #[repr(C)]
-struct SimpleFs {
+pub struct SimpleFs {
     revision: u64,
-    open_volume: extern "efiapi" fn(*mut SimpleFs, *mut *mut File) -> Status,
+    pub open_volume: extern "efiapi" fn(*mut SimpleFs, *mut *mut File) -> Status,
 }
 
 #[repr(C)]
-struct File {
+pub struct File {
     revision: u64,
-    open: extern "efiapi" fn(*mut File, *mut *mut File, *const u16, u64, u64) -> Status,
-    close: extern "efiapi" fn(*mut File) -> Status,
-    delete: usize,
-    read: extern "efiapi" fn(*mut File, *mut usize, *mut u8) -> Status,
-    write: usize,
+    pub open: extern "efiapi" fn(*mut File, *mut *mut File, *const u16, u64, u64) -> Status,
+    pub close: extern "efiapi" fn(*mut File) -> Status,
+    pub delete: extern "efiapi" fn(*mut File) -> Status,
+    pub read: extern "efiapi" fn(*mut File, *mut usize, *mut u8) -> Status,
+    pub write: extern "efiapi" fn(*mut File, *mut usize, *const u8) -> Status,
     get_position: usize,
     set_position: usize,
     get_info: extern "efiapi" fn(*mut File, *const Guid, *mut usize, *mut u8) -> Status,
@@ -341,6 +391,79 @@ impl Firmware {
                 (gop.set_mode)(gop, best.0);
             }
         }
+    }
+
+    pub fn proto<T>(&self, h: Handle, g: &Guid) -> Option<*mut T> {
+        let mut p: *mut c_void = ptr::null_mut();
+        if (self.bs().handle_protocol)(h, g, &mut p) == SUCCESS && !p.is_null() {
+            Some(p as *mut T)
+        } else {
+            None
+        }
+    }
+
+    pub fn handles(&self, g: &Guid) -> &'static [Handle] {
+        let mut n = 0usize;
+        let mut buf: *mut Handle = ptr::null_mut();
+        if (self.bs().locate_handle_buffer)(2, g, ptr::null(), &mut n, &mut buf) != SUCCESS || buf.is_null() {
+            return &[];
+        }
+        unsafe { core::slice::from_raw_parts(buf, n) }
+    }
+
+    pub fn alloc(&self, size: usize) -> Option<&'static mut [u8]> {
+        let mut p: *mut u8 = ptr::null_mut();
+        if (self.bs().allocate_pool)(memtype::LOADER_DATA, size, &mut p) != SUCCESS || p.is_null() {
+            return None;
+        }
+        Some(unsafe { core::slice::from_raw_parts_mut(p, size) })
+    }
+
+    pub fn boot_device(&self) -> Handle {
+        self.proto::<LoadedImage>(self.image, &LOADED_IMAGE_GUID).map(|li| unsafe { (*li).device_handle }).unwrap_or(ptr::null_mut())
+    }
+
+    pub fn key(&self) -> Option<InputKey> {
+        unsafe {
+            let ci = (*self.st).con_in as *mut SimpleTextInput;
+            if ci.is_null() {
+                return None;
+            }
+            let mut k = InputKey::default();
+            if ((*ci).read_key_stroke)(ci, &mut k) == SUCCESS {
+                Some(k)
+            } else {
+                None
+            }
+        }
+    }
+
+    pub fn color(&self, attr: usize) {
+        unsafe {
+            let out = (*self.st).con_out;
+            if !out.is_null() {
+                ((*out).set_attribute)(out, attr);
+            }
+        }
+    }
+
+    pub fn clear(&self) {
+        unsafe {
+            let out = (*self.st).con_out;
+            if !out.is_null() {
+                ((*out).clear_screen)(out);
+            }
+        }
+    }
+
+    pub fn stall_ms(&self, ms: usize) {
+        (self.bs().stall)(ms * 1000);
+    }
+
+    pub fn crc32(&self, d: &[u8]) -> u32 {
+        let mut c = 0u32;
+        (self.bs().calculate_crc32)(d.as_ptr(), d.len(), &mut c);
+        c
     }
 
     /// Read a file from the volume we were booted from (e.g. `\aios\config`).

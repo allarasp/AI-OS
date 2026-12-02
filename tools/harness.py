@@ -67,13 +67,14 @@ def ppm_to_png(src, dst):
 
 
 class Vm:
-    def __init__(self, iso, out, mem, smp, nic, extra):
+    def __init__(self, iso, out, mem, smp, nic, extra, keep_vars=False):
         self.out = out
         os.makedirs(out, exist_ok=True)
         self.serial = os.path.join(out, "serial.log")
         self.sock = os.path.join(out, "mon.sock")
         vars_fd = os.path.join(out, "vars.fd")
-        shutil.copy(os.path.join(OVMF, "OVMF_VARS_4M.fd"), vars_fd)
+        if not (keep_vars and os.path.exists(vars_fd)):
+            shutil.copy(os.path.join(OVMF, "OVMF_VARS_4M.fd"), vars_fd)
         for p in (self.serial, self.sock):
             if os.path.exists(p):
                 os.remove(p)
@@ -81,7 +82,7 @@ class Vm:
             "qemu-system-x86_64", "-machine", os.environ.get("AIOS_MACHINE", "q35"), "-cpu", "max", "-m", str(mem), "-smp", str(smp),
             "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF}/OVMF_CODE_4M.fd",
             "-drive", f"if=pflash,format=raw,file={vars_fd}",
-            *(["-drive", f"format=raw,file={iso},if=virtio"] if iso.endswith(".img") else ["-cdrom", iso]), "-serial", f"file:{self.serial}", "-display", "none",
+            *([] if iso is None else ["-drive", f"format=raw,file={iso},if=virtio"] if iso.endswith(".img") else ["-cdrom", iso]), "-serial", f"file:{self.serial}", "-display", "none",
             "-vga", "std", "-monitor", f"unix:{self.sock},server,nowait", "-no-reboot",
         ]
         if nic:

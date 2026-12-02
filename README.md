@@ -27,16 +27,19 @@ through bounded, journaled, benchmark-verified transactions the kernel enforces.
 | Optimizer | Transactional experiments: snapshot → change → benchmark → keep only measured wins |
 | Telemetry | Load, effective MHz (APERF/MPERF), package temperature, RAPL power: real sensors on real hardware |
 | UI | Conversational canvas + live self-model panel, anti-aliased text, ~4 ms frames |
-| Input | PS/2 keyboard (USB keyboards via firmware legacy emulation) |
+| Input | Native xHCI USB 3 host driver + HID boot keyboard (64-byte contexts, BIOS handoff); PS/2 too |
+| SMP | All cores via INIT-SIPI trampoline; job system; idle cores in mwait; all-core benchmarks |
+| Installer | From the USB stick: add AI-OS alongside an existing OS (non-destructive) or erase a disk (GPT + FAT32 ESP), UEFI boot entry; uses firmware drivers so it works on any NVMe/SATA disk |
+| Clocks | TSC calibrated against the ACPI PM timer (PIT and CPUID fallbacks: Kaby Lake firmware may clock-gate the PIT) |
 | Config | `key=value` from `\aios\config` on the boot drive and UEFI NVRAM (persists without a disk driver) |
 | Network | Intel e1000e / I219-LM driver (polled), smoltcp IPv4: DHCP, DNS, TCP |
 | TLS | TLS 1.3 (embedded-tls) with **pinned roots** (GTS Root R4, ISRG Root X2), full chain + hostname + validity checks |
 | Claude | Messages API agent loop (`claude-opus-5-5`, adaptive thinking, server-side refusal fallback). Tools: `get_self_model`, `get_telemetry`, `run_benchmark`, `run_experiment`, `set_tunable`, `read_log`. Multi-turn, append-only history |
 
-### In progress
-- **Native USB (xHCI + HID)** so the keyboard works without firmware emulation
-- **SMP:** use all 4 cores
-- **Installer:** write AI-OS to the internal SSD and register a UEFI boot entry
+### Next
+- Streaming AI responses; AI-written sandboxed tools
+- USB hubs and mice; native NVMe driver for an AI-OS data partition
+- Validation on the physical EliteDesk (I219-LM PHY quirks, Speed Shift tuning)
 
 ## Try it
 
@@ -44,6 +47,7 @@ through bounded, journaled, benchmark-verified transactions the kernel enforces.
 make            # kernel + build/aios.iso
 make run        # boot in QEMU with a window
 make test       # headless boot test + screenshots (tools/harness.py)
+python3 tools/test_install.py   # installer end-to-end (NVMe disk in QEMU)
 ```
 
 Requirements: Rust nightly (`rust-toolchain.toml` pins it), `mtools`, `xorriso`,
@@ -53,7 +57,9 @@ Requirements: Rust nightly (`rust-toolchain.toml` pins it), `mtools`, `xorriso`,
 1. `make`, then write `build/aios.iso` to a USB stick (`make usb DEV=/dev/sdX`,
    or Rufus/balenaEtcher in "DD image" mode on Windows).
 2. In BIOS setup (F10): **Secure Boot off**, UEFI boot on, Legacy USB support on.
-3. Boot from the stick (F9 boot menu).
+3. Boot from the stick (F9 boot menu). Press **I** within 5 seconds to install
+   to the internal SSD (alongside Windows, or erase the disk), or let it start
+   from the stick.
 4. Optionally, before booting, put `anthropic_key=sk-ant-...` into
    `\aios\config` on the stick's EFI partition, or run `connect sk-ant-...` once
    in AI-OS (stored in NVRAM).

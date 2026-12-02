@@ -12,20 +12,90 @@ pub fn mark_boot_at(tsc: u64) {
     TSC_BOOT.store(tsc, Ordering::Relaxed);
 }
 
-/// Measure TSC frequency against the PIT (50 ms window).
-pub fn calibrate() -> u64 {
-    let mut best = u64::MAX;
-    // take the minimum of a few short runs to reject SMI/VM noise
-    let mut samples = [0u64; 3];
-    for s in samples.iter_mut() {
-        let a = crate::arch::rdtsc();
-        crate::arch::pit::wait_us(20_000);
-        let b = crate::arch::rdtsc();
-        *s = (b - a) * 50;
-        best = best.min(*s);
+pub static CALIBRATION: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+pub fn calibration_source() -> &'static str {
+    ["none", "ACPI PM timer", "PIT", "CPUID"][CALIBRATION.load(Ordering::Relaxed) as usize]
+}
+
+/// Read the ACPI PM timer (3.579545 MHz), masked to 24 bits so both the
+/// 24- and 32-bit variants wrap the same way.
+fn pm_read(port: u16) -> u32 {
+    unsafe { crate::arch::inl(port) & 0xff_ffff }
+}
+
+/// Measure TSC cycles over `ticks` PM-timer ticks. None if the timer is dead.
+fn pm_window(port: u16, ticks: u32) -> Option<u64> {
+    let start = pm_read(port);
+    // wait for an edge so we start at a tick boundary
+    let mut guard = 0u32;
+    let mut t0 = start;
+    while t0 == start {
+        t0 = pm_read(port);
+        guard += 1;
+        if guard > 5_000_000 {
+            return None;
+        }
     }
-    samples.sort_unstable();
-    let hz = samples[1];
+    let c0 = crate::arch::rdtsc();
+    loop {
+        let t = pm_read(port);
+        let elapsed = t.wrapping_sub(t0) & 0xff_ffff;
+        if elapsed >= ticks {
+            return Some(crate::arch::rdtsc() - c0);
+        }
+        guard += 1;
+        if guard > 200_000_000 {
+            return None;
+        }
+    }
+}
+
+/// Measure the TSC frequency. Preference: ACPI PM timer (always clocked),
+/// then the PIT (which Skylake-era firmware may clock-gate, so it has a
+/// timeout), then the frequency CPUID reports.
+pub fn calibrate(pm_port: Option<u16>, cpuid_hz: u64) -> u64 {
+    let mut hz = 0u64;
+    if let Some(port) = pm_port {
+        // 3 x 20 ms windows, take the median
+        let mut v = [0u64; 3];
+        let mut ok = true;
+        for x in v.iter_mut() {
+            match pm_window(port, 71_591) {
+                Some(c) => *x = c * 50,
+                None => ok = false,
+            }
+        }
+        if ok {
+            v.sort_unstable();
+            hz = v[1];
+            CALIBRATION.store(1, Ordering::Relaxed);
+        }
+    }
+    if hz == 0 {
+        let mut v = [0u64; 3];
+        let mut ok = true;
+        for x in v.iter_mut() {
+            let a = crate::arch::rdtsc();
+            if !crate::arch::pit::wait_us(20_000) {
+                ok = false;
+                break;
+            }
+            *x = (crate::arch::rdtsc() - a) * 50;
+        }
+        if ok {
+            v.sort_unstable();
+            hz = v[1];
+            CALIBRATION.store(2, Ordering::Relaxed);
+        }
+    }
+    if hz == 0 && cpuid_hz != 0 {
+        hz = cpuid_hz;
+        CALIBRATION.store(3, Ordering::Relaxed);
+    }
+    if hz == 0 {
+        hz = 2_000_000_000; // last resort, keeps the system usable
+    }
     TSC_HZ.store(hz, Ordering::Relaxed);
     hz
 }

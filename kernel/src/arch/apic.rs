@@ -59,11 +59,11 @@ pub fn init() {
         msr::write(msr::IA32_APIC_BASE, base | (1 << 11));
     }
     write(SVR, 0x100 | super::idt::VEC_SPURIOUS as u32);
-    // Calibrate the timer against the PIT: 10ms window.
+    // Calibrate the timer against the (already calibrated) TSC: 10 ms.
     write(TIMER_DIV, 0x3);
     write(LVT_TIMER, 1 << 16); // masked
     write(TIMER_INIT, u32::MAX);
-    super::pit::wait_us(10_000);
+    crate::time::spin_us(10_000);
     let elapsed = u32::MAX - read(TIMER_CUR);
     write(TIMER_INIT, 0);
     TICKS_PER_MS.store((elapsed / 10).max(1), Ordering::Relaxed);

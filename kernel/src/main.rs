@@ -17,6 +17,7 @@ mod ai;
 mod arch;
 mod drivers;
 mod gfx;
+mod installer;
 mod hw;
 mod mm;
 mod net;
@@ -112,7 +113,13 @@ pub extern "efiapi" fn efi_main(image: uefi::Handle, st: *mut uefi::SystemTable)
         b.fw_rev = (*st).firmware_revision;
         b.runtime = (*st).runtime;
         b.image = fw.image_range();
-        b.config_len = fw.read_boot_file("\\aios\\config", &mut *(&raw mut CONFIG_FILE)).unwrap_or(0);
+        b.config_len = fw
+            .read_boot_file("\\aios\\config", &mut *(&raw mut CONFIG_FILE))
+            .or_else(|| fw.read_boot_file("\\EFI\\AIOS\\config", &mut *(&raw mut CONFIG_FILE)))
+            .unwrap_or(0);
+
+        // Booted from a USB stick/DVD with a fixed disk present: offer to install.
+        installer::offer(&fw);
 
         // Exit boot services. The map key changes whenever the firmware
         // allocates, so retry a few times.
@@ -228,15 +235,13 @@ extern "sysv64" fn kernel_main() -> ! {
     }
     sys::log::heap_ready();
 
-    // --- clocks
-    time::calibrate();
-    time::mark_boot_at(b.tsc_start);
-    info!("TSC {} MHz", time::tsc_hz() / 1_000_000);
-
-    // --- discovery
+    // --- discovery + clocks (the PM timer location comes from ACPI)
     let cpu = arch::cpuid::detect();
-    info!("CPU: {} ({} {:#x}/{:#x})", cpu.brand, cpu.vendor, cpu.family, cpu.model);
     let acpi = b.rsdp.and_then(hw::acpi::parse);
+    time::calibrate(acpi.as_ref().and_then(|a| a.pm_timer_port), cpu.tsc_hz_cpuid);
+    time::mark_boot_at(b.tsc_start);
+    info!("TSC {} MHz (calibrated against {})", time::tsc_hz() / 1_000_000, time::calibration_source());
+    info!("CPU: {} ({} {:#x}/{:#x})", cpu.brand, cpu.vendor, cpu.family, cpu.model);
     let mut max_bus = 255u8;
     if let Some(a) = &acpi {
         info!("ACPI: {} tables, {} CPUs, {} IOAPICs", a.tables.len(), a.lapic_ids.len(), a.ioapics.len());

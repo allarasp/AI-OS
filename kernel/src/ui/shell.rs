@@ -356,7 +356,7 @@ pub fn cpu() -> Entry {
     let mut v = vec![
         format!("{}", c.brand),
         format!("{} family {:#x} model {:#x} stepping {}", c.vendor, c.family, c.model, c.stepping),
-        format!("{} cores, TSC {} MHz (calibrated), base {} MHz, max {} MHz", m.cores(), m.tsc_hz / 1_000_000, c.base_mhz, c.max_mhz),
+        format!("{} cores, TSC {} MHz (calibrated against {}), base {} MHz, max {} MHz", m.cores(), m.tsc_hz / 1_000_000, crate::time::calibration_source(), c.base_mhz, c.max_mhz),
         format!("features: {}", c.features.join(" ")),
     ];
     for k in &c.caches {
