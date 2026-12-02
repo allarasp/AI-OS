@@ -25,6 +25,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("ai", "AI status  |  ai <question>  |  ai reset"),
     ("net", "network status"),
     ("usb", "USB controllers and devices"),
+    ("cpus", "per-core status (SMP)"),
     ("fetch", "fetch <host> [path]: HTTPS GET with verified TLS"),
     ("connect", "connect <anthropic-api-key>: link your Claude account"),
     ("log", "kernel log"),
@@ -135,6 +136,22 @@ pub fn run(line: &str) -> Outcome {
             });
             Outcome::Entries(vec![])
         }
+        "cpus" | "smp" => {
+            let hz = crate::time::tsc_hz();
+            let mut v: Vec<String> = crate::arch::smp::stats()
+                .iter()
+                .enumerate()
+                .map(|(i, (id, jobs, idle))| {
+                    if i == 0 {
+                        format!("cpu0  apic {:<3} main loop, UI, drivers, network, AI", id)
+                    } else {
+                        format!("cpu{}  apic {:<3} worker: {} jobs run, idle {}%", i, id, jobs, idle)
+                    }
+                })
+                .collect();
+            v.push(format!("{} of {} CPUs online, TSC {} MHz", crate::arch::smp::online(), machine().cores(), hz / 1_000_000));
+            Outcome::Entries(vec![e(Kind::System, "processors", v)])
+        }
         "usb" => Outcome::Entries(vec![e(Kind::System, "USB", crate::drivers::xhci::describe())]),
         "log" => Outcome::Entries(vec![e(Kind::System, "kernel log", crate::sys::log::tail(40))]),
         "model" => {
@@ -154,6 +171,7 @@ pub fn run(line: &str) -> Outcome {
                     format!("memory latency     {:>4}.{} ns   (random, > L3)", r.lat_ps / 1000, r.lat_ps % 1000 / 100),
                     format!("integer throughput {:>7} Mops/s", r.int_mops),
                     format!("L1 streaming       {:>7} MB/s", r.l1_mbs),
+                    format!("all {} cores: integer {} Mops/s ({:.1}x), memcpy {} MB/s", r.cores, r.mt_int_mops, r.mt_int_mops as f32 / r.int_mops.max(1) as f32, r.mt_copy_mbs),
                     format!("took {} ms", r.took_ms),
                 ],
             )])

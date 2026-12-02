@@ -225,6 +225,11 @@ pub fn init() {
         set(IRQ_BASE + i as u8, *s as u64, 0);
     }
     set(VEC_SPURIOUS, spurious as u64, 0);
+    load();
+}
+
+/// Load the (shared) IDT on the current CPU.
+pub fn load() {
     #[repr(C, packed)]
     struct Ptr {
         limit: u16,

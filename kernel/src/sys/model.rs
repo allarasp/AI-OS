@@ -49,13 +49,14 @@ pub fn self_model() -> String {
     let c = &m.cpu;
     let _ = write!(
         j,
-        "\"cpu\":{{\"brand\":{},\"vendor\":{},\"family\":{},\"model\":{},\"stepping\":{},\"cores\":{},\"tsc_mhz\":{},\"base_mhz\":{},\"max_mhz\":{},\"hypervisor\":{},\"features\":[",
+        "\"cpu\":{{\"brand\":{},\"vendor\":{},\"family\":{},\"model\":{},\"stepping\":{},\"cores\":{},\"cores_online\":{},\"tsc_mhz\":{},\"base_mhz\":{},\"max_mhz\":{},\"hypervisor\":{},\"features\":[",
         esc(&c.brand),
         esc(&c.vendor),
         c.family,
         c.model,
         c.stepping,
         m.cores(),
+        crate::arch::smp::online(),
         m.tsc_hz / 1_000_000,
         c.base_mhz,
         c.max_mhz,

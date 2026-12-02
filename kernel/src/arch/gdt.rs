@@ -76,3 +76,27 @@ pub fn init() {
         );
     }
 }
+
+/// Load the shared GDT on an application processor (no TSS: the
+/// descriptor can only be loaded by one CPU).
+pub fn init_ap() {
+    unsafe {
+        let gdt = &*(&raw const GDT);
+        let ptr = Pointer { limit: (size_of::<[u64; 5]>() - 1) as u16, base: gdt.as_ptr() as u64 };
+        asm!(
+            "lgdt [{p}]",
+            "push {cs}",
+            "lea {tmp}, [rip + 2f]",
+            "push {tmp}",
+            "retfq",
+            "2:",
+            "mov ds, {ds:x}",
+            "mov es, {ds:x}",
+            "mov ss, {ds:x}",
+            p = in(reg) &ptr,
+            cs = in(reg) KCODE as u64,
+            ds = in(reg) KDATA as u64,
+            tmp = out(reg) _,
+        );
+    }
+}

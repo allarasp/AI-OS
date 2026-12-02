@@ -69,6 +69,34 @@ pub fn init() {
     TICKS_PER_MS.store((elapsed / 10).max(1), Ordering::Relaxed);
 }
 
+/// Enable the local APIC on an application processor (no timer).
+pub fn init_ap() {
+    unsafe {
+        let base = msr::read(msr::IA32_APIC_BASE);
+        if X2.load(Ordering::Relaxed) && base & (1 << 10) == 0 {
+            msr::write(msr::IA32_APIC_BASE, base | (1 << 10) | (1 << 11));
+        }
+    }
+    write(SVR, 0x100 | super::idt::VEC_SPURIOUS as u32);
+    write(0x80, 0); // TPR: accept everything
+}
+
+/// Send an inter-processor interrupt (`icr_low` = vector | delivery mode).
+pub fn send_ipi(dest: u32, icr_low: u32) {
+    if X2.load(Ordering::Relaxed) {
+        unsafe { msr::write(0x830, ((dest as u64) << 32) | icr_low as u64) };
+    } else {
+        write(0x310, dest << 24);
+        write(0x300, icr_low);
+        for _ in 0..100_000 {
+            if read(0x300) & (1 << 12) == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
+}
+
 pub fn start_timer(hz: u32) {
     let hz = hz.clamp(10, 2000);
     TICK_HZ.store(hz, Ordering::Relaxed);

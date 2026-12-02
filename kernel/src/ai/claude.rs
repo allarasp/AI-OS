@@ -46,12 +46,15 @@ pub fn turns() -> usize {
 
 fn bench_json(r: &bench::Result) -> String {
     format!(
-        "{{\"copy_mb_s\":{},\"latency_ns\":{}.{},\"int_mops\":{},\"l1_mb_s\":{},\"took_ms\":{}}}",
+        "{{\"copy_mb_s\":{},\"latency_ns\":{}.{},\"int_mops\":{},\"l1_mb_s\":{},\"all_core_int_mops\":{},\"all_core_copy_mb_s\":{},\"cores\":{},\"took_ms\":{}}}",
         r.copy_mbs,
         r.lat_ps / 1000,
         r.lat_ps % 1000 / 100,
         r.int_mops,
         r.l1_mbs,
+        r.mt_int_mops,
+        r.mt_copy_mbs,
+        r.cores,
         r.took_ms
     )
 }

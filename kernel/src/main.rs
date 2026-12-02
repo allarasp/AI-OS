@@ -271,6 +271,11 @@ extern "sysv64" fn kernel_main() -> ! {
             }
         }
     }
+    // --- other cores (trampoline page at 0x8000 must be RAM the firmware gave us)
+    let low_ok = memory_map().any(|d| matches!(d.ty, memtype::CONVENTIONAL | memtype::BOOT_CODE | memtype::BOOT_DATA | memtype::LOADER_CODE | memtype::LOADER_DATA) && d.phys <= 0x8000 && d.phys + d.pages * 4096 >= 0x9000);
+    arch::smp::init_wake_vector();
+    let cpus = acpi.as_ref().map(|a| arch::smp::start(&a.lapic_ids, low_ok)).unwrap_or(1);
+    info!("SMP: {} CPUs online", cpus);
     arch::idt::register(arch::idt::VEC_TIMER, arch::apic::timer_irq);
     arch::idt::register(arch::idt::VEC_KEYBOARD, keyboard::ps2_irq);
     arch::apic::start_timer(250);

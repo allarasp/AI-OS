@@ -6,6 +6,7 @@ pub mod gdt;
 pub mod idt;
 pub mod msr;
 pub mod pit;
+pub mod smp;
 
 use core::arch::asm;
 

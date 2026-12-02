@@ -25,10 +25,11 @@ pub struct MapPlan<'a> {
 }
 
 /// Program PAT so that PAT index 1 (PWT=1, PCD=0) means write-combining.
+/// PA0=WB PA1=WC PA2=UC- PA3=UC PA4=WB PA5=WT PA6=UC- PA7=UC
+pub const PAT_VALUE: u64 = 0x06 | (0x01 << 8) | (0x07 << 16) | (0x00 << 24) | (0x06 << 32) | (0x04 << 40) | (0x07 << 48) | (0x00 << 56);
+
 pub fn setup_pat() {
-    // PA0=WB PA1=WC PA2=UC- PA3=UC PA4=WB PA5=WT PA6=UC- PA7=UC
-    let pat: u64 = 0x06 | (0x01 << 8) | (0x07 << 16) | (0x00 << 24) | (0x06 << 32) | (0x04 << 40) | (0x07 << 48) | (0x00 << 56);
-    unsafe { crate::arch::msr::write(crate::arch::msr::IA32_PAT, pat) };
+    unsafe { crate::arch::msr::write(crate::arch::msr::IA32_PAT, PAT_VALUE) };
 }
 
 fn overlaps(ranges: &[(u64, u64)], s: u64, e: u64) -> bool {
