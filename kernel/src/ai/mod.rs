@@ -25,7 +25,23 @@ pub fn mask(k: &str) -> String {
     format!("{}…{}", &k[..7], &k[k.len() - 4..])
 }
 
-pub fn key_changed() {}
+pub mod claude;
+
+pub fn key_changed() {
+    claude::reset();
+}
+
+/// Cards produced by AI tasks, drained into the UI by the main loop.
+pub static OUTBOX: crate::sys::sync::IrqLock<Vec<crate::ui::Entry>> = crate::sys::sync::IrqLock::new(Vec::new());
+static ACTIVITY: crate::sys::sync::IrqLock<String> = crate::sys::sync::IrqLock::new(String::new());
+
+pub fn set_activity(s: &str) {
+    *ACTIVITY.lock() = String::from(s);
+}
+
+pub fn activity() -> String {
+    ACTIVITY.lock().clone()
+}
 
 pub fn net_up() -> bool {
     crate::net::is_up()
@@ -44,6 +60,10 @@ pub fn status_line() -> String {
 }
 
 pub fn chip() -> (String, Color) {
+    let a = activity();
+    if !a.is_empty() {
+        return (format!("Claude: {}...", a), theme::AI);
+    }
     match (key().is_some(), net_up()) {
         (true, true) => (String::from("AI ready"), theme::AI),
         (true, false) => (String::from("AI: no network"), theme::WARN),
@@ -53,6 +73,7 @@ pub fn chip() -> (String, Color) {
 
 pub fn describe() -> Vec<String> {
     let mut v = vec![status_line()];
+    v.push(format!("conversation: {} messages (\'ai reset\' starts over)", claude::turns()));
     v.push(format!("model: {}", model()));
     v.push(format!("network: {}", crate::net::status()));
     if let Some(k) = key() {
@@ -66,9 +87,17 @@ pub fn model() -> String {
     config::get("ai_model").unwrap_or_else(|| String::from("claude-opus-5-5"))
 }
 
-/// Send a request to Claude. Returns the cards to show.
+/// Send a request to Claude. The conversation runs as a background task;
+/// its cards arrive through OUTBOX.
 pub fn ask(prompt: &str) -> Vec<crate::ui::Entry> {
     use crate::ui::{Entry, Kind};
-    let _ = prompt;
-    vec![Entry::new(Kind::Warn, "AI unavailable", vec![status_line()])]
+    if key().is_none() || !net_up() {
+        return vec![Entry::new(Kind::Warn, "AI unavailable", vec![status_line()])];
+    }
+    if !activity().is_empty() {
+        return vec![Entry::new(Kind::Warn, "AI busy", vec![String::from("Claude is still working on the previous request.")])];
+    }
+    set_activity("connecting");
+    crate::sys::task::spawn("claude", claude::converse(String::from(prompt)));
+    vec![]
 }

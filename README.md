@@ -29,9 +29,11 @@ through bounded, journaled, benchmark-verified transactions the kernel enforces.
 | UI | Conversational canvas + live self-model panel, anti-aliased text, ~4 ms frames |
 | Input | PS/2 keyboard (USB keyboards via firmware legacy emulation) |
 | Config | `key=value` from `\aios\config` on the boot drive and UEFI NVRAM (persists without a disk driver) |
+| Network | Intel e1000e / I219-LM driver (polled), smoltcp IPv4: DHCP, DNS, TCP |
+| TLS | TLS 1.3 (embedded-tls) with **pinned roots** (GTS Root R4, ISRG Root X2), full chain + hostname + validity checks |
+| Claude | Messages API agent loop (`claude-opus-5-5`, adaptive thinking, server-side refusal fallback). Tools: `get_self_model`, `get_telemetry`, `run_benchmark`, `run_experiment`, `set_tunable`, `read_log`. Multi-turn, append-only history |
 
 ### In progress
-- **Network + Claude:** e1000e/I219-LM driver, TCP/IP, TLS 1.3, Messages API with tool use
 - **Native USB (xHCI + HID)** so the keyboard works without firmware emulation
 - **SMP:** use all 4 cores
 - **Installer:** write AI-OS to the internal SSD and register a UEFI boot entry
@@ -60,10 +62,25 @@ Requirements: Rust nightly (`rust-toolchain.toml` pins it), `mtools`, `xorriso`,
 
 `help` · `status` · `hw` · `cpu` · `mem` · `pci` · `acpi` · `bench` ·
 `optimize` · `tune [key value]` · `journal` · `model` · `ai [question]` ·
-`connect <key>` · `log` · `clear` · `reboot` · `shutdown`
+`connect <key>` · `net` · `fetch <host> [path]` · `log` · `clear` · `reboot` · `shutdown`
 
 Plain language works too ("make this faster", "how hot is the CPU?"). Without
 the AI it is matched locally; with Claude connected it goes to the model.
+
+## Testing the AI loop without a key
+
+`tools/mock_claude.py` is a scripted Messages API mock that validates what the
+OS sends (headers, role alternation, verbatim thinking-block echo, tool
+results). Put this in `config.local` (git-ignored), build, and boot:
+
+```
+anthropic_key=sk-ant-test-000000000000000000000
+ai_endpoint=http://10.0.2.2:8765
+```
+
+`ai_endpoint` only accepts private addresses, so a real key can never be sent
+in clear text over the internet. Remove `config.local` before building a
+release ISO.
 
 ## Design
 

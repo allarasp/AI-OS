@@ -368,6 +368,17 @@ fn run_loop(mut app: ui::App) -> ! {
             app.run_pending();
         }
         net::poll();
+        if sys::task::poll_all() {
+            net::poll();
+        }
+        {
+            let mut out = ai::OUTBOX.lock();
+            if !out.is_empty() {
+                for e in out.drain(..) {
+                    app.push(e);
+                }
+            }
+        }
         let now = time::uptime_ms();
         if now >= next_sample {
             sys::telemetry::sample();

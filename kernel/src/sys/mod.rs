@@ -8,3 +8,6 @@ pub mod optimize;
 pub mod sync;
 pub mod telemetry;
 pub mod tune;
+pub mod json;
+pub mod rng;
+pub mod task;

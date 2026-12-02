@@ -22,7 +22,9 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("tune", "list tunables  |  tune <key> <value>"),
     ("journal", "every change made to the system, and why"),
     ("model", "the self-model JSON the AI reasons over"),
-    ("ai", "AI status  |  ai <question>"),
+    ("ai", "AI status  |  ai <question>  |  ai reset"),
+    ("net", "network status"),
+    ("fetch", "fetch <host> [path]: HTTPS GET with verified TLS"),
     ("connect", "connect <anthropic-api-key>: link your Claude account"),
     ("log", "kernel log"),
     ("clear", "clear the canvas"),
@@ -100,6 +102,38 @@ pub fn run(line: &str) -> Outcome {
         "mem" | "memory" => Outcome::Entries(vec![mem()]),
         "pci" | "devices" => Outcome::Entries(vec![pci()]),
         "acpi" => Outcome::Entries(vec![acpi()]),
+        "net" | "network" => Outcome::Entries(vec![e(Kind::System, "network", {
+            let mut v = crate::net::describe();
+            v.push(format!("AI: {}", crate::ai::status_line()));
+            v
+        })]),
+        "fetch" => {
+            let mut it = rest.split_whitespace();
+            let host = String::from(it.next().unwrap_or("api.anthropic.com"));
+            let path = String::from(it.next().unwrap_or("/"));
+            if !crate::net::is_up() {
+                return Outcome::Entries(vec![e(Kind::Warn, "fetch", vec![crate::net::status()])]);
+            }
+            crate::sys::task::spawn("fetch", async move {
+                let t0 = crate::time::uptime_ms();
+                let r = crate::net::https::request("GET", &host, &path, &[], &[], |_| {}).await;
+                let ms = crate::time::uptime_ms() - t0;
+                let card = match r {
+                    Ok(r) => {
+                        let mut v = vec![format!("HTTP {} · {} bytes · {} ms · TLS 1.3, certificate verified", r.status, r.body.len(), ms)];
+                        if let Some(ct) = r.header("content-type") {
+                            v.push(format!("content-type: {}", ct));
+                        }
+                        v.extend(r.text().lines().take(6).map(|l| l.chars().take(160).collect::<String>()));
+                        e(Kind::Good, &format!("https://{}{}", host, path), v)
+                    }
+                    Err(err) => e(Kind::Error, &format!("https://{}{}", host, path), vec![err]),
+                };
+                crate::info!("fetch {}{} done in {} ms", host, path, ms);
+                crate::ai::OUTBOX.lock().push(card);
+            });
+            Outcome::Entries(vec![])
+        }
         "log" => Outcome::Entries(vec![e(Kind::System, "kernel log", crate::sys::log::tail(40))]),
         "model" => {
             let j = model::self_model();
@@ -191,6 +225,9 @@ pub fn run(line: &str) -> Outcome {
         "ai" | "claude" => {
             if rest.is_empty() {
                 Outcome::Entries(vec![e(Kind::Ai, "AI", crate::ai::describe())])
+            } else if rest == "reset" {
+                crate::ai::claude::reset();
+                Outcome::Entries(vec![e(Kind::Ai, "AI", vec!["conversation cleared".into()])])
             } else {
                 Outcome::Ai(rest.to_string())
             }
