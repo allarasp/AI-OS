@@ -78,7 +78,7 @@ class Vm:
             if os.path.exists(p):
                 os.remove(p)
         cmd = [
-            "qemu-system-x86_64", "-machine", "q35", "-cpu", "max", "-m", str(mem), "-smp", str(smp),
+            "qemu-system-x86_64", "-machine", os.environ.get("AIOS_MACHINE", "q35"), "-cpu", "max", "-m", str(mem), "-smp", str(smp),
             "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF}/OVMF_CODE_4M.fd",
             "-drive", f"if=pflash,format=raw,file={vars_fd}",
             *(["-drive", f"format=raw,file={iso},if=virtio"] if iso.endswith(".img") else ["-cdrom", iso]), "-serial", f"file:{self.serial}", "-display", "none",

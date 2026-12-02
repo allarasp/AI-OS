@@ -130,6 +130,47 @@ fn probe(bus: u8, dev: u8, func: u8) -> Option<Device> {
     Some(d)
 }
 
+/// Size of a memory BAR (by the standard write-ones probe), in bytes.
+fn bar_size(bus: u8, dev: u8, func: u8, i: usize) -> u64 {
+    let off = 0x10 + i as u16 * 4;
+    let orig = read32(bus, dev, func, off);
+    if orig & 1 == 1 {
+        return 0;
+    }
+    let cmd = read32(bus, dev, func, 4);
+    write32(bus, dev, func, 4, cmd & !0x3); // decode off while probing
+    write32(bus, dev, func, off, 0xffff_ffff);
+    let lo = read32(bus, dev, func, off) & !0xf;
+    write32(bus, dev, func, off, orig);
+    let mut mask = lo as u64 | 0xffff_ffff_0000_0000;
+    if (orig >> 1) & 3 == 2 && i < 5 {
+        let orig_hi = read32(bus, dev, func, off + 4);
+        write32(bus, dev, func, off + 4, 0xffff_ffff);
+        let hi = read32(bus, dev, func, off + 4);
+        write32(bus, dev, func, off + 4, orig_hi);
+        mask = ((hi as u64) << 32) | lo as u64;
+    }
+    write32(bus, dev, func, 4, cmd);
+    if mask == 0 || lo == 0 && mask >> 32 == 0 {
+        return 0;
+    }
+    (!mask).wrapping_add(1)
+}
+
+/// Make every memory BAR reachable through the identity map.
+pub fn map_bars(devs: &[Device]) {
+    for d in devs {
+        for i in 0..6 {
+            let b = d.bars[i];
+            if b == 0 || b & 1 == 1 {
+                continue;
+            }
+            let size = bar_size(d.bus, d.dev, d.func, i).max(4096);
+            crate::mm::paging::map_mmio(b, size);
+        }
+    }
+}
+
 pub fn scan(max_bus: u8) -> Vec<Device> {
     let mut v = Vec::new();
     for bus in 0..=max_bus {

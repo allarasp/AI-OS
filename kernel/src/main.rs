@@ -246,6 +246,7 @@ extern "sysv64" fn kernel_main() -> ! {
         }
     }
     let pci = hw::pci::scan(max_bus);
+    hw::pci::map_bars(&pci);
     info!("PCI: {} functions", pci.len());
     let smbios = hw::smbios::parse(b.smbios3, b.smbios);
     if let Some(s) = &smbios {
@@ -315,6 +316,11 @@ extern "sysv64" fn kernel_main() -> ! {
         });
     }
     net::init();
+    drivers::xhci::init();
+    let usb_kbds = drivers::xhci::keyboards();
+    if usb_kbds > 0 {
+        hw::machine_mut().keyboard = if kbd == "none" { "USB keyboard (xHCI, native driver)" } else { "USB keyboard (xHCI) + PS/2" };
+    }
     sys::telemetry::init();
     hw::machine_mut().boot_ms = time::uptime_ms();
     info!("boot complete in {} ms (firmware hand-off to UI)", hw::machine().boot_ms);
@@ -367,6 +373,7 @@ fn run_loop(mut app: ui::App) -> ! {
         if app.pending.is_some() && !app.dirty {
             app.run_pending();
         }
+        drivers::xhci::poll();
         net::poll();
         if sys::task::poll_all() {
             net::poll();

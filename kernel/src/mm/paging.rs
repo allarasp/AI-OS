@@ -35,6 +35,46 @@ fn overlaps(ranges: &[(u64, u64)], s: u64, e: u64) -> bool {
     ranges.iter().any(|&(a, b)| a < e && s < b)
 }
 
+static PML4: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static HUGE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Identity-map an MMIO range (uncached) if it is not mapped yet. Used for
+/// PCI BARs that firmware placed high in the physical address space.
+pub fn map_mmio(start: u64, len: u64) {
+    use core::sync::atomic::Ordering;
+    let pml4 = PML4.load(Ordering::Relaxed) as *mut u64;
+    if pml4.is_null() || len == 0 {
+        return;
+    }
+    let mut gib = start & !(GIB - 1);
+    let end = start + len;
+    while gib < end {
+        let l4 = (gib >> 39) as usize & 511;
+        let l3 = (gib >> 30) as usize & 511;
+        unsafe {
+            if *pml4.add(l4) & P == 0 {
+                let Some(t) = alloc_zeroed(4096, 4096) else { return };
+                *pml4.add(l4) = t | P | RW;
+            }
+            let pdpt = (*pml4.add(l4) & !0xfff) as *mut u64;
+            if *pdpt.add(l3) & P == 0 {
+                if HUGE.load(Ordering::Relaxed) {
+                    *pdpt.add(l3) = gib | P | RW | PS | PCD | PWT;
+                } else {
+                    let Some(pd) = alloc_zeroed(4096, 4096) else { return };
+                    let pd = pd as *mut u64;
+                    for i in 0..512u64 {
+                        *pd.add(i as usize) = (gib + i * MIB2) | P | RW | PS | PCD | PWT;
+                    }
+                    *pdpt.add(l3) = pd as u64 | P | RW;
+                }
+                core::arch::asm!("invlpg [{}]", in(reg) gib, options(nostack));
+            }
+        }
+        gib += GIB;
+    }
+}
+
 /// Build and activate the identity map. Returns the number of bytes of
 /// page-table memory used.
 pub fn build(plan: &MapPlan) -> u64 {
@@ -80,6 +120,8 @@ pub fn build(plan: &MapPlan) -> u64 {
         }
         gib += GIB;
     }
+    PML4.store(pml4 as u64, core::sync::atomic::Ordering::Relaxed);
+    HUGE.store(plan.huge_1g, core::sync::atomic::Ordering::Relaxed);
     unsafe {
         crate::arch::write_cr3(pml4 as u64);
         // enable global pages

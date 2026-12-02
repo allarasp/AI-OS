@@ -24,6 +24,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("model", "the self-model JSON the AI reasons over"),
     ("ai", "AI status  |  ai <question>  |  ai reset"),
     ("net", "network status"),
+    ("usb", "USB controllers and devices"),
     ("fetch", "fetch <host> [path]: HTTPS GET with verified TLS"),
     ("connect", "connect <anthropic-api-key>: link your Claude account"),
     ("log", "kernel log"),
@@ -134,6 +135,7 @@ pub fn run(line: &str) -> Outcome {
             });
             Outcome::Entries(vec![])
         }
+        "usb" => Outcome::Entries(vec![e(Kind::System, "USB", crate::drivers::xhci::describe())]),
         "log" => Outcome::Entries(vec![e(Kind::System, "kernel log", crate::sys::log::tail(40))]),
         "model" => {
             let j = model::self_model();
@@ -310,7 +312,7 @@ pub fn hw() -> Entry {
     }
     for d in &m.pci {
         let drv = crate::drivers::driver_for(d);
-        if matches!(d.class, 0x01 | 0x02 | 0x03 | 0x0c) {
+        if matches!(d.class, 0x01 | 0x02 | 0x03) || (d.class == 0x0c && d.subclass == 0x03) {
             v.push(format!("{:<9} {} [{}]", short_class(d.class), d.name(), drv));
         }
     }
@@ -325,7 +327,7 @@ fn short_class(c: u8) -> &'static str {
         0x01 => "storage",
         0x02 => "network",
         0x03 => "display",
-        0x0c => "usb/bus",
+        0x0c => "usb",
         _ => "device",
     }
 }
