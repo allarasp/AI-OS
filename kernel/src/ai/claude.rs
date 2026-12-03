@@ -19,7 +19,7 @@ const SYSTEM: &str = "You are the AI control plane of AI-OS, an operating system
 You can observe the machine through tools (self-model, telemetry, benchmarks, kernel log) and change it only through bounded tunables. Every change you make is journaled with your reason. \
 Prefer run_experiment over set_tunable when a benchmark can tell whether a change helps: it measures, compares to a fresh baseline and always rolls back, so you can then commit the winner with set_tunable. \
 Never claim a speedup you did not measure. One-way tunables (risk 'one-way') cannot be set by you; recommend them to the user instead. \
-You also work with the user's files and apps: list_files, read_file and write_file operate on the FAT32 disk (paths like /docs/notes.txt; the /EFI boot folder is read-only, and every file you replace is first copied to /aios/history so the user can undo you). open_app shows an app or opens a file on the user's desktop. File formats: Notes edits plain text (.txt, .md); Sheets opens CSV where cells may hold formulas such as =SUM(B1:B5), =AVERAGE(...), =IF(B4>100,\"high\",\"ok\"); Paint opens 24-bit BMP. When you create a document for the user, save it and open it so they see it. \
+You also work with the user's files and apps: list_files, read_file and write_file operate on the FAT32 disk (paths like /docs/notes.txt; the /EFI boot folder is read-only, and every file you replace is first copied to /aios/history so the user can undo you). open_app shows an app or opens a file on the user's desktop. File formats: Notes edits plain text (.txt, .md); Sheets opens CSV where cells may hold formulas such as =SUM(B1:B5), =AVERAGE(...), =IF(B4>100,\"high\",\"ok\"); Paint opens 24-bit BMP. You can read the web with read_web_page (search via DuckDuckGo's HTML endpoint) and cite what you found. When you create a document for the user, save it and open it so they see it. \
 The user sees your reply on a text console about 90 columns wide: answer in plain text without Markdown headings, tables or bold; short paragraphs and simple '-' lists are fine. Be concise and concrete, and cite numbers you measured.";
 
 fn tools_json() -> &'static str {
@@ -33,7 +33,8 @@ fn tools_json() -> &'static str {
 {"name":"list_files","description":"List a folder on the disk: names, sizes, dates. '/' is the root; '1:/x' selects volume 1.","input_schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false},"strict":true},
 {"name":"read_file","description":"Read a text file (up to 64 KB).","input_schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false},"strict":true},
 {"name":"write_file","description":"Create or replace a text file (UTF-8). A replaced file's old content is kept in /aios/history. The folder must exist unless create_folders is true.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"create_folders":{"type":"boolean"}},"required":["path","content","create_folders"],"additionalProperties":false},"strict":true},
-{"name":"open_app","description":"Show an app on the user's desktop: notes, sheets, paint, files, calculator, monitor. With a path, open that file in the matching app (.csv in sheets, .bmp in paint, other text in notes).","input_schema":{"type":"object","properties":{"app":{"type":"string","enum":["notes","sheets","paint","files","calculator","monitor"]},"path":{"type":"string"}},"required":["app","path"],"additionalProperties":false},"strict":true}
+{"name":"read_web_page","description":"Fetch a web page (https or http) and return its readable text and first links. Use it to look things up; search with https://html.duckduckgo.com/html/?q=words. With show_to_user the page also opens in the Browser on the desktop.","input_schema":{"type":"object","properties":{"url":{"type":"string"},"show_to_user":{"type":"boolean"}},"required":["url","show_to_user"],"additionalProperties":false},"strict":true},
+{"name":"open_app","description":"Show an app on the user's desktop: notes, sheets, paint, files, calculator, monitor. With a path, open that file in the matching app (.csv in sheets, .bmp in paint, other text in notes).","input_schema":{"type":"object","properties":{"app":{"type":"string","enum":["notes","sheets","paint","files","calculator","monitor","browser"]},"path":{"type":"string"}},"required":["app","path"],"additionalProperties":false},"strict":true}
 ]"#
 }
 
@@ -66,6 +67,37 @@ fn bench_json(r: &bench::Result) -> String {
 
 fn int_arg(input: &Node, k: &str) -> Option<i64> {
     input.get(k).and_then(|n| n.num()).map(|f| f as i64)
+}
+
+/// Fetch a page and return its readable text (async: network).
+async fn web_tool(input: &Node) -> (String, bool, Option<Entry>) {
+    let raw = input.get("url").and_then(|n| n.str()).unwrap_or("").trim();
+    let show = matches!(input.get("show_to_user").map(|n| &n.v), Some(json::Value::Bool(true)));
+    let Some(url) = crate::net::web::Url::parse(raw).or_else(|| crate::net::web::Url::parse(&format!("https://{}", raw))) else {
+        return (format!("not a URL: {}", raw), true, None);
+    };
+    if show {
+        crate::ui::desk::request(crate::ui::desk::DeskReq::OpenUrl(url.to_string()));
+    }
+    match crate::net::web::get(&url).await {
+        Ok(p) => {
+            let text = String::from_utf8_lossy(&p.body).into_owned();
+            let doc = crate::web::html::parse(&text);
+            let mut t = doc.text();
+            if t.len() > 60_000 {
+                let mut cut = 60_000;
+                while !t.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                t.truncate(cut);
+                t.push_str("\n[truncated]");
+            }
+            let links: Vec<String> = doc.links.iter().take(40).filter_map(|l| url.join(l)).map(|u| u.to_string()).collect();
+            let card = Entry::new(Kind::Ai, "Claude read a web page", vec![p.url.to_string()]);
+            (format!("URL: {}\nHTTP {}\n\n{}\n\nFirst links:\n{}", p.url.to_string(), p.status, t, links.join("\n")), false, Some(card))
+        }
+        Err(e) => (e, true, None),
+    }
 }
 
 /// Execute one tool call. Returns (result text, is_error, card for the UI).
@@ -200,6 +232,7 @@ fn run_tool(name: &str, input: &Node) -> (String, bool, Option<Entry>) {
                     "files" => AppId::Files,
                     "calculator" => AppId::Calc,
                     "monitor" => AppId::Monitor,
+                    "browser" => AppId::Browser,
                     _ => return (format!("unknown app {}", app), true, None),
                 };
                 request(DeskReq::OpenApp(id));
@@ -344,7 +377,7 @@ pub async fn converse(prompt: String) {
                 for (id, name, input) in calls {
                     super::set_activity(&format!("running {}", name));
                     crate::info!("ai: tool {} {}", name, input.raw(&text));
-                    let (out, is_err, card) = run_tool(&name, &input);
+                    let (out, is_err, card) = if name == "read_web_page" { web_tool(&input).await } else { run_tool(&name, &input) };
                     if let Some(c) = card {
                         post(c);
                     }

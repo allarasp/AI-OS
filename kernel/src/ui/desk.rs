@@ -13,7 +13,7 @@
 //! straight onto the framebuffer, so moving it costs two small rectangle
 //! copies instead of a frame.
 
-use super::apps::{calc::Calc, circuits::Circuits, editor::Editor, files::Files, monitor::Monitor, paint::Paint, settings::Settings, sheet::Sheet};
+use super::apps::{browser::Browser, calc::Calc, circuits::Circuits, editor::Editor, files::Files, monitor::Monitor, paint::Paint, settings::Settings, sheet::Sheet};
 use super::theme::*;
 use super::{shell, Console, Entry, Surface};
 use crate::gfx::{mix, rgb, Canvas, Color, Screen, Size};
@@ -44,9 +44,10 @@ pub enum AppId {
     Sheets,
     Circuits,
     Settings,
+    Browser,
 }
 
-const DOCK: [(AppId, &str); 9] = [(AppId::Console, "Claude"), (AppId::Files, "Files"), (AppId::Notes, "Notes"), (AppId::Sheets, "Sheets"), (AppId::Paint, "Paint"), (AppId::Calc, "Calculator"), (AppId::Circuits, "Circuits (game)"), (AppId::Monitor, "Monitor"), (AppId::Settings, "Settings")];
+const DOCK: [(AppId, &str); 10] = [(AppId::Console, "Claude"), (AppId::Browser, "Browser"), (AppId::Files, "Files"), (AppId::Notes, "Notes"), (AppId::Sheets, "Sheets"), (AppId::Paint, "Paint"), (AppId::Calc, "Calculator"), (AppId::Circuits, "Circuits (game)"), (AppId::Monitor, "Monitor"), (AppId::Settings, "Settings")];
 
 /// Requests from apps to the desktop (open another app, ...).
 pub enum DeskReq {
@@ -57,6 +58,9 @@ pub enum DeskReq {
     OpenImage { vol: usize, path: String, data: Vec<u8> },
     OpenSheet { vol: usize, path: String, data: Vec<u8> },
     OpenApp(AppId),
+    /// something changed in the background (a page finished loading)
+    Redraw,
+    OpenUrl(String),
 }
 
 static REQUESTS: crate::sys::sync::IrqLock<Vec<DeskReq>> = crate::sys::sync::IrqLock::new(Vec::new());
@@ -238,13 +242,14 @@ impl App {
             AppId::Sheets => ((aw - 860.min(aw - 24)) / 2, ay + 20, 860.min(aw - 24), (ah - 40).min(600)),
             AppId::Circuits => (aw / 2 - 300, ay + 16, 600, (ah - 32).min(620)),
             AppId::Settings => (aw / 2 - 380, ay + 30, 760.min(aw - 24), (ah - 60).min(500)),
+            AppId::Browser => ((aw - 1100.min(aw - 24)) / 2, ay + 8, 1100.min(aw - 24), ah - 16),
         }
     }
 
     /// Open an app, or bring its window to the front (Notes always opens
     /// a new window).
     pub fn open(&mut self, app: AppId) {
-        if !matches!(app, AppId::Notes | AppId::Paint | AppId::Sheets) {
+        if !matches!(app, AppId::Notes | AppId::Paint | AppId::Sheets | AppId::Browser) {
             if let Some(i) = self.wins.iter().position(|w| w.app == app) {
                 self.raise(i);
                 return;
@@ -259,6 +264,7 @@ impl App {
             AppId::Sheets => Content::App(Box::new(Sheet::new())),
             AppId::Circuits => Content::App(Box::new(Circuits::new())),
             AppId::Settings => Content::App(Box::new(Settings::new())),
+            AppId::Browser => Content::App(Box::new(Browser::new())),
             AppId::Paint => {
                 let (_, _, w, h) = self.default_rect(AppId::Paint);
                 Content::App(Box::new(Paint::new(w - 2 - 76 - 20, h - TITLE_H - 1 - 26 - 18)))
@@ -347,6 +353,12 @@ impl App {
                 }
                 DeskReq::OpenFiles => self.open(AppId::Files),
                 DeskReq::OpenApp(a) => self.open(a),
+                DeskReq::Redraw => {}
+                DeskReq::OpenUrl(u) => {
+                    let mut b = Browser::new();
+                    b.navigate(&u);
+                    self.open_with(AppId::Browser, Content::App(Box::new(b)));
+                }
                 DeskReq::OpenSheet { vol, path, data } => self.open_with(AppId::Sheets, Content::App(Box::new(Sheet::open_csv(vol, path, &data)))),
                 DeskReq::OpenImage { vol, path, data } => match Paint::open(vol, path, &data) {
                     Ok(p) => self.open_with(AppId::Paint, Content::App(Box::new(p))),
@@ -816,6 +828,17 @@ impl App {
                     cv.round_rect(x + 13, y + 8, w - 26, h - 16, 3, TEXT);
                     for k in 0..4 {
                         cv.fill(x + 17, y + 14 + k * 6, if k == 3 { 10 } else { w - 34 }, 2, if k == 0 { AI } else { DIM });
+                    }
+                }
+                AppId::Browser => {
+                    cv.circle(cx, cy, 15, ACCENT);
+                    cv.circle(cx, cy, 13, mix(ACCENT, BG, 150));
+                    cv.fill(cx - 13, cy - 1, 26, 2, ACCENT);
+                    cv.fill(cx - 1, cy - 13, 2, 26, ACCENT);
+                    for (dx, r) in [(0, 6), (0, 10)] {
+                        let _ = dx;
+                        cv.fill(cx - r, cy - 7, 2 * r, 1, ACCENT);
+                        cv.fill(cx - r, cy + 6, 2 * r, 1, ACCENT);
                     }
                 }
                 AppId::Settings => {

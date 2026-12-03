@@ -74,41 +74,161 @@ fn names(cert: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((issuer, subject))
 }
 
-// ----------------------------------------------------------------- verifier
+/// Mozilla's root store (tools/update_roots.py): [u16 name][name][u16 len][DER]...
+static WEB_ROOTS: &[u8] = include_bytes!("../../certs/roots.bin");
 
-pub struct PinnedVerifier {
+/// Which certificate authorities a connection trusts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Trust {
+    /// only the two roots that serve api.anthropic.com (the API key never
+    /// depends on the rest of the web PKI)
+    Pinned,
+    /// the full Mozilla root store, for browsing
+    Web,
+}
+
+fn web_roots() -> impl Iterator<Item = (&'static str, &'static [u8])> {
+    let mut i = 0usize;
+    core::iter::from_fn(move || {
+        let b = WEB_ROOTS;
+        if i + 2 > b.len() {
+            return None;
+        }
+        let nl = u16::from_le_bytes([b[i], b[i + 1]]) as usize;
+        let name = core::str::from_utf8(b.get(i + 2..i + 2 + nl)?).unwrap_or("?");
+        let j = i + 2 + nl;
+        let dl = u16::from_le_bytes([*b.get(j)?, *b.get(j + 1)?]) as usize;
+        let der = b.get(j + 2..j + 2 + dl)?;
+        i = j + 2 + dl;
+        Some((name, der))
+    })
+}
+
+/// All dNSName entries of a certificate's subjectAltName.
+fn san_names(cert: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some((_, certseq, _)) = tlv(cert) else { return out };
+    let Some((_, tbs, _)) = tlv(certseq) else { return out };
+    let mut r = tbs;
+    while let Some((tag, body, rest)) = tlv(r) {
+        if tag == 0xa3 {
+            // [3] extensions: SEQUENCE OF Extension
+            let Some((_, exts, _)) = tlv(body) else { break };
+            let mut e = exts;
+            while let Some((_, ext, more)) = tlv(e) {
+                if let Some((0x06, oid, after)) = tlv(ext) {
+                    if oid == [0x55, 0x1d, 0x11] {
+                        let mut v = after;
+                        if let Some((0x01, _, a2)) = tlv(v) {
+                            v = a2; // critical flag
+                        }
+                        if let Some((0x04, octets, _)) = tlv(v) {
+                            if let Some((_, names, _)) = tlv(octets) {
+                                let mut g = names;
+                                while let Some((t, val, gr)) = tlv(g) {
+                                    if t == 0x82 {
+                                        if let Ok(n) = core::str::from_utf8(val) {
+                                            out.push(String::from(n));
+                                        }
+                                    }
+                                    g = gr;
+                                }
+                            }
+                        }
+                    }
+                }
+                e = more;
+            }
+        }
+        r = rest;
+    }
+    out
+}
+
+/// RFC 6125: exact match, or "*." covering exactly one leftmost label.
+fn host_matches(pattern: &str, host: &str) -> bool {
+    let (p, h) = (pattern.to_ascii_lowercase(), host.to_ascii_lowercase());
+    if let Some(rest) = p.strip_prefix("*.") {
+        match h.split_once('.') {
+            Some((label, hrest)) => !label.is_empty() && hrest == rest && rest.contains('.'),
+            None => false,
+        }
+    } else {
+        p == h
+    }
+}
+
+pub struct ChainVerifier {
     host: String,
+    trust: Trust,
     inner: Option<CertVerifier<'static, Aes128GcmSha256, WallClock, 8192>>,
     pub anchor: &'static str,
 }
 
-impl TlsVerifier<Aes128GcmSha256> for PinnedVerifier {
+impl ChainVerifier {
+    pub fn new(trust: Trust) -> Self {
+        ChainVerifier { host: String::new(), trust, inner: None, anchor: "" }
+    }
+}
+
+impl TlsVerifier<Aes128GcmSha256> for ChainVerifier {
     fn set_hostname_verification(&mut self, hostname: &str) -> Result<(), TlsError> {
         self.host = String::from(hostname);
         Ok(())
     }
 
     fn verify_certificate(&mut self, transcript: &<Aes128GcmSha256 as embedded_tls::TlsCipherSuite>::Hash, mut cert: CertificateRef) -> Result<(), TlsError> {
-        // Find the first certificate in the server's chain that was issued by
-        // one of our anchors; everything after it (e.g. cross-signs to other
-        // roots) is irrelevant to our trust decision.
-        for (name, der) in ROOTS {
-            let Some((_, anchor_subject)) = names(der) else { continue };
-            let pos = cert.entries.iter().position(|e| match e {
-                embedded_tls::CertificateEntryRef::X509(c) => names(c).map(|(iss, _)| iss == anchor_subject).unwrap_or(false),
-                _ => false,
-            });
-            if let Some(j) = pos {
-                cert.entries.truncate(j + 1);
-                let mut v = CertVerifier::new(Certificate::X509(*der));
-                v.set_hostname_verification(&self.host)?;
-                v.verify_certificate(transcript, cert)?;
-                self.inner = Some(v);
-                self.anchor = name;
-                return Ok(());
+        fn x509<'a>(e: &embedded_tls::CertificateEntryRef<'a>) -> Option<&'a [u8]> {
+            match e {
+                embedded_tls::CertificateEntryRef::X509(c) => Some(c),
+                _ => None,
             }
         }
-        crate::warn!("tls: {} presented a chain not issued by any pinned root", self.host);
+        // hostname: checked here against every SAN (embedded-tls keeps only
+        // the first three, which is not enough for large sites)
+        let leaf = cert.entries.first().and_then(x509).ok_or(TlsError::InvalidCertificate)?;
+        let sans = san_names(leaf);
+        let Some(matched) = sans.iter().find(|n| host_matches(n, &self.host)) else {
+            crate::warn!("tls: {} is not among the certificate's {} names", self.host, sans.len());
+            return Err(TlsError::InvalidCertificate);
+        };
+        // embedded-tls verifies the chain and validity; give it a name its
+        // own (truncated) SAN list is sure to contain
+        let first = sans.first().cloned().unwrap_or_default();
+        let inner_host = if let Some(rest) = first.strip_prefix("*.") { format!("aios.{}", rest) } else { first };
+        let _ = matched;
+        // the first certificate in the chain issued by a trusted root
+        let pinned = ROOTS.iter().copied();
+        let candidates: Vec<(&'static str, &'static [u8])> = if self.trust == Trust::Pinned { pinned.collect() } else { web_roots().collect() };
+        let mut found: Option<(usize, &'static str, &'static [u8])> = None;
+        'outer: for (j, e) in cert.entries.iter().enumerate() {
+            let Some(c) = x509(e) else { continue };
+            let Some((issuer, _)) = names(c) else { continue };
+            for &(name, der) in &candidates {
+                if names(der).map(|(_, subj)| subj == issuer).unwrap_or(false) {
+                    found = Some((j, name, der));
+                    break 'outer;
+                }
+            }
+        }
+        if let Some((j, name, der)) = found {
+            cert.entries.truncate(j + 1);
+            let mut v = CertVerifier::new(Certificate::X509(der));
+            v.set_hostname_verification(&inner_host)?;
+            match v.verify_certificate(transcript, cert) {
+                Ok(()) => {
+                    self.inner = Some(v);
+                    self.anchor = name;
+                    return Ok(());
+                }
+                Err(e) => {
+                    crate::warn!("tls: {}: chain to {} failed: {:?}", self.host, name, e);
+                    return Err(TlsError::InvalidCertificate);
+                }
+            }
+        }
+        cert.entries.clear();
+        crate::warn!("tls: {}: no trusted chain ({})", self.host, if self.trust == Trust::Pinned { "pinned roots" } else { "Mozilla roots" });
         Err(TlsError::InvalidCertificate)
     }
 
@@ -119,7 +239,7 @@ impl TlsVerifier<Aes128GcmSha256> for PinnedVerifier {
 
 pub struct Provider {
     rng: crate::sys::rng::HwRng,
-    verifier: PinnedVerifier,
+    verifier: ChainVerifier,
 }
 
 impl CryptoProvider for Provider {
@@ -157,18 +277,34 @@ fn tls_err(e: TlsError) -> String {
     }
 }
 
-/// HTTPS request; `on_chunk` sees body bytes as they arrive.
+/// HTTPS request to the Claude API (pinned roots); `on_chunk` sees body
+/// bytes as they arrive.
 pub async fn request(method: &str, host: &str, path: &str, headers: &[(&str, &str)], body: &[u8], on_chunk: impl FnMut(&[u8])) -> Result<Response, String> {
+    request_with(Trust::Pinned, method, host, 443, path, headers, body, on_chunk).await
+}
+
+/// HTTPS request with a chosen trust store and port.
+#[allow(clippy::too_many_arguments)]
+pub async fn request_with(trust: Trust, method: &str, host: &str, port: u16, path: &str, headers: &[(&str, &str)], body: &[u8], on_chunk: impl FnMut(&[u8])) -> Result<Response, String> {
     let ip = super::resolve(host).await.map_err(|e| format!("{} ({})", e, host))?;
-    let tcp = super::connect(ip, 443).await.map_err(|e| format!("{} ({}:443)", e, ip))?;
+    let tcp = super::connect(ip, port).await.map_err(|e| format!("{} ({}:{})", e, ip, port))?;
     let mut rbuf = vec![0u8; 16_640].into_boxed_slice();
     let mut wbuf = vec![0u8; 16_640].into_boxed_slice();
     let mut tls: TlsConnection<'_, TcpStream, Aes128GcmSha256> = TlsConnection::new(tcp, &mut rbuf, &mut wbuf);
     let config = TlsConfig::new().with_server_name(host);
-    let provider = Provider { rng: crate::sys::rng::HwRng, verifier: PinnedVerifier { host: String::new(), inner: None, anchor: "" } };
+    let provider = Provider { rng: crate::sys::rng::HwRng, verifier: ChainVerifier::new(trust) };
+    let t0 = crate::time::uptime_ms();
     tls.open(TlsContext::new(&config, provider)).await.map_err(tls_err)?;
+    let t1 = crate::time::uptime_ms();
     let r = exchange(&mut tls, method, host, path, headers, body, on_chunk).await;
-    let _ = tls.close().await;
+    let t2 = crate::time::uptime_ms();
+    // the response is complete; the close_notify is a courtesy, so do not
+    // wait long for it (some servers never acknowledge it)
+    let _ = crate::sys::task::timeout(500, tls.close()).await;
+    let t3 = crate::time::uptime_ms();
+    if t3 - t0 > 3000 {
+        crate::info!("https {}: handshake {} ms, exchange {} ms, close {} ms ({})", host, t1 - t0, t2 - t1, t3 - t2, r.as_ref().map(|x| x.body.len()).unwrap_or(0));
+    }
     r
 }
 
@@ -261,12 +397,22 @@ where
                     break;
                 }
             }
-            let n = s.read(&mut buf[..]).await.map_err(e)?;
+            // without a length, the end of the body is the end of the
+            // connection; servers often skip TLS close_notify, so a read
+            // error here means the same thing
+            let n = match s.read(&mut buf[..]).await {
+                Ok(n) => n,
+                Err(_) if length.is_none() => 0,
+                Err(x) => return Err(e(x)),
+            };
             if n == 0 {
                 break;
             }
             on_chunk(&buf[..n]);
             resp.body.extend_from_slice(&buf[..n]);
+            if resp.body.len() > 16 << 20 {
+                return Err(String::from("response larger than 16 MB"));
+            }
         }
     }
     Ok(resp)

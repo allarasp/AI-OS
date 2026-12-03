@@ -33,6 +33,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("mkdir", "mkdir <path>: create a folder"),
     ("write", "write <path> <text>: create or replace a text file"),
     ("disks", "SATA disks and the AI-OS boot files on them"),
+    ("open", "open <app | address | search words>: e.g. open err.ee"),
     ("ping", "ping [ip|host]: test the network path (default: the gateway)"),
     ("dev", "remote development from Claude Code: status, 'dev unpair'"),
     ("log", "kernel log"),
@@ -173,6 +174,45 @@ pub fn run(line: &str) -> Outcome {
                 v.push(format!("disk{}  AI-OS boot file {} ({} KB, partition at LBA {})", d, path, size / 1024, part));
             }
             Outcome::Entries(vec![e(Kind::System, "storage", v)])
+        }
+        "open" | "browse" => {
+            use crate::ui::desk::{request, AppId, DeskReq};
+            let app = match rest.to_ascii_lowercase().as_str() {
+                "" | "browser" | "web" => Some(AppId::Browser),
+                "files" => Some(AppId::Files),
+                "notes" => Some(AppId::Notes),
+                "sheets" => Some(AppId::Sheets),
+                "paint" => Some(AppId::Paint),
+                "calculator" | "calc" => Some(AppId::Calc),
+                "monitor" => Some(AppId::Monitor),
+                "settings" => Some(AppId::Settings),
+                "circuits" | "game" => Some(AppId::Circuits),
+                _ => None,
+            };
+            match app {
+                Some(a) => request(DeskReq::OpenApp(a)),
+                None => request(DeskReq::OpenUrl(String::from(rest))),
+            }
+            Outcome::Entries(vec![])
+        }
+        "get" | "curl" => {
+            let Some(url) = crate::net::web::Url::parse(rest).or_else(|| crate::net::web::Url::parse(&format!("https://{}", rest))) else {
+                return Outcome::Entries(vec![e(Kind::Error, "get", vec!["usage: get <url>".into()])]);
+            };
+            crate::sys::task::spawn("get", async move {
+                let t0 = crate::time::uptime_ms();
+                let card = match crate::net::web::get(&url).await {
+                    Ok(p) => {
+                        let mut v = vec![format!("HTTP {} · {} · {} bytes · {} ms{}", p.status, p.content_type, p.body.len(), crate::time::uptime_ms() - t0, if p.secure { " · TLS verified" } else { " · not encrypted" })];
+                        v.push(format!("final URL {}", p.url.to_string()));
+                        v.extend(String::from_utf8_lossy(&p.body[..p.body.len().min(600)]).lines().take(5).map(|l| l.chars().take(120).collect::<String>()));
+                        e(Kind::Good, &url.to_string(), v)
+                    }
+                    Err(er) => e(Kind::Error, &url.to_string(), vec![er]),
+                };
+                crate::ai::OUTBOX.lock().push(card);
+            });
+            Outcome::Entries(vec![])
         }
         "ping" => {
             let target = String::from(if rest.is_empty() { "" } else { rest });

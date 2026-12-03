@@ -48,11 +48,11 @@ def click(x, y):
 print("shot:", vm.shot("00-desktop"))
 # dock: 3 tiles of 48 px, 12 px apart, centred at the bottom (1280x800)
 W, H = 1280, 800
-n, tile, gap = 9, 48, 12
+n, tile, gap = 10, 48, 12
 total = n * tile + (n - 1) * gap + 28
 x0 = (W - total) // 2 + 14
 ty = H - 64 + 8 + 24
-click(x0 + 5 * (tile + gap) + 24, ty)  # calculator
+click(x0 + 6 * (tile + gap) + 24, ty)  # calculator
 print("shot:", vm.shot("01-calc-open"))
 for k in "12+30*2=":
     vm.type(k)

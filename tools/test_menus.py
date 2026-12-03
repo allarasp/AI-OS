@@ -67,9 +67,9 @@ time.sleep(0.4)
 print("shot:", vm.shot("02-power-menu"))
 keys("esc")
 # Files via the dock (index 1 of 9)
-n, tile, gap = 9, 48, 12
+n, tile, gap = 10, 48, 12
 x0 = (W - (n * tile + (n - 1) * gap + 28)) // 2 + 14
-click(x0 + 1 * (tile + gap) + 24, H - 64 + 8 + 24)
+click(x0 + 2 * (tile + gap) + 24, H - 64 + 8 + 24)
 time.sleep(0.8)
 # navigate: root listing has aios, EFI, work... select "work": type to move is not supported, use End/Up
 keys("end")  # last entry (files sort after folders; work is a folder: aios, EFI, work)
@@ -96,7 +96,7 @@ vm.type("y\n")
 time.sleep(0.8)
 print("shot:", vm.shot("05-deleted"))
 # Notes: type, select all, copy, paste at the end, save
-click(x0 + 2 * (tile + gap) + 24, H - 64 + 8 + 24)
+click(x0 + 3 * (tile + gap) + 24, H - 64 + 8 + 24)
 time.sleep(0.8)
 vm.type("hello")
 keys("ctrl-a", "ctrl-c", "end", "ctrl-v", "ctrl-s")
@@ -106,7 +106,7 @@ for _ in range(20):
 vm.type("/work/clip.txt\n")
 time.sleep(0.8)
 # Settings via dock (index 8)
-click(x0 + 8 * (tile + gap) + 24, H - 64 + 8 + 24)
+click(x0 + 9 * (tile + gap) + 24, H - 64 + 8 + 24)
 time.sleep(0.8)
 print("shot:", vm.shot("06-settings"))
 vm.quit()

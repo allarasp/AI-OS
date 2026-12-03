@@ -200,9 +200,27 @@ impl Canvas {
                 None => match ch {
                     '€' => (get_raster('C', weight, rh), 1),
                     'ˇ' => (get_raster('v', weight, rh), 2),
+                    '•' | '●' | '▪' | '■' => (None, 3),
+                    '◦' | '○' | '▫' | '□' | '▣' => (None, 4),
+                    '—' | '–' | '‒' | '−' => (get_raster('-', weight, rh), 0),
+                    '“' | '”' | '„' | '«' | '»' => (get_raster('"', weight, rh), 0),
+                    '‘' | '’' | '‚' | '′' => (get_raster('\'', weight, rh), 0),
+                    '…' => (get_raster('.', weight, rh), 0),
+                    '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{feff}' => (None, 5),
                     _ => (get_raster('?', weight, rh), 0),
                 },
             };
+            if extra == 3 || extra == 4 {
+                let h = rh.val() as i32;
+                let r = (cw / 4).max(2);
+                self.circle(cx + cw / 2, y + h / 2, r, c);
+                if extra == 4 {
+                    self.circle(cx + cw / 2, y + h / 2, r - 1, mix(c, 0, 255));
+                }
+            }
+            if extra == 5 {
+                continue; // zero-width: no advance
+            }
             if let Some(g) = g {
                 if cx + cw > self.clip.0 {
                     let h = g.height() as i32;

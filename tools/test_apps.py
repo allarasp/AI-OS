@@ -30,7 +30,7 @@ vm.type("mkdir /docs\n")
 time.sleep(0.5)
 # open Notes through the dock: dock tile 3 (index 2) at 1280x800
 W, H = 1280, 800
-n, tile, gap = 9, 48, 12
+n, tile, gap = 10, 48, 12
 x0 = (W - (n * tile + (n - 1) * gap + 28)) // 2 + 14
 pos = [W // 2, H // 2]
 
@@ -55,7 +55,7 @@ def click(x, y):
     time.sleep(0.4)
 
 
-click(x0 + 2 * (tile + gap) + 24, H - 64 + 8 + 24)  # Notes
+click(x0 + 3 * (tile + gap) + 24, H - 64 + 8 + 24)  # Notes
 vm.type("Shopping list\n")
 vm.type("- milk\n- bread")
 key("ctrl-s")
@@ -66,7 +66,7 @@ for _ in range(20):
 vm.type("/docs/Shopping list.txt\n")
 time.sleep(0.8)
 print("shot:", vm.shot("01-note-saved"))
-click(x0 + 1 * (tile + gap) + 24, H - 64 + 8 + 24)  # Files
+click(x0 + 2 * (tile + gap) + 24, H - 64 + 8 + 24)  # Files
 time.sleep(0.8)
 print("shot:", vm.shot("02-files"))
 vm.quit()

@@ -1,0 +1,202 @@
+//! Fetching web pages: URLs, redirects, gzip, plain HTTP and HTTPS (with
+//! the Mozilla root store).
+
+use super::https::{self, Response, Trust};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Url {
+    pub https: bool,
+    pub host: String,
+    pub port: u16,
+    /// path + query, always starting with '/'
+    pub path: String,
+}
+
+impl Url {
+    pub fn parse(s: &str) -> Option<Url> {
+        let s = s.trim();
+        let (https, rest) = if let Some(r) = s.strip_prefix("https://") {
+            (true, r)
+        } else if let Some(r) = s.strip_prefix("http://") {
+            (false, r)
+        } else {
+            return None;
+        };
+        let (hostport, path) = match rest.find(|c| c == '/' || c == '?' || c == '#') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, "/"),
+        };
+        let hostport = hostport.rsplit('@').next().unwrap_or(hostport);
+        let (host, port) = match hostport.rsplit_once(':') {
+            Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => (h, p.parse().ok()?),
+            _ => (hostport, if https { 443 } else { 80 }),
+        };
+        if host.is_empty() {
+            return None;
+        }
+        let path = path.split('#').next().unwrap_or("/");
+        let path = if path.starts_with('?') { format!("/{}", path) } else if path.is_empty() { String::from("/") } else { String::from(path) };
+        Some(Url { https, host: host.to_ascii_lowercase(), port, path })
+    }
+
+    pub fn to_string(&self) -> String {
+        let default = if self.https { 443 } else { 80 };
+        if self.port == default {
+            format!("{}://{}{}", if self.https { "https" } else { "http" }, self.host, self.path)
+        } else {
+            format!("{}://{}:{}{}", if self.https { "https" } else { "http" }, self.host, self.port, self.path)
+        }
+    }
+
+    /// Resolve a link found on this page.
+    pub fn join(&self, href: &str) -> Option<Url> {
+        let href = href.trim();
+        if href.starts_with("http://") || href.starts_with("https://") {
+            return Url::parse(href);
+        }
+        if let Some(r) = href.strip_prefix("//") {
+            return Url::parse(&format!("{}://{}", if self.https { "https" } else { "http" }, r));
+        }
+        if href.starts_with('#') || href.is_empty() {
+            return Some(self.clone());
+        }
+        let scheme_like = href.split(|c| c == '/' || c == '?').next().unwrap_or("").contains(':');
+        if scheme_like {
+            return None; // mailto:, javascript:, data: ...
+        }
+        let base = self.path.split(|c| c == '?' || c == '#').next().unwrap_or("/");
+        let joined = if href.starts_with('/') {
+            String::from(href)
+        } else if href.starts_with('?') {
+            format!("{}{}", base, href)
+        } else {
+            let dir = &base[..base.rfind('/').map(|i| i + 1).unwrap_or(1)];
+            format!("{}{}", dir, href)
+        };
+        // normalise . and ..
+        let (p, q) = match joined.find(|c| c == '?' || c == '#') {
+            Some(i) => (&joined[..i], &joined[i..]),
+            None => (joined.as_str(), ""),
+        };
+        let mut parts: Vec<&str> = Vec::new();
+        for seg in p.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                s => parts.push(s),
+            }
+        }
+        let mut path = String::from("/");
+        path.push_str(&parts.join("/"));
+        if p.ends_with('/') && !path.ends_with('/') {
+            path.push('/');
+        }
+        path.push_str(q.split('#').next().unwrap_or(""));
+        Some(Url { https: self.https, host: self.host.clone(), port: self.port, path })
+    }
+}
+
+/// Percent-encode a form/query value.
+pub fn encode(s: &str) -> String {
+    let mut o = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => o.push(b as char),
+            b' ' => o.push('+'),
+            _ => o.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    o
+}
+
+pub fn decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => {
+                if let Ok(v) = u8::from_str_radix(core::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("zz"), 16) {
+                    out.push(v);
+                    i += 2;
+                } else {
+                    out.push(b'%');
+                }
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub struct Page {
+    pub url: Url,
+    pub status: u16,
+    pub content_type: String,
+    pub body: Vec<u8>,
+    pub secure: bool,
+}
+
+fn gunzip(d: &[u8]) -> Option<Vec<u8>> {
+    if d.len() < 18 || d[0] != 0x1f || d[1] != 0x8b || d[2] != 8 {
+        return None;
+    }
+    let flags = d[3];
+    let mut i = 10;
+    if flags & 4 != 0 {
+        let xl = u16::from_le_bytes([d[i], d[i + 1]]) as usize;
+        i += 2 + xl;
+    }
+    for bit in [8u8, 16] {
+        if flags & bit != 0 {
+            while i < d.len() && d[i] != 0 {
+                i += 1;
+            }
+            i += 1;
+        }
+    }
+    if flags & 2 != 0 {
+        i += 2;
+    }
+    miniz_oxide::inflate::decompress_to_vec_with_limit(d.get(i..)?, 64 << 20).ok()
+}
+
+/// Inflate a gzip or zlib/deflate body if the server compressed it.
+pub fn decode_body(r: &Response) -> Vec<u8> {
+    match r.header("content-encoding").map(|v| v.to_ascii_lowercase()) {
+        Some(e) if e.contains("gzip") => gunzip(&r.body).unwrap_or_else(|| r.body.clone()),
+        Some(e) if e.contains("deflate") => miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&r.body, 64 << 20)
+            .or_else(|_| miniz_oxide::inflate::decompress_to_vec_with_limit(&r.body, 64 << 20))
+            .unwrap_or_else(|_| r.body.clone()),
+        _ => r.body.clone(),
+    }
+}
+
+/// GET a URL, following up to 8 redirects.
+pub async fn get(url: &Url) -> Result<Page, String> {
+    let mut url = url.clone();
+    for _ in 0..8 {
+        let hdrs = [("Accept", "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5"), ("Accept-Encoding", "gzip, deflate"), ("Accept-Language", "et,en;q=0.8")];
+        let r = if url.https {
+            https::request_with(Trust::Web, "GET", &url.host, url.port, &url.path, &hdrs, &[], |_| {}).await?
+        } else {
+            https::request_plain("GET", &url.host, url.port, &url.path, &hdrs, &[], |_| {}).await?
+        };
+        if matches!(r.status, 301 | 302 | 303 | 307 | 308) {
+            let loc = r.header("location").ok_or("redirect without a location")?;
+            url = url.join(loc).ok_or_else(|| format!("cannot follow redirect to {}", loc))?;
+            continue;
+        }
+        let ct = r.header("content-type").unwrap_or("").to_string();
+        let body = decode_body(&r);
+        return Ok(Page { secure: url.https, url, status: r.status, content_type: ct, body });
+    }
+    Err(String::from("too many redirects"))
+}

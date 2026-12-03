@@ -9,6 +9,7 @@ pub mod e1000e;
 pub mod https;
 pub mod pair;
 pub mod tcp;
+pub mod web;
 
 use crate::sys::sync::IrqLock;
 use alloc::format;

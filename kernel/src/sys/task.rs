@@ -63,3 +63,15 @@ pub async fn yield_now() {
     })
     .await
 }
+
+/// Run `f` for at most `ms` milliseconds; None if it did not finish.
+pub async fn timeout<F: Future>(ms: u64, f: F) -> Option<F::Output> {
+    let deadline = crate::time::uptime_ms() + ms;
+    let mut f = Box::pin(f);
+    core::future::poll_fn(move |cx| match f.as_mut().poll(cx) {
+        core::task::Poll::Ready(v) => core::task::Poll::Ready(Some(v)),
+        core::task::Poll::Pending if crate::time::uptime_ms() > deadline => core::task::Poll::Ready(None),
+        core::task::Poll::Pending => core::task::Poll::Pending,
+    })
+    .await
+}

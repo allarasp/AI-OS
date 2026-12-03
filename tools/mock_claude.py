@@ -49,7 +49,7 @@ class H(BaseHTTPRequestHandler):
                 problems.append(f"roles not alternating: {roles}")
         if req.get("model") != "claude-opus-5-5":
             problems.append(f"model {req.get('model')}")
-        if {t["name"] for t in req.get("tools", [])} != {"get_self_model", "get_telemetry", "run_benchmark", "run_experiment", "set_tunable", "read_log", "list_files", "read_file", "write_file", "open_app"}:
+        if {t["name"] for t in req.get("tools", [])} != {"get_self_model", "get_telemetry", "run_benchmark", "run_experiment", "set_tunable", "read_log", "list_files", "read_file", "write_file", "open_app", "read_web_page"}:
             problems.append("tool set differs")
         for m in msgs:
             if m["role"] == "assistant" and m["content"][0] != THINK:
