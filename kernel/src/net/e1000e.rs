@@ -130,8 +130,8 @@ impl E1000 {
             return None;
         }
         d.enable_bus_master();
-        let rx = crate::mm::regions::alloc_dma32((N_RX * 16) as u64, 128)?;
-        let tx = crate::mm::regions::alloc_dma32((N_TX * 16) as u64, 128)?;
+        let rx = crate::mm::regions::alloc_dma32((N_RX * 16) as u64, (N_RX * 16) as u64)?;
+        let tx = crate::mm::regions::alloc_dma32((N_TX * 16) as u64, (N_TX * 16) as u64)?;
         let rx_bufs = crate::mm::regions::alloc_dma32((N_RX * BUF) as u64, 4096)?;
         let tx_bufs = crate::mm::regions::alloc_dma32((N_TX * BUF) as u64, 4096)?;
         let mut n = E1000 {
@@ -167,21 +167,16 @@ impl E1000 {
         self.w(RCTL, 0);
         self.w(TCTL, 0);
         crate::time::spin_us(10_000);
-        if !self.pch {
-            // full MAC reset on discrete parts
-            self.w(CTRL, self.r(CTRL) | (1 << 26));
-            crate::time::spin_us(20_000);
-            for _ in 0..1000 {
-                if self.r(CTRL) & (1 << 26) == 0 {
-                    break;
-                }
-                crate::time::spin_us(100);
-            }
-            self.w(IMC, 0xffff_ffff);
-        }
         if self.pch {
+            // undocumented FEXTNVM11 bit: without it a reset can hang the
+            // whole datapath on I219 (iPXE INTEL_RST_HANG, Linux MULR fix)
+            self.w(FEXTNVM11, self.r(FEXTNVM11) | (1 << 13));
             self.pch_prepare();
         }
+        // MAC reset: the only reliable way to clear transmit/receive rings
+        // the firmware's driver left behind. On PCH parts the PHY is left
+        // alone (its reset is broken there: iPXE INTEL_NO_PHY_RST).
+        self.mac_reset();
         // Tell the management engine a driver is now in charge.
         self.w(CTRL_EXT, self.r(CTRL_EXT) | (1 << 28));
         // Link up, auto-speed detection; clear PHY reset / link reset.
@@ -211,10 +206,8 @@ impl E1000 {
         self.w(RDT, (N_RX - 1) as u32);
         self.rx_next = 0;
         // Queue enable (bit 25) is ignored by the 82574 but required on the
-        // PCH parts: the firmware driver disables the queues when it stops.
-        // GRAN=1 (descriptor units), WTHRESH=1 so every descriptor is
-        // written back promptly.
-        self.w(RXDCTL, (self.r(RXDCTL) & !0x003f_3f3f) | (1 << 25) | (1 << 24) | (1 << 16));
+        // PCH parts.
+        self.w(RXDCTL, self.r(RXDCTL) | (1 << 25));
         // EN | BAM (broadcast) | SECRC (strip CRC) | 2 KiB buffers
         self.w(RCTL, (1 << 1) | (1 << 15) | (1 << 26));
 
@@ -225,24 +218,13 @@ impl E1000 {
         self.w(TDT, 0);
         self.tx_next = 0;
         self.tx_clean = 0;
-        // bit 22 must be set on ICH/PCH parts (Linux e1000_initialize_hw_bits_ich8lan)
-        let txdctl = (self.r(TXDCTL) & !0x003f_3f3f) | (1 << 25) | (1 << 24) | (1 << 22) | (1 << 16) | 0x1f;
-        self.w(TXDCTL, txdctl);
-        if self.pch {
-            self.w(TXDCTL1, self.r(TXDCTL1) | (1 << 22));
-            // arbitration bits as Linux sets them for ICH8+ / PCH, plus the
-            // Sunrise Point+ errata: IOSF Rx descriptor threshold and
-            // multi-queue request (CB_MULTIQ_3_REQ)
-            self.w(TARC0, self.r(TARC0) | (1 << 23) | (1 << 24) | (1 << 26) | (1 << 27) | (3 << 28));
-            self.w(TARC1, (self.r(TARC1) | (1 << 24) | (1 << 26) | (1 << 30)) & !(1 << 28));
-            self.w(IOSFPC, self.r(IOSFPC) | (1 << 16));
-            // NFS-filter and IPv6 extension header parsing off (Linux does
-            // the same to avoid descriptor corruption)
-            self.w(RFCTL, self.r(RFCTL) | (1 << 6) | (1 << 7) | (1 << 16));
+        // queue enable only, as iPXE (known good on I219 after firmware)
+        self.w(TXDCTL, self.r(TXDCTL) | (1 << 25));
+        if !self.pch {
+            self.w(TIPG, 0x0060_2008);
         }
-        self.w(TIPG, 0x0060_2008);
-        // EN | PSP | CT=15 | COLD=63 (full duplex) | RTLC
-        self.w(TCTL, (1 << 1) | (1 << 3) | (0x0f << 4) | (0x3f << 12) | (1 << 24));
+        // EN | PSP | CT=15 | COLD=0x40
+        self.w(TCTL, (self.r(TCTL) & !((0xff << 4) | (0x3ff << 12))) | (1 << 1) | (1 << 3) | (0x0f << 4) | (0x40 << 12));
     }
 
     fn pci_read(&self, off: u16) -> u32 {
@@ -273,22 +255,31 @@ impl E1000 {
             self.w(CTRL_EXT, ext & !(1 << 11));
             self.notes.push("PHY was forced to SMBus; switched back to the MAC".into());
         }
-        // 3. Sunrise Point+ erratum: descriptor rings left hung by the
-        // previous driver must be flushed with a dummy transmit
-        // (Linux e1000_flush_desc_rings).
-        self.w(FEXTNVM11, self.r(FEXTNVM11) | (1 << 13));
-        let st = self.pci_read(PCICFG_DESC_RING_STATUS);
-        if st & FLUSH_DESC_REQUIRED != 0 && self.r(TDLEN) != 0 {
-            self.flush_tx_ring();
-            self.notes.push("flushed a transmit ring left hung by the firmware".into());
-        }
+        // 3. note whether the firmware left the rings hung (the MAC reset
+        // below clears that state)
         if self.pci_read(PCICFG_DESC_RING_STATUS) & FLUSH_DESC_REQUIRED != 0 {
-            self.flush_rx_ring();
-            self.notes.push("flushed a receive ring left hung by the firmware".into());
+            self.notes.push("firmware left the descriptor rings hung; cleared by MAC reset".into());
         }
         self.w(RCTL, 0);
         self.w(TCTL, 0);
         crate::time::spin_us(1000);
+    }
+
+    fn mac_reset(&mut self) {
+        let ctrl = self.r(CTRL);
+        self.w(CTRL, ctrl | (1 << 26));
+        crate::time::spin_us(20_000);
+        for _ in 0..1000 {
+            if self.r(CTRL) & (1 << 26) == 0 {
+                break;
+            }
+            crate::time::spin_us(100);
+        }
+        // link up, auto-speed; clear link reset and forced speed/duplex
+        let c = (ctrl | (1 << 6) | (1 << 5)) & !((1 << 3) | (1 << 11) | (1 << 12) | (1 << 26) | (1 << 31));
+        self.w(CTRL, c);
+        crate::time::spin_us(20_000);
+        self.w(IMC, 0xffff_ffff);
     }
 
     /// One 512-byte dummy descriptor through our own ring.
@@ -346,25 +337,14 @@ impl E1000 {
         }
     }
 
-    /// Restart the transmit side after a stall (flush + fresh ring).
+    /// Restart after a transmit stall: full MAC reset and fresh rings.
     pub fn recover_tx(&mut self) {
         self.tx_recoveries += 1;
-        self.w(TCTL, 0);
-        crate::time::spin_us(1000);
-        self.w(FEXTNVM11, self.r(FEXTNVM11) | (1 << 13));
-        self.flush_tx_ring();
-        self.w(TCTL, 0);
-        unsafe {
-            for i in 0..N_TX {
-                *self.tx.add(i) = TxDesc { addr: self.tx_bufs + (i * BUF) as u64, len: 0, cso: 0, cmd: 0, status: 1, css: 0, special: 0 };
-            }
+        let promisc = self.promisc;
+        self.init();
+        if promisc {
+            self.set_promisc(true);
         }
-        self.w(TDH, 0);
-        self.w(TDT, 0);
-        self.tx_next = 0;
-        self.tx_clean = 0;
-        self.w(TXDCTL, self.r(TXDCTL) | (1 << 25));
-        self.w(TCTL, (1 << 1) | (1 << 3) | (0x0f << 4) | (0x3f << 12) | (1 << 24));
     }
 
     fn read_mac(&mut self) {
