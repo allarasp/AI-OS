@@ -28,6 +28,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("cpus", "per-core status (SMP)"),
     ("fetch", "fetch <host> [path]: HTTPS GET with verified TLS"),
     ("connect", "link Claude: opens a pairing page for your phone, or connect <api-key>"),
+    ("ls", "ls [path]: list a folder (volumes: 'ls 1:/path')"),
+    ("cat", "cat <path>: show a text file"),
+    ("mkdir", "mkdir <path>: create a folder"),
+    ("write", "write <path> <text>: create or replace a text file"),
     ("disks", "SATA disks and the AI-OS boot files on them"),
     ("ping", "ping [ip|host]: test the network path (default: the gateway)"),
     ("dev", "remote development from Claude Code: status, 'dev unpair'"),
@@ -113,6 +117,54 @@ pub fn run(line: &str) -> Outcome {
             v.push(format!("AI: {}", crate::ai::status_line()));
             v
         })]),
+        "ls" | "dir" => {
+            let (vol, path) = crate::fs::parse_path(rest);
+            match crate::fs::list(vol, &path) {
+                Ok(v) => {
+                    let mut lines: Vec<String> = v
+                        .iter()
+                        .map(|e| if e.dir { format!("{:<40} {:>10}  {}", format!("{}/", e.name), "", crate::fs::fmt_time(e.mtime)) } else { format!("{:<40} {:>10}  {}", e.name, e.size, crate::fs::fmt_time(e.mtime)) })
+                        .collect();
+                    if lines.is_empty() {
+                        lines.push("(empty)".into());
+                    }
+                    let vols = crate::fs::volumes();
+                    let label = vols.get(vol).map(|v| v.1.clone()).unwrap_or_default();
+                    Outcome::Entries(vec![e(Kind::System, &format!("{}:{}  ({})", vol, if path.is_empty() { "/" } else { &path }, label), lines)])
+                }
+                Err(er) => Outcome::Entries(vec![e(Kind::Error, "ls", vec![er])]),
+            }
+        }
+        "cat" | "type" => {
+            let (vol, path) = crate::fs::parse_path(rest);
+            match crate::fs::read(vol, &path) {
+                Ok(d) => {
+                    let t = String::from_utf8_lossy(&d[..d.len().min(16384)]).into_owned();
+                    let mut lines: Vec<String> = t.lines().map(String::from).collect();
+                    if d.len() > 16384 {
+                        lines.push(format!("... ({} bytes total)", d.len()));
+                    }
+                    Outcome::Entries(vec![e(Kind::System, &path, lines)])
+                }
+                Err(er) => Outcome::Entries(vec![e(Kind::Error, "cat", vec![er])]),
+            }
+        }
+        "mkdir" => {
+            let (vol, path) = crate::fs::parse_path(rest);
+            match crate::fs::mkdir(vol, &path) {
+                Ok(()) => Outcome::Entries(vec![e(Kind::Good, "mkdir", vec![format!("created {}", path)])]),
+                Err(er) => Outcome::Entries(vec![e(Kind::Error, "mkdir", vec![er])]),
+            }
+        }
+        "write" => {
+            let (p, text) = rest.split_once(' ').unwrap_or((rest, ""));
+            let (vol, path) = crate::fs::parse_path(p);
+            let body = text.replace("\\n", "\n");
+            match crate::fs::write(vol, &path, body.as_bytes()) {
+                Ok(()) => Outcome::Entries(vec![e(Kind::Good, "write", vec![format!("{} ({} bytes)", path, body.len())])]),
+                Err(er) => Outcome::Entries(vec![e(Kind::Error, "write", vec![er])]),
+            }
+        }
         "disks" | "disk" | "storage" => {
             let mut v = crate::drivers::ahci::describe();
             v.extend(crate::sys::persist::partitions());

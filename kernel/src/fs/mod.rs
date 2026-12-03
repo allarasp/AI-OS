@@ -1,0 +1,157 @@
+//! File access for apps: FAT32 volumes on the SATA disks.
+//!
+//! Paths are `/dir/file.txt` within a volume; volumes are numbered in the
+//! order found. Long file names are read and written. Writes use the same
+//! crash-safe order as persistent deploy (new clusters, then the directory
+//! entry, then free the old ones). The boot directory `/EFI` is read-only to
+//! apps: only `make persist` (with its own checks) replaces boot files.
+
+pub mod fat;
+
+use crate::drivers::ahci::DISKS;
+use crate::sys::sync::IrqLock;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use fat::Fat;
+
+pub struct Volume {
+    pub disk: usize,
+    pub part: u64,
+    pub label: String,
+    pub size_mb: u64,
+    fat: Fat,
+}
+
+pub static VOLUMES: IrqLock<Vec<Volume>> = IrqLock::new(Vec::new());
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub name: String,
+    pub dir: bool,
+    pub size: u32,
+    /// DOS date/time of last write
+    pub mtime: (u16, u16),
+}
+
+static READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Forget cached volumes (their FAT changed outside this layer).
+pub fn invalidate() {
+    VOLUMES.lock().clear();
+    READY.store(false, core::sync::atomic::Ordering::SeqCst);
+}
+
+fn ensure() {
+    if !READY.swap(true, core::sync::atomic::Ordering::SeqCst) {
+        init();
+    }
+}
+
+/// Discover FAT32 volumes on all disks (lazily, on first use).
+fn init() {
+    let mut found = Vec::new();
+    {
+        let mut disks = DISKS.lock();
+        for d in disks.iter_mut() {
+            let Ok(parts) = crate::sys::persist::fat_partitions(d) else { continue };
+            for (part, len) in parts {
+                if let Ok(f) = Fat::open(d, part) {
+                    let label = f.label(d).unwrap_or_default();
+                    found.push(Volume { disk: d.index, part, label, size_mb: len / 2048, fat: f });
+                }
+            }
+        }
+    }
+    for v in &found {
+        crate::info!("fs: volume {} on disk{} at LBA {} ({} MB, '{}')", VOLUMES.lock().len(), v.disk, v.part, v.size_mb, v.label);
+    }
+    VOLUMES.lock().extend(found);
+}
+
+pub fn volumes() -> Vec<(usize, String, u64)> {
+    ensure();
+    VOLUMES.lock().iter().enumerate().map(|(i, v)| (i, if v.label.is_empty() { format!("disk{}", v.disk) } else { v.label.clone() }, v.size_mb)).collect()
+}
+
+fn with<R>(vol: usize, f: impl FnOnce(&mut Fat, &mut crate::drivers::ahci::Disk) -> Result<R, String>) -> Result<R, String> {
+    ensure();
+    let mut vols = VOLUMES.lock();
+    let v = vols.get_mut(vol).ok_or("no such volume")?;
+    let mut disks = DISKS.lock();
+    let d = disks.iter_mut().find(|d| d.index == v.disk).ok_or("disk missing")?;
+    f(&mut v.fat, d)
+}
+
+/// "2:/a/b" -> (2, "/a/b"); "/a" -> (0, "/a")
+pub fn parse_path(s: &str) -> (usize, String) {
+    let s = s.trim();
+    if let Some((v, p)) = s.split_once(':') {
+        if let Ok(n) = v.parse::<usize>() {
+            return (n, String::from(if p.is_empty() { "/" } else { p }));
+        }
+    }
+    (0, String::from(if s.is_empty() { "/" } else { s }))
+}
+
+fn protected(path: &str) -> bool {
+    let p = path.trim_start_matches('/').to_ascii_lowercase();
+    p == "efi" || p.starts_with("efi/")
+}
+
+pub fn list(vol: usize, path: &str) -> Result<Vec<Entry>, String> {
+    with(vol, |f, d| {
+        let dir = f.resolve_dir(d, path)?;
+        let mut v: Vec<Entry> = f.entries(d, dir)?.into_iter().filter(|e| e.name != "." && e.name != "..").map(|e| Entry { name: e.name, dir: e.dir, size: e.size, mtime: e.mtime }).collect();
+        v.sort_by(|a, b| b.dir.cmp(&a.dir).then(a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())));
+        Ok(v)
+    })
+}
+
+pub fn read(vol: usize, path: &str) -> Result<Vec<u8>, String> {
+    with(vol, |f, d| f.read_file(d, path))
+}
+
+pub fn write(vol: usize, path: &str, data: &[u8]) -> Result<(), String> {
+    if protected(path) {
+        return Err("the /EFI folder holds the boot files and is read-only".into());
+    }
+    with(vol, |f, d| f.write_file(d, path, data))
+}
+
+pub fn mkdir(vol: usize, path: &str) -> Result<(), String> {
+    if protected(path) {
+        return Err("the /EFI folder holds the boot files and is read-only".into());
+    }
+    with(vol, |f, d| f.mkdir(d, path))
+}
+
+/// Format a DOS date/time.
+pub fn fmt_time(t: (u16, u16)) -> String {
+    let (date, time) = t;
+    if date == 0 {
+        return String::from("-");
+    }
+    format!("{}-{:02}-{:02} {:02}:{:02}", 1980 + (date >> 9), (date >> 5) & 15, date & 31, time >> 11, (time >> 5) & 63)
+}
+
+/// Current wall-clock time as a DOS date/time.
+pub fn dos_now() -> (u16, u16) {
+    let t = crate::time::wall_now();
+    let days = (t / 86400) as i64;
+    let secs = t % 86400;
+    // civil from days (Howard Hinnant)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    let date = (((y - 1980).clamp(0, 127) as u16) << 9) | ((m as u16) << 5) | d as u16;
+    let time = (((secs / 3600) as u16) << 11) | ((((secs / 60) % 60) as u16) << 5) | ((secs % 60) / 2) as u16;
+    (date, time)
+}

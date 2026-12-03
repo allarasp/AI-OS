@@ -13,7 +13,7 @@
 //! straight onto the framebuffer, so moving it costs two small rectangle
 //! copies instead of a frame.
 
-use super::apps::{calc::Calc, monitor::Monitor};
+use super::apps::{calc::Calc, editor::Editor, files::Files, monitor::Monitor};
 use super::theme::*;
 use super::{shell, Console, Entry, Surface};
 use crate::gfx::{mix, rgb, Canvas, Color, Screen, Size};
@@ -38,9 +38,25 @@ pub enum AppId {
     Console,
     Monitor,
     Calc,
+    Files,
+    Notes,
 }
 
-const DOCK: [(AppId, &str); 3] = [(AppId::Console, "Claude"), (AppId::Monitor, "Monitor"), (AppId::Calc, "Calculator")];
+const DOCK: [(AppId, &str); 5] = [(AppId::Console, "Claude"), (AppId::Files, "Files"), (AppId::Notes, "Notes"), (AppId::Calc, "Calculator"), (AppId::Monitor, "Monitor")];
+
+/// Requests from apps to the desktop (open another app, ...).
+pub enum DeskReq {
+    OpenEditor { vol: usize, path: Option<String>, text: String },
+    NewNote { vol: usize, dir: String },
+    OpenFiles,
+    FilesChanged,
+}
+
+static REQUESTS: crate::sys::sync::IrqLock<Vec<DeskReq>> = crate::sys::sync::IrqLock::new(Vec::new());
+
+pub fn request(r: DeskReq) {
+    REQUESTS.lock().push(r);
+}
 
 enum Content {
     Console,
@@ -170,21 +186,36 @@ impl App {
                 (x, ay + 10, (aw - x - 16).max(360), ah - 20)
             }
             AppId::Calc => (aw / 2 - 160, ay + 40, 320, (ah - 60).min(480)),
+            AppId::Files => (aw / 2 - 330, ay + 24, 660.min(aw - 40), (ah - 48).min(520)),
+            AppId::Notes => (aw / 2 - 300, ay + 36, 640.min(aw - 40), (ah - 60).min(540)),
         }
     }
 
-    /// Open an app, or bring its window to the front.
+    /// Open an app, or bring its window to the front (Notes always opens
+    /// a new window).
     pub fn open(&mut self, app: AppId) {
-        if let Some(i) = self.wins.iter().position(|w| w.app == app) {
-            self.raise(i);
-            return;
+        if app != AppId::Notes {
+            if let Some(i) = self.wins.iter().position(|w| w.app == app) {
+                self.raise(i);
+                return;
+            }
         }
-        let (x, y, w, h) = self.default_rect(app);
         let content = match app {
             AppId::Console => Content::Console,
             AppId::Monitor => Content::App(Box::new(Monitor)),
             AppId::Calc => Content::App(Box::new(Calc::new())),
+            AppId::Files => Content::App(Box::new(Files::new())),
+            AppId::Notes => Content::App(Box::new(Editor::new(0, None, ""))),
         };
+        self.open_with(app, content);
+    }
+
+    fn open_with(&mut self, app: AppId, content: Content) {
+        let (mut x, mut y, w, h) = self.default_rect(app);
+        // cascade windows of the same kind
+        let same = self.wins.iter().filter(|w| w.app == app).count() as i32;
+        x += same * 28;
+        y += same * 28;
         self.wins.push(Win { app, content, x, y, w, h, canvas: Canvas::new((w - 2) as u32, (h - TITLE_H - 1) as u32), max: false, restore: (x, y, w, h) });
         self.dirty = true;
     }
@@ -234,6 +265,39 @@ impl App {
 
     pub fn show_console(&mut self) {
         self.open(AppId::Console);
+    }
+
+    /// Apply requests apps made (called from the main loop).
+    pub fn service(&mut self) {
+        let reqs: Vec<DeskReq> = core::mem::take(&mut *REQUESTS.lock());
+        for r in reqs {
+            match r {
+                DeskReq::OpenEditor { vol, path, text } => {
+                    // already open? bring it forward
+                    let t = Editor::new(vol, path.clone(), &text);
+                    let title = t.title();
+                    if let Some(i) = self.wins.iter().position(|w| matches!(&w.content, Content::App(a) if a.title() == title)) {
+                        self.raise(i);
+                    } else {
+                        self.open_with(AppId::Notes, Content::App(Box::new(t)));
+                    }
+                }
+                DeskReq::NewNote { vol, dir } => {
+                    let mut e = Editor::new(vol, None, "");
+                    e.dir = dir;
+                    self.open_with(AppId::Notes, Content::App(Box::new(e)));
+                }
+                DeskReq::OpenFiles => self.open(AppId::Files),
+                DeskReq::FilesChanged => {
+                    for w in self.wins.iter_mut() {
+                        if let Content::App(a) = &mut w.content {
+                            a.files_changed();
+                        }
+                    }
+                }
+            }
+            self.dirty = true;
+        }
     }
 
     // ------------------------------------------------ console pass-through
@@ -466,6 +530,17 @@ impl App {
                 AppId::Monitor => {
                     for (k, bh) in [10, 18, 13, 24].iter().enumerate() {
                         cv.round_rect(x + 10 + k as i32 * 8, y + h - 10 - bh, 5, *bh, 2, if k == 3 { GOOD } else { ACCENT });
+                    }
+                }
+                AppId::Files => {
+                    cv.round_rect(x + 9, y + 15, w - 18, h - 26, 4, WARN);
+                    cv.round_rect(x + 9, y + 12, 14, 6, 2, WARN);
+                    cv.round_rect(x + 9, y + 19, w - 18, h - 30, 4, mix(WARN, TEXT, 60));
+                }
+                AppId::Notes => {
+                    cv.round_rect(x + 13, y + 8, w - 26, h - 16, 3, TEXT);
+                    for k in 0..4 {
+                        cv.fill(x + 17, y + 14 + k * 6, if k == 3 { 10 } else { w - 34 }, 2, if k == 0 { AI } else { DIM });
                     }
                 }
                 AppId::Calc => {

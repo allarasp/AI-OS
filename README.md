@@ -35,6 +35,10 @@ through bounded, journaled, benchmark-verified transactions the kernel enforces.
 | Network | Intel e1000e / I219-LM driver (polled), smoltcp IPv4: DHCP, DNS, TCP |
 | TLS | TLS 1.3 (embedded-tls) with **pinned roots** (GTS Root R4, ISRG Root X2), full chain + hostname + validity checks |
 | Remote development | Port 7700 service for Claude Code on your PC: pair with an on-screen code, run commands, follow the screen, screenshots, logs, and **hot deploy** a new kernel from RAM in ~2 s with automatic rollback if it crashes (`tools/aios`) |
+| Desktop | Compositor with windows (drag, resize, maximize, Alt+Tab), dock, mouse cursor; apps: Claude console, Files, Notes (text editor, Ctrl+K asks Claude about the document), Calculator, System monitor |
+| Input | USB HID mice (report descriptors, wheel) and keyboards via the native xHCI driver |
+| Files | FAT32 with long file names: browse, read, create, replace, mkdir; `/EFI` read-only to apps; `ls`, `cat`, `mkdir`, `write` commands |
+| Time | Wall clock set by NTP when the network comes up (the target's RTC was years off) |
 | Storage | Native AHCI (SATA) driver; GPT/MBR/El Torito partition discovery; FAT32 writer that replaces only AI-OS boot files, crash-safe ordering, read-back verification (`disks`, `make persist`) |
 | Claude | Messages API agent loop (`claude-opus-5-5`, adaptive thinking, server-side refusal fallback). Tools: `get_self_model`, `get_telemetry`, `run_benchmark`, `run_experiment`, `set_tunable`, `read_log`. Multi-turn, append-only history |
 

@@ -31,7 +31,7 @@ fn le64(b: &[u8], o: usize) -> u64 {
 }
 
 /// EFI system partitions on a disk: (first LBA, sectors).
-fn esps(d: &mut Disk) -> Result<Vec<(u64, u64)>, String> {
+pub fn fat_partitions(d: &mut Disk) -> Result<Vec<(u64, u64)>, String> {
     let mut s = vec![0u8; 512];
     d.read(1, &mut s)?;
     let mut out = Vec::new();
@@ -309,7 +309,7 @@ pub fn partitions() -> Vec<String> {
     let mut v = Vec::new();
     let mut disks = DISKS.lock();
     for d in disks.iter_mut() {
-        match esps(d) {
+        match fat_partitions(d) {
             Ok(p) if p.is_empty() => v.push(format!("disk{}  no FAT/EFI partitions found", d.index)),
             Ok(p) => {
                 for (start, len) in p {
@@ -331,7 +331,7 @@ pub fn locate() -> Vec<(usize, u64, &'static str, u32)> {
     let mut out = Vec::new();
     let mut disks = DISKS.lock();
     for d in disks.iter_mut() {
-        let Ok(parts) = esps(d) else { continue };
+        let Ok(parts) = fat_partitions(d) else { continue };
         for (part, _) in parts {
             let Ok(fat) = Fat::open(d, part) else { continue };
             for (path, dirs, file) in [("\\EFI\\BOOT\\BOOTX64.EFI", ["EFI", "BOOT"], "BOOTX64.EFI"), ("\\EFI\\AIOS\\AIOS.EFI", ["EFI", "AIOS"], "AIOS.EFI")] {
@@ -395,5 +395,8 @@ pub fn install(image: &[u8]) -> Result<Vec<String>, String> {
         }
         report.push(format!("disk{} {}: {} KB -> {} KB, verified", di, path, old_size / 1024, image.len() / 1024));
     }
+    drop(disks);
+    // the file layer caches FATs: they changed underneath it
+    crate::fs::invalidate();
     Ok(report)
 }

@@ -16,6 +16,7 @@ extern crate alloc;
 mod ai;
 mod arch;
 mod drivers;
+mod fs;
 mod gfx;
 mod installer;
 mod hw;
@@ -523,7 +524,9 @@ fn run_loop(mut app: ui::App) -> ! {
             app.run_pending();
         }
         net::devd::maybe_start();
+        net::maybe_sync_time();
         service_remote(&mut app);
+        app.service();
         drivers::xhci::poll();
         net::poll();
         if sys::task::poll_all() {

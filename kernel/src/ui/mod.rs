@@ -104,6 +104,8 @@ pub trait Surface {
         None
     }
     fn wheel(&mut self, _lines: i32) {}
+    /// Files on disk changed (refresh listings).
+    fn files_changed(&mut self) {}
 }
 
 pub struct Console {

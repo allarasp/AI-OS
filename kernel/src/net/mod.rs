@@ -160,10 +160,16 @@ fn apply(n: &mut Net, address: Ipv4Cidr, router: Option<Ipv4Address>, dns_server
     }
     n.ip = Some(address);
     n.gateway = router;
-    n.dns_servers = dns_servers;
-    if n.dns_servers.is_empty() {
-        n.dns_servers.push(Ipv4Address::new(1, 1, 1, 1));
+    let mut dns_servers = dns_servers;
+    if dns_servers.is_empty() {
+        dns_servers.push(Ipv4Address::new(1, 1, 1, 1));
     }
+    if n.dns.is_some() && dns_servers == n.dns_servers {
+        // same servers: keep the socket (and any query in flight)
+        UP.store(true, Ordering::Relaxed);
+        return;
+    }
+    n.dns_servers = dns_servers;
     let servers: Vec<IpAddress> = n.dns_servers.iter().map(|&a| IpAddress::Ipv4(a)).collect();
     if let Some(h) = n.dns.take() {
         n.sockets.remove(h);
@@ -370,14 +376,18 @@ pub async fn resolve(name: &str) -> Result<Ipv4Address, NetError> {
         let n = g.as_mut().ok_or(NetError::NoNetwork)?;
         let h = n.dns.ok_or(NetError::NoNetwork)?;
         let cx = n.iface.context();
-        n.sockets.get_mut::<dns::Socket>(h).start_query(cx, name, smoltcp::wire::DnsQueryType::A).map_err(|_| NetError::DnsFailed)?
+        (h, n.sockets.get_mut::<dns::Socket>(h).start_query(cx, name, smoltcp::wire::DnsQueryType::A).map_err(|_| NetError::DnsFailed)?)
     };
+    let (qh, q) = q;
     let deadline = crate::time::uptime_ms() + 8000;
     core::future::poll_fn(|_| {
         let mut g = NET.lock();
         let Some(n) = g.as_mut() else { return core::task::Poll::Ready(Err(NetError::NoNetwork)) };
-        let Some(h) = n.dns else { return core::task::Poll::Ready(Err(NetError::NoNetwork)) };
-        match n.sockets.get_mut::<dns::Socket>(h).get_query_result(q) {
+        // the DNS socket was replaced (new DHCP lease): the query is gone
+        if n.dns != Some(qh) {
+            return core::task::Poll::Ready(Err(NetError::DnsFailed));
+        }
+        match n.sockets.get_mut::<dns::Socket>(qh).get_query_result(q) {
             Ok(addrs) => core::task::Poll::Ready(
                 addrs
                     .iter()
@@ -525,4 +535,80 @@ pub async fn ping(target: &str, count: u16) -> Vec<String> {
     }
     out.push(format!("{} of {} replies", got, count));
     out
+}
+
+/// Set the wall clock from an NTP server (SNTP, one query). The firmware
+/// clock is only a fallback: on the target machine it was years off.
+pub async fn ntp_sync() -> Result<i64, NetError> {
+    use smoltcp::socket::udp;
+    let server = resolve("pool.ntp.org").await?;
+    let h = {
+        let mut g = NET.lock();
+        let n = g.as_mut().ok_or(NetError::NoNetwork)?;
+        let mut s = udp::Socket::new(
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0u8; 1024]),
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0u8; 1024]),
+        );
+        let port = 40000 + (crate::sys::rng::u64() % 20000) as u16;
+        s.bind(port).map_err(|_| NetError::ConnectFailed)?;
+        n.sockets.add(s)
+    };
+    let mut req = [0u8; 48];
+    req[0] = 0x23; // LI 0, version 4, client
+    let t0 = crate::time::uptime_ms();
+    {
+        let mut g = NET.lock();
+        let n = g.as_mut().ok_or(NetError::NoNetwork)?;
+        let _ = n.sockets.get_mut::<udp::Socket>(h).send_slice(&req, (IpAddress::Ipv4(server), 123));
+    }
+    let r = core::future::poll_fn(|_| {
+        let mut g = NET.lock();
+        let Some(n) = g.as_mut() else { return core::task::Poll::Ready(Err(NetError::NoNetwork)) };
+        let s = n.sockets.get_mut::<udp::Socket>(h);
+        let mut buf = [0u8; 128];
+        if let Ok((len, _)) = s.recv_slice(&mut buf) {
+            if len >= 48 && buf[0] & 0x07 == 4 {
+                let secs = u32::from_be_bytes([buf[40], buf[41], buf[42], buf[43]]) as u64;
+                return core::task::Poll::Ready(Ok(secs));
+            }
+        }
+        if crate::time::uptime_ms() > t0 + 3000 {
+            core::task::Poll::Ready(Err(NetError::Timeout))
+        } else {
+            core::task::Poll::Pending
+        }
+    })
+    .await;
+    if let Some(n) = NET.lock().as_mut() {
+        n.sockets.remove(h);
+    }
+    let ntp = r?;
+    let rtt = (crate::time::uptime_ms() - t0) / 2;
+    let unix = ntp.saturating_sub(2_208_988_800) + rtt / 1000;
+    let before = crate::time::wall_now() as i64;
+    crate::time::WALL_AT_BOOT.store(unix.saturating_sub(crate::time::uptime_ms() / 1000), Ordering::Relaxed);
+    Ok(unix as i64 - before)
+}
+
+static NTP_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Called from the main loop: sync the clock once the network is up.
+pub fn maybe_sync_time() {
+    if !is_up() || NTP_STARTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    if crate::sys::config::get("ntp").map(|v| v == "off").unwrap_or(false) {
+        return;
+    }
+    crate::sys::task::spawn("ntp", async {
+        for attempt in 0..3 {
+            match ntp_sync().await {
+                Ok(delta) => {
+                    crate::info!("time: synced from pool.ntp.org (clock moved {} s)", delta);
+                    return;
+                }
+                Err(e) => crate::warn!("time: NTP attempt {} failed: {}", attempt + 1, e),
+            }
+        }
+    });
 }
