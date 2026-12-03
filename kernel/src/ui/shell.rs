@@ -28,6 +28,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("cpus", "per-core status (SMP)"),
     ("fetch", "fetch <host> [path]: HTTPS GET with verified TLS"),
     ("connect", "link Claude: opens a pairing page for your phone, or connect <api-key>"),
+    ("ping", "ping [ip|host]: test the network path (default: the gateway)"),
     ("dev", "remote development from Claude Code: status, 'dev unpair'"),
     ("log", "kernel log"),
     ("clear", "clear the canvas"),
@@ -110,6 +111,26 @@ pub fn run(line: &str) -> Outcome {
             v.push(format!("AI: {}", crate::ai::status_line()));
             v
         })]),
+        "ping" => {
+            let target = String::from(if rest.is_empty() { "" } else { rest });
+            let target = if target.is_empty() {
+                match crate::net::gateway() {
+                    Some(g) => g,
+                    None => return Outcome::Entries(vec![e(Kind::Warn, "ping", vec![crate::net::status(), "usage: ping <ip or host>".into()])]),
+                }
+            } else {
+                target
+            };
+            if !crate::net::is_up() {
+                return Outcome::Entries(vec![e(Kind::Warn, "ping", vec![crate::net::status()])]);
+            }
+            crate::sys::task::spawn("ping", async move {
+                let lines = crate::net::ping(&target, 4).await;
+                let ok = lines.iter().any(|l| l.starts_with("reply"));
+                crate::ai::OUTBOX.lock().push(e(if ok { Kind::Good } else { Kind::Warn }, &format!("ping {}", target), lines));
+            });
+            Outcome::Entries(vec![])
+        }
         "fetch" => {
             // accepts "host [path]" or a full "https://host/path" URL
             let mut it = rest.split_whitespace();

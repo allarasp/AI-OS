@@ -35,6 +35,13 @@ const MTA: u32 = 0x5200;
 const RAL0: u32 = 0x5400;
 const RAH0: u32 = 0x5404;
 const FWSM: u32 = 0x5b54;
+const H2ME: u32 = 0x5b50;
+const FEXTNVM11: u32 = 0x5bbc;
+const TARC1: u32 = 0x3940;
+const TXDCTL1: u32 = 0x3928;
+/// PCI config: descriptor ring status (Sunrise Point+ erratum)
+const PCICFG_DESC_RING_STATUS: u16 = 0xe4;
+const FLUSH_DESC_REQUIRED: u32 = 0x100;
 
 const N_RX: usize = 64;
 const N_TX: usize = 64;
@@ -80,6 +87,13 @@ pub struct E1000 {
     pub tx_bytes: u64,
     pub rx_errors: u64,
     pub promisc: bool,
+    tx_clean: usize,
+    /// frames the hardware reported as transmitted
+    pub tx_done: u64,
+    tx_pending_since: u64,
+    pub tx_recoveries: u32,
+    pub notes: Vec<alloc::string::String>,
+    pci: (u8, u8, u8),
 }
 
 unsafe impl Send for E1000 {}
@@ -137,6 +151,12 @@ impl E1000 {
             tx_bytes: 0,
             rx_errors: 0,
             promisc: false,
+            tx_clean: 0,
+            tx_done: 0,
+            tx_pending_since: 0,
+            tx_recoveries: 0,
+            notes: Vec::new(),
+            pci: (d.bus, d.dev, d.func),
         };
         n.init();
         Some(n)
@@ -158,6 +178,9 @@ impl E1000 {
                 crate::time::spin_us(100);
             }
             self.w(IMC, 0xffff_ffff);
+        }
+        if self.pch {
+            self.pch_prepare();
         }
         // Tell the management engine a driver is now in charge.
         self.w(CTRL_EXT, self.r(CTRL_EXT) | (1 << 28));
@@ -201,15 +224,146 @@ impl E1000 {
         self.w(TDH, 0);
         self.w(TDT, 0);
         self.tx_next = 0;
-        self.w(TXDCTL, (self.r(TXDCTL) & !0x003f_3f3f) | (1 << 25) | (1 << 24) | (1 << 16) | 0x1f);
+        self.tx_clean = 0;
+        // bit 22 must be set on ICH/PCH parts (Linux e1000_initialize_hw_bits_ich8lan)
+        let txdctl = (self.r(TXDCTL) & !0x003f_3f3f) | (1 << 25) | (1 << 24) | (1 << 22) | (1 << 16) | 0x1f;
+        self.w(TXDCTL, txdctl);
         if self.pch {
-            // Sunrise Point+ errata (as Linux e1000e pch_spt): Rx descriptor
-            // minimum-threshold in the IOSF path and multi-queue arbitration.
+            self.w(TXDCTL1, self.r(TXDCTL1) | (1 << 22));
+            // arbitration bits as Linux sets them for ICH8+ / PCH, plus the
+            // Sunrise Point+ errata: IOSF Rx descriptor threshold and
+            // multi-queue request (CB_MULTIQ_3_REQ)
+            self.w(TARC0, self.r(TARC0) | (1 << 23) | (1 << 24) | (1 << 26) | (1 << 27) | (3 << 28));
+            self.w(TARC1, (self.r(TARC1) | (1 << 24) | (1 << 26) | (1 << 30)) & !(1 << 28));
             self.w(IOSFPC, self.r(IOSFPC) | (1 << 16));
-            self.w(TARC0, self.r(TARC0) | (3 << 28));
+            // NFS-filter and IPv6 extension header parsing off (Linux does
+            // the same to avoid descriptor corruption)
+            self.w(RFCTL, self.r(RFCTL) | (1 << 6) | (1 << 7) | (1 << 16));
         }
         self.w(TIPG, 0x0060_2008);
         // EN | PSP | CT=15 | COLD=63 (full duplex) | RTLC
+        self.w(TCTL, (1 << 1) | (1 << 3) | (0x0f << 4) | (0x3f << 12) | (1 << 24));
+    }
+
+    fn pci_read(&self, off: u16) -> u32 {
+        crate::hw::pci::read32(self.pci.0, self.pci.1, self.pci.2, off & !3) >> ((off & 3) * 8)
+    }
+
+    /// Undo what the firmware / management engine may have left behind on
+    /// the PCH-integrated MAC before we take it over.
+    fn pch_prepare(&mut self) {
+        // 1. Ultra-low-power mode: ask the ME to release the PHY.
+        if self.r(FWSM) & (1 << 15) != 0 {
+            let h = self.r(H2ME);
+            if h & (1 << 11) != 0 || self.r(FWSM) & (1 << 10) != 0 {
+                self.w(H2ME, (h & !(1 << 11)) | (1 << 12));
+                for _ in 0..30 {
+                    if self.r(FWSM) & (1 << 10) == 0 {
+                        break;
+                    }
+                    crate::time::spin_us(10_000);
+                }
+                self.w(H2ME, self.r(H2ME) & !(1 << 12));
+                self.notes.push("asked the management engine to leave ultra-low-power mode".into());
+            }
+        }
+        // 2. PHY forced onto SMBus (ME-only data path): back to the MAC.
+        let ext = self.r(CTRL_EXT);
+        if ext & (1 << 11) != 0 {
+            self.w(CTRL_EXT, ext & !(1 << 11));
+            self.notes.push("PHY was forced to SMBus; switched back to the MAC".into());
+        }
+        // 3. Sunrise Point+ erratum: descriptor rings left hung by the
+        // previous driver must be flushed with a dummy transmit
+        // (Linux e1000_flush_desc_rings).
+        self.w(FEXTNVM11, self.r(FEXTNVM11) | (1 << 13));
+        let st = self.pci_read(PCICFG_DESC_RING_STATUS);
+        if st & FLUSH_DESC_REQUIRED != 0 && self.r(TDLEN) != 0 {
+            self.flush_tx_ring();
+            self.notes.push("flushed a transmit ring left hung by the firmware".into());
+        }
+        if self.pci_read(PCICFG_DESC_RING_STATUS) & FLUSH_DESC_REQUIRED != 0 {
+            self.flush_rx_ring();
+            self.notes.push("flushed a receive ring left hung by the firmware".into());
+        }
+        self.w(RCTL, 0);
+        self.w(TCTL, 0);
+        crate::time::spin_us(1000);
+    }
+
+    /// One 512-byte dummy descriptor through our own ring.
+    fn flush_tx_ring(&mut self) {
+        unsafe {
+            for i in 0..N_TX {
+                *self.tx.add(i) = TxDesc { addr: self.tx_bufs + (i * BUF) as u64, len: 0, cso: 0, cmd: 0, status: 0, css: 0, special: 0 };
+            }
+            let d = &mut *self.tx;
+            d.len = 512;
+            d.cmd = 1 << 1; // IFCS
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        self.w(TDBAL, self.tx as u64 as u32);
+        self.w(TDBAH, (self.tx as u64 >> 32) as u32);
+        self.w(TDLEN, (N_TX * 16) as u32);
+        self.w(TDH, 0);
+        self.w(TDT, 0);
+        self.w(TCTL, self.r(TCTL) | (1 << 1));
+        self.w(TDT, 1);
+        crate::time::spin_us(250);
+    }
+
+    fn flush_rx_ring(&mut self) {
+        let rctl = self.r(RCTL);
+        self.w(RCTL, rctl & !(1 << 1));
+        crate::time::spin_us(150);
+        let rxdctl = (self.r(RXDCTL) & 0xffff_c000) | 0x1f | (1 << 8) | (1 << 24);
+        self.w(RXDCTL, rxdctl);
+        self.w(RCTL, rctl | (1 << 1));
+        crate::time::spin_us(150);
+        self.w(RCTL, rctl & !(1 << 1));
+    }
+
+    /// Account for frames the hardware finished; detect a stuck transmitter.
+    fn reap(&mut self) {
+        while self.tx_clean != self.tx_next {
+            let st = unsafe { core::ptr::read_volatile(&(*self.tx.add(self.tx_clean)).status) };
+            if st & 1 == 0 {
+                break;
+            }
+            self.tx_done += 1;
+            self.tx_clean = (self.tx_clean + 1) % N_TX;
+            self.tx_pending_since = crate::time::uptime_ms();
+        }
+    }
+
+    /// Milliseconds the oldest queued frame has waited (0 if none).
+    pub fn tx_stalled_ms(&mut self) -> u64 {
+        self.reap();
+        if self.tx_clean == self.tx_next {
+            0
+        } else {
+            crate::time::uptime_ms().saturating_sub(self.tx_pending_since)
+        }
+    }
+
+    /// Restart the transmit side after a stall (flush + fresh ring).
+    pub fn recover_tx(&mut self) {
+        self.tx_recoveries += 1;
+        self.w(TCTL, 0);
+        crate::time::spin_us(1000);
+        self.w(FEXTNVM11, self.r(FEXTNVM11) | (1 << 13));
+        self.flush_tx_ring();
+        self.w(TCTL, 0);
+        unsafe {
+            for i in 0..N_TX {
+                *self.tx.add(i) = TxDesc { addr: self.tx_bufs + (i * BUF) as u64, len: 0, cso: 0, cmd: 0, status: 1, css: 0, special: 0 };
+            }
+        }
+        self.w(TDH, 0);
+        self.w(TDT, 0);
+        self.tx_next = 0;
+        self.tx_clean = 0;
+        self.w(TXDCTL, self.r(TXDCTL) | (1 << 25));
         self.w(TCTL, (1 << 1) | (1 << 3) | (0x0f << 4) | (0x3f << 12) | (1 << 24));
     }
 
@@ -323,7 +477,8 @@ impl E1000 {
         frame.or_else(|| self.recv())
     }
 
-    pub fn can_send(&self) -> bool {
+    pub fn can_send(&mut self) -> bool {
+        self.reap();
         let d = unsafe { core::ptr::read_volatile(self.tx.add(self.tx_next)) };
         d.status & 1 != 0
     }
@@ -338,6 +493,9 @@ impl E1000 {
             d.len = len as u16;
             d.cmd = (1 << 0) | (1 << 1) | (1 << 3); // EOP | IFCS | RS
             core::ptr::write_volatile(&mut d.status, 0);
+        }
+        if self.tx_clean == self.tx_next {
+            self.tx_pending_since = crate::time::uptime_ms();
         }
         self.tx_next = (i + 1) % N_TX;
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);

@@ -26,7 +26,7 @@ pub struct Net {
     pub nic: e1000e::E1000,
     pub iface: Interface,
     pub sockets: SocketSet<'static>,
-    dhcp: SocketHandle,
+    dhcp: Option<SocketHandle>,
     pub dns: Option<SocketHandle>,
     pub ip: Option<Ipv4Cidr>,
     pub gateway: Option<Ipv4Address>,
@@ -105,7 +105,10 @@ pub fn init() {
     cfg.random_seed = crate::sys::rng::u64();
     let iface = Interface::new(cfg, &mut Dev(&mut nic), now());
     let mut sockets = SocketSet::new(vec![]);
-    let dhcp = sockets.add(dhcpv4::Socket::new());
+    // static configuration (set net_ip=192.168.1.50/24, net_gw=, net_dns=)
+    // skips DHCP entirely
+    let fixed = crate::sys::config::get("net_ip").and_then(|v| v.parse::<Ipv4Cidr>().ok());
+    let dhcp = if fixed.is_some() { None } else { Some(sockets.add(dhcpv4::Socket::new())) };
     *NET.lock() = Some(Net {
         nic,
         iface,
@@ -119,6 +122,36 @@ pub fn init() {
         next_port: 49152 + (crate::sys::rng::u64() % 8192) as u16,
         graveyard: Vec::new(),
     });
+    if let Some(addr) = fixed {
+        let gw = crate::sys::config::get("net_gw").and_then(|v| v.parse::<Ipv4Address>().ok());
+        let dns: Vec<Ipv4Address> = crate::sys::config::get("net_dns").map(|v| v.split(',').filter_map(|d| d.trim().parse().ok()).collect()).unwrap_or_default();
+        let mut g = NET.lock();
+        let n = g.as_mut().unwrap();
+        apply(n, addr, gw, dns);
+        crate::info!("net: static address {} gw {:?}", addr, gw);
+    }
+}
+
+fn apply(n: &mut Net, address: Ipv4Cidr, router: Option<Ipv4Address>, dns_servers: Vec<Ipv4Address>) {
+    n.iface.update_ip_addrs(|a| {
+        a.clear();
+        let _ = a.push(IpCidr::Ipv4(address));
+    });
+    if let Some(r) = router {
+        let _ = n.iface.routes_mut().add_default_ipv4_route(r);
+    }
+    n.ip = Some(address);
+    n.gateway = router;
+    n.dns_servers = dns_servers;
+    if n.dns_servers.is_empty() {
+        n.dns_servers.push(Ipv4Address::new(1, 1, 1, 1));
+    }
+    let servers: Vec<IpAddress> = n.dns_servers.iter().map(|&a| IpAddress::Ipv4(a)).collect();
+    if let Some(h) = n.dns.take() {
+        n.sockets.remove(h);
+    }
+    n.dns = Some(n.sockets.add(dns::Socket::new(&servers, vec![])));
+    UP.store(true, Ordering::Relaxed);
 }
 
 pub fn quiesce() {
@@ -129,6 +162,10 @@ pub fn quiesce() {
 
 pub fn owns(d: &crate::hw::pci::Device) -> bool {
     NET.lock().as_ref().map(|n| n.pci == (d.bus, d.dev, d.func)).unwrap_or(false)
+}
+
+pub fn gateway() -> Option<String> {
+    NET.lock().as_ref().and_then(|n| n.gateway).map(|g| format!("{}", g))
 }
 
 pub fn present() -> bool {
@@ -149,7 +186,7 @@ fn status_inner() -> String {
         Some(n) if !n.nic.link_up() => format!("{}: cable unplugged / no link", n.nic.model),
         Some(n) => match n.ip {
             Some(ip) => format!("{} {} Mbit/s, {} via {}", n.nic.model, n.nic.speed_mbps(), ip, n.gateway.map(|g| format!("{}", g)).unwrap_or("-".into())),
-            None => format!("{} link up, waiting for DHCP (sent {}, received {} packets)", n.nic.model, n.nic.tx_packets, n.nic.rx_packets),
+            None => format!("{} link up, waiting for DHCP (sent {}, hardware completed {}, received {})", n.nic.model, n.nic.tx_packets, n.nic.tx_done, n.nic.rx_packets),
         },
     }
 }
@@ -159,17 +196,40 @@ pub fn describe() -> Vec<String> {
     let Some(n) = g.as_ref() else {
         return vec![String::from("no supported network adapter found")];
     };
-    vec![
+    let v: Vec<String> = vec![
         format!("adapter   {}  MAC {}", n.nic.model, EthernetAddress(n.nic.mac)),
         format!("link      {}", if n.nic.link_up() { format!("up, {} Mbit/s", n.nic.speed_mbps()) } else { String::from("down") }),
         format!("address   {}", n.ip.map(|i| format!("{}", i)).unwrap_or("(DHCP pending)".into())),
         format!("gateway   {}", n.gateway.map(|i| format!("{}", i)).unwrap_or("-".into())),
         format!("dns       {}", n.dns_servers.iter().map(|d| format!("{}", d)).collect::<Vec<_>>().join(", ")),
         format!("traffic   rx {} pkts / {} KB, tx {} pkts / {} KB", n.nic.rx_packets, n.nic.rx_bytes / 1024, n.nic.tx_packets, n.nic.tx_bytes / 1024),
+        format!("transmit  hardware completed {} of {} frames{}", n.nic.tx_done, n.nic.tx_packets, if n.nic.tx_recoveries > 0 { format!(", {} restarts", n.nic.tx_recoveries) } else { String::new() }),
         format!("errors    rx {}{}", n.nic.rx_errors, if n.nic.promisc { "  (promiscuous fallback on)" } else { "" }),
-        format!("regs      {}", n.nic.regs()),
+        format!("diagnosis {}", diagnose(n)),
+        {
+            let r = n.nic.regs();
+            let (a, b) = r.split_at(r.find("RXDCTL").unwrap_or(r.len()));
+            format!("regs      {}\n          {}", a.trim(), b.trim())
+        },
+        format!("fixes     {}", if n.nic.notes.is_empty() { String::from("none needed") } else { n.nic.notes.join("; ") }),
         format!("mgmt      {}", if n.nic.pch { if n.nic.me_present() { "PCH LAN, Intel ME firmware present" } else { "PCH LAN" } } else { "discrete MAC" }),
-    ]
+    ];
+    v.iter().flat_map(|l| l.split('\n').map(String::from).collect::<Vec<_>>()).collect()
+}
+
+fn diagnose(n: &Net) -> String {
+    if !n.nic.link_up() {
+        return "no link: check the cable and the switch/router port".into();
+    }
+    if n.ip.is_some() {
+        return "working".into();
+    }
+    match (n.nic.tx_packets, n.nic.tx_done, n.nic.rx_packets) {
+        (0, _, _) => "nothing sent yet".into(),
+        (t, 0, _) if t > 0 => "transmit path stuck: the card accepts frames but never sends them".into(),
+        (_, _, 0) => "frames go out but nothing comes back: receive path".into(),
+        _ => "frames flow both ways but no DHCP answer: is there a DHCP server? try 'set net_ip=192.168.x.y/24' and 'set net_gw=192.168.x.1', then reboot".into(),
+    }
 }
 
 /// Drive the stack: move packets, run DHCP, update configuration.
@@ -197,39 +257,23 @@ pub fn poll() {
         crate::warn!("net: no DHCP lease after 15 s (rx {} tx {} pkts); receive filter opened", n.nic.rx_packets, n.nic.tx_packets);
         crate::info!("net: {}", n.nic.regs());
     }
-    let ev = match n.sockets.get_mut::<dhcpv4::Socket>(n.dhcp).poll() {
+    // transmitter stuck (frames queued, none completed): restart it
+    let stall = n.nic.tx_stalled_ms();
+    if stall > 3000 && n.nic.tx_recoveries < 5 {
+        crate::warn!("net: transmit stalled for {} ms (hw sent {} of {}), restarting the transmitter", stall, n.nic.tx_done, n.nic.tx_packets);
+        crate::info!("net: {}", n.nic.regs());
+        n.nic.recover_tx();
+    }
+    let Some(dh) = n.dhcp else { return };
+    let ev = match n.sockets.get_mut::<dhcpv4::Socket>(dh).poll() {
         Some(dhcpv4::Event::Configured(c)) => Some(Some((c.address, c.router, c.dns_servers.iter().cloned().collect::<Vec<_>>()))),
         Some(dhcpv4::Event::Deconfigured) => Some(None),
         None => None,
     };
-    struct Cfg {
-        address: Ipv4Cidr,
-        router: Option<Ipv4Address>,
-        dns_servers: Vec<Ipv4Address>,
-    }
-    let ev = ev.map(|o| o.map(|(address, router, dns_servers)| Cfg { address, router, dns_servers }));
     match ev {
-        Some(Some(c)) => {
-            n.iface.update_ip_addrs(|a| {
-                a.clear();
-                let _ = a.push(IpCidr::Ipv4(c.address));
-            });
-            if let Some(r) = c.router {
-                let _ = n.iface.routes_mut().add_default_ipv4_route(r);
-            }
-            n.ip = Some(c.address);
-            n.gateway = c.router;
-            n.dns_servers = c.dns_servers.iter().cloned().collect();
-            if n.dns_servers.is_empty() {
-                n.dns_servers.push(Ipv4Address::new(1, 1, 1, 1));
-            }
-            let servers: Vec<IpAddress> = n.dns_servers.iter().map(|&a| IpAddress::Ipv4(a)).collect();
-            if let Some(h) = n.dns.take() {
-                n.sockets.remove(h);
-            }
-            n.dns = Some(n.sockets.add(dns::Socket::new(&servers, vec![])));
-            UP.store(true, Ordering::Relaxed);
-            crate::info!("net: DHCP {} gw {:?} dns {:?}", c.address, c.router, n.dns_servers);
+        Some(Some((address, router, dns_servers))) => {
+            apply(n, address, router, dns_servers);
+            crate::info!("net: DHCP {} gw {:?} dns {:?}", address, router, n.dns_servers);
         }
         Some(None) if n.ip.is_none() => {} // initial reset, nothing to undo
         Some(None) => {
@@ -351,4 +395,82 @@ pub async fn connect(ip: Ipv4Address, port: u16) -> Result<tcp::TcpStream, NetEr
             Err(e)
         }
     }
+}
+
+/// ICMP echo: proves the whole path (ARP, transmit, receive) end to end.
+pub async fn ping(target: &str, count: u16) -> Vec<String> {
+    use smoltcp::phy::ChecksumCapabilities;
+    use smoltcp::socket::icmp;
+    use smoltcp::wire::{Icmpv4Packet, Icmpv4Repr};
+    let ip = match resolve(target).await {
+        Ok(ip) => ip,
+        Err(e) => return vec![format!("{}: {}", target, e)],
+    };
+    let ident = (crate::sys::rng::u64() & 0xffff) as u16;
+    let h = {
+        let mut g = NET.lock();
+        let Some(n) = g.as_mut() else { return vec!["no network adapter".into()] };
+        let mut s = icmp::Socket::new(
+            icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 8], vec![0u8; 2048]),
+            icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 8], vec![0u8; 2048]),
+        );
+        if s.bind(icmp::Endpoint::Ident(ident)).is_err() {
+            return vec!["could not open an ICMP socket".into()];
+        }
+        n.sockets.add(s)
+    };
+    let mut out = Vec::new();
+    let mut got = 0;
+    for seq in 0..count {
+        let data = [0x41u8; 32];
+        let repr = Icmpv4Repr::EchoRequest { ident, seq_no: seq, data: &data };
+        let t0 = crate::time::uptime_ms();
+        {
+            let mut g = NET.lock();
+            let Some(n) = g.as_mut() else { break };
+            let s = n.sockets.get_mut::<icmp::Socket>(h);
+            if let Ok(buf) = s.send(repr.buffer_len(), IpAddress::Ipv4(ip)) {
+                repr.emit(&mut Icmpv4Packet::new_unchecked(buf), &ChecksumCapabilities::default());
+            }
+        }
+        let reply = core::future::poll_fn(|_| {
+            let mut g = NET.lock();
+            let Some(n) = g.as_mut() else { return core::task::Poll::Ready(false) };
+            let s = n.sockets.get_mut::<icmp::Socket>(h);
+            while s.can_recv() {
+                if let Ok((buf, _)) = s.recv() {
+                    if let Ok(p) = Icmpv4Packet::new_checked(buf) {
+                        if let Ok(Icmpv4Repr::EchoReply { seq_no, .. }) = Icmpv4Repr::parse(&p, &ChecksumCapabilities::ignored()) {
+                            if seq_no == seq {
+                                return core::task::Poll::Ready(true);
+                            }
+                        }
+                    }
+                }
+            }
+            if crate::time::uptime_ms() > t0 + 2000 {
+                core::task::Poll::Ready(false)
+            } else {
+                core::task::Poll::Pending
+            }
+        })
+        .await;
+        let ms = crate::time::uptime_ms() - t0;
+        if reply {
+            got += 1;
+            out.push(format!("reply from {}: seq {} time {} ms", ip, seq, ms));
+            // pace one per second
+            let next = t0 + 1000;
+            while crate::time::uptime_ms() < next {
+                crate::sys::task::yield_now().await;
+            }
+        } else {
+            out.push(format!("no reply from {} (seq {})", ip, seq));
+        }
+    }
+    if let Some(n) = NET.lock().as_mut() {
+        n.sockets.remove(h);
+    }
+    out.push(format!("{} of {} replies", got, count));
+    out
 }
