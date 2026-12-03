@@ -1,7 +1,13 @@
 # AI-OS: notes for Claude Code
 
-From-scratch AI-native OS in Rust (`no_std`, UEFI, x86-64). Target machine:
-HP EliteDesk 800 G3 Mini (i5-7500, Q270, I219-LM, xHCI). See
+From-scratch AI-native OS in Rust (`no_std`, UEFI, x86-64). The user's
+machine (verified live): **HP EliteDesk 800 G2 DM 35W**, i5-6500T (Skylake,
+4C/4T, 2.5/3.1 GHz), 8 GB DDR4-2133, Intel I219-LM (link is 100 Mbit/s: the
+switch/cable side offers no gigabit), Intel xHCI (Dell USB keyboard, USB
+mouse), SATA SSD "INTENSO" 120 GB behind AHCI with one 114 GB FAT32
+partition holding `\EFI\BOOT\BOOTX64.EFI`. HP GOP offers only 1024x768
+(monitor prefers 1600x900): higher resolutions need a native i915-class
+display driver. Usually at 192.168.1.234. See
 `docs/ARCHITECTURE.md` for the design and `docs/ROADMAP.md` for the plan.
 
 ## Build and test (WSL, no sudo/KVM)
@@ -13,7 +19,7 @@ HP EliteDesk 800 G3 Mini (i5-7500, Q270, I219-LM, xHCI). See
 - `tools/harness.py --cmd status --cmd hw` boots the ISO headless, types
   commands, writes screenshots + `serial.log` to `build/test/`.
 - Regression suite, run before pushing:
-  `make iso && tools/test_ai.sh && python3 tools/test_install.py && tools/test_remote.sh`
+  `make iso && tools/test_ai.sh && python3 tools/test_install.py && tools/test_remote.sh && tools/test_persist.sh`
 - Never `pkill -f <pattern>` where the pattern also appears in your own
   command line (it kills the shell). Use `pgrep -ax qemu-system-x86` and kill
   by PID.
@@ -29,15 +35,18 @@ HP EliteDesk 800 G3 Mini (i5-7500, Q270, I219-LM, xHCI). See
 - `tools/aios shot out.png` — screenshot (then Read the PNG to look at it)
 - `tools/aios log [N]`, `tools/aios model`, `tools/aios feed --since N --wait S`
 - `tools/aios keys 'text\n'` — type into the UI
-- `make deploy` — build and hot-boot the new kernel from RAM (~2 s). The disk
-  image is untouched: a crash reboots into it (rollback) and
-  `tools/aios crash` returns the panic message. A power cycle also returns to
-  the disk image.
+- `make deploy` — build and hot-boot the new kernel from RAM (~2.3 s). The
+  disk image is untouched: a crash reboots into it (rollback) and
+  `tools/aios crash` returns the panic message. Use this for every
+  experiment.
+- `make persist` — write the kernel to the SSD (native AHCI + FAT32, only
+  AI-OS boot files are replaced, verified by read-back) and reboot through
+  the firmware (~10 s). Needed for firmware-phase changes (`efi_main`, GOP
+  mode, installer). Only persist builds that already ran fine via `make deploy`
+  and passed the regression suite: a broken disk image needs a USB reflash.
 - Pairing (`tools/aios pair <ip>`) needs the 6-digit code from the AI-OS
   screen: ask the user to read it out.
 
-Deployed builds are for testing; updating the disk image still means
-reflashing (until the native NVMe/AHCI driver lands, see the roadmap).
 
 ## Conventions
 

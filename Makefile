@@ -14,16 +14,20 @@ ESP     := $(BUILD)/esp.img
 ISO     := $(BUILD)/aios.iso
 OVMF_DIR ?= $(HOME)/.local/aios-tools/root/usr/share/OVMF
 
-.PHONY: all kernel esp iso run test clean usb deploy
+.PHONY: all kernel esp iso run test clean usb deploy persist
 
 all: iso
 
 kernel:
-	cd kernel && AIOS_BUILD=$$(git describe --always --dirty 2>/dev/null || echo dev)-$$(date -u +%m%d.%H%M) $(CARGO) build --release
+	cd kernel && AIOS_BUILD=$$(git describe --always --dirty 2>/dev/null || echo dev)-$$(date -u +%m%d.%H%M%S) $(CARGO) build --release
 
 # hot-deploy the fresh kernel to a paired AI-OS machine (tools/aios pair <ip> first)
 deploy: kernel
 	python3 tools/aios deploy $(EFI)
+
+# write the kernel to the paired machine's SSD and reboot into it
+persist: kernel
+	python3 tools/aios deploy --persist $(EFI)
 
 $(BUILD):
 	mkdir -p $(BUILD)

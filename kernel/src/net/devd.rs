@@ -316,6 +316,17 @@ async fn session(s: TcpStream) {
                     return;
                 }
             },
+            "PERSIST" => match crate::sys::persist::install(&arg) {
+                Ok(lines) => {
+                    card(Kind::Good, {
+                        let mut v = vec![format!("new build written to disk ({} KB)", arg.len() / 1024)];
+                        v.extend(lines.iter().cloned());
+                        v
+                    });
+                    Ok(lines.join("\n").into_bytes())
+                }
+                Err(e) => Err(e),
+            },
             "REBOOT" => {
                 let _ = c.reply(Ok(b"rebooting".to_vec())).await;
                 let _ = via_ui(Req::Run("reboot".into())).await;

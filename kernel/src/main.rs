@@ -105,7 +105,24 @@ pub extern "efiapi" fn efi_main(image: uefi::Handle, st: *mut uefi::SystemTable)
                 arch::sti_hlt();
             }
         };
-        fw.choose_mode(gop);
+        b.config_len = fw
+            .read_boot_file("\\aios\\config", &mut *(&raw mut CONFIG_FILE))
+            .or_else(|| fw.read_boot_file("\\EFI\\AIOS\\config", &mut *(&raw mut CONFIG_FILE)))
+            .unwrap_or(0);
+        // display=WxH (NVRAM via 'set', or the config file) overrides the
+        // automatic choice
+        let parse = |t: &str| -> Option<(u32, u32)> {
+            t.lines().filter_map(|l| l.trim().strip_prefix("display=")).last().and_then(|v| {
+                let (w, h) = v.trim().split_once('x')?;
+                Some((w.parse().ok()?, h.parse().ok()?))
+            })
+        };
+        let mut nv = [0u8; 4096];
+        let want = uefi::Runtime((*st).runtime)
+            .get_var("AiosConfig", &mut nv)
+            .and_then(|n| core::str::from_utf8(&nv[..n]).ok().and_then(parse))
+            .or_else(|| core::str::from_utf8(&(&*(&raw const CONFIG_FILE))[..b.config_len]).ok().and_then(parse));
+        fw.choose_mode(gop, want);
         let mode = &*gop.mode;
         let info = &*mode.info;
         b.fb = FbInfo {
@@ -123,10 +140,6 @@ pub extern "efiapi" fn efi_main(image: uefi::Handle, st: *mut uefi::SystemTable)
         b.fw_rev = (*st).firmware_revision;
         b.runtime = (*st).runtime;
         b.image = fw.image_range();
-        b.config_len = fw
-            .read_boot_file("\\aios\\config", &mut *(&raw mut CONFIG_FILE))
-            .or_else(|| fw.read_boot_file("\\EFI\\AIOS\\config", &mut *(&raw mut CONFIG_FILE)))
-            .unwrap_or(0);
 
         // Booted from a USB stick/DVD with a fixed disk present: offer to install.
         installer::offer(&fw);
@@ -388,6 +401,7 @@ extern "sysv64" fn kernel_main() -> ! {
     }
     net::init();
     drivers::xhci::init();
+    drivers::ahci::init();
     let usb_kbds = drivers::xhci::keyboards();
     if usb_kbds > 0 {
         hw::machine_mut().keyboard = if kbd == "none" { "USB keyboard (xHCI, native driver)" } else { "USB keyboard (xHCI) + PS/2" };

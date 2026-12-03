@@ -28,6 +28,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("cpus", "per-core status (SMP)"),
     ("fetch", "fetch <host> [path]: HTTPS GET with verified TLS"),
     ("connect", "link Claude: opens a pairing page for your phone, or connect <api-key>"),
+    ("disks", "SATA disks and the AI-OS boot files on them"),
     ("ping", "ping [ip|host]: test the network path (default: the gateway)"),
     ("dev", "remote development from Claude Code: status, 'dev unpair'"),
     ("log", "kernel log"),
@@ -106,11 +107,20 @@ pub fn run(line: &str) -> Outcome {
         "mem" | "memory" => Outcome::Entries(vec![mem()]),
         "pci" | "devices" => Outcome::Entries(vec![pci()]),
         "acpi" => Outcome::Entries(vec![acpi()]),
+        "net" | "network" if rest == "phy" => Outcome::Entries(vec![e(Kind::System, "network PHY", crate::net::phy_report())]),
         "net" | "network" => Outcome::Entries(vec![e(Kind::System, "network", {
             let mut v = crate::net::describe();
             v.push(format!("AI: {}", crate::ai::status_line()));
             v
         })]),
+        "disks" | "disk" | "storage" => {
+            let mut v = crate::drivers::ahci::describe();
+            v.extend(crate::sys::persist::partitions());
+            for (d, part, path, size) in crate::sys::persist::locate() {
+                v.push(format!("disk{}  AI-OS boot file {} ({} KB, partition at LBA {})", d, path, size / 1024, part));
+            }
+            Outcome::Entries(vec![e(Kind::System, "storage", v)])
+        }
         "ping" => {
             let target = String::from(if rest.is_empty() { "" } else { rest });
             let target = if target.is_empty() {
@@ -368,6 +378,15 @@ pub fn hw() -> Entry {
         format!("cpu       {} ({} cores)", m.cpu.brand, m.cores()),
         format!("memory    {} usable", mb(m.mem.total_usable)),
         format!("display   {}x{} via UEFI GOP framebuffer (write-combining)", m.fb.width, m.fb.height),
+        {
+            let d = unsafe { &*(&raw const crate::uefi::DISPLAY) };
+            let modes: Vec<String> = d.modes[..d.n].iter().map(|m| format!("{}x{}", m.0, m.1)).collect();
+            if d.n == 0 {
+                "modes     (not recorded: hot-deployed kernel)".into()
+            } else {
+                format!("modes     {}  | monitor prefers {}  | firmware started at {}x{}  ('set display=WxH' + reboot)", modes.join(" "), d.edid.map(|e| format!("{}x{}", e.0, e.1)).unwrap_or("? (no EDID)".into()), d.initial.0, d.initial.1)
+            }
+        },
         format!("firmware  {} rev {:#x}", m.firmware, m.firmware_rev),
         format!("input     {}", m.keyboard),
     ];

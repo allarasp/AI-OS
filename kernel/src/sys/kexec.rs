@@ -154,7 +154,21 @@ pub fn boot(image: &[u8]) -> Result<core::convert::Infallible, &'static str> {
     }
     let b = unsafe { &*(&raw const crate::BOOT) };
     let mut map: Vec<MemoryDescriptor> = crate::memory_map().collect();
-    let config: &[u8] = unsafe { core::slice::from_raw_parts(&raw const crate::CONFIG_FILE as *const u8, b.config_len) };
+    let orig: &[u8] = unsafe { core::slice::from_raw_parts(&raw const crate::CONFIG_FILE as *const u8, b.config_len) };
+    // carry the DHCP lease over so the new kernel is reachable at once
+    let mut cfg = String::new();
+    for l in String::from_utf8_lossy(orig).lines() {
+        if !l.trim_start().starts_with("net_lease=") {
+            cfg.push_str(l);
+            cfg.push('\n');
+        }
+    }
+    if let Some(l) = crate::net::lease_string() {
+        cfg.push_str("net_lease=");
+        cfg.push_str(&l);
+        cfg.push('\n');
+    }
+    let config: &[u8] = cfg.as_bytes();
 
     let img_bytes = ((pe.size_of_image as u64) + 0xfff) & !0xfff;
     let map_bytes = (((map.len() + 8) * b.desc_size) as u64 + 0xfff) & !0xfff;
@@ -270,6 +284,7 @@ pub fn boot(image: &[u8]) -> Result<core::convert::Infallible, &'static str> {
     // --- stop the world: DMA engines, other cores, interrupts
     crate::arch::interrupts_disable();
     crate::drivers::xhci::quiesce();
+    crate::drivers::ahci::quiesce();
     crate::net::quiesce();
     for d in &crate::hw::machine().pci {
         let cmd = d.read(0x04);

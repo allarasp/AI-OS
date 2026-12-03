@@ -34,6 +34,7 @@ pub struct Net {
     pub pci: (u8, u8, u8),
     next_port: u16,
     pub graveyard: Vec<(SocketHandle, u64)>,
+    dhcp_bound: bool,
 }
 
 pub static NET: IrqLock<Option<Net>> = IrqLock::new(None);
@@ -95,7 +96,10 @@ pub fn init() {
         crate::info!("net: no supported network controller");
         return;
     };
-    let Some(mut nic) = e1000e::E1000::new(d) else {
+    // after a hot deploy the previous AI-OS kernel left the NIC quiesced:
+    // no reset needed (a reset drops the link for seconds)
+    let warm = crate::boot_info().0 > 0;
+    let Some(mut nic) = e1000e::E1000::new(d, warm) else {
         crate::warn!("net: {:04x}:{:04x} init failed", d.vendor, d.device);
         return;
     };
@@ -121,7 +125,21 @@ pub fn init() {
         pci: (d.bus, d.dev, d.func),
         next_port: 49152 + (crate::sys::rng::u64() % 8192) as u16,
         graveyard: Vec::new(),
+        dhcp_bound: false,
     });
+    // hot deploy: start with the previous kernel's lease (DHCP renews it)
+    if fixed.is_none() {
+        if let Some(l) = crate::sys::config::get("net_lease") {
+            let mut it = l.split(',');
+            if let Some(addr) = it.next().and_then(|v| v.parse::<Ipv4Cidr>().ok()) {
+                let gw = it.next().and_then(|v| v.parse::<Ipv4Address>().ok());
+                let dns: Vec<Ipv4Address> = it.filter_map(|v| v.parse().ok()).collect();
+                let mut g = NET.lock();
+                apply(g.as_mut().unwrap(), addr, gw, dns);
+                crate::info!("net: kept lease {} from the previous kernel", addr);
+            }
+        }
+    }
     if let Some(addr) = fixed {
         let gw = crate::sys::config::get("net_gw").and_then(|v| v.parse::<Ipv4Address>().ok());
         let dns: Vec<Ipv4Address> = crate::sys::config::get("net_dns").map(|v| v.split(',').filter_map(|d| d.trim().parse().ok()).collect()).unwrap_or_default();
@@ -154,6 +172,27 @@ fn apply(n: &mut Net, address: Ipv4Cidr, router: Option<Ipv4Address>, dns_server
     UP.store(true, Ordering::Relaxed);
 }
 
+/// Physical-layer view: what we and the link partner advertise.
+pub fn phy_report() -> Vec<String> {
+    let g = NET.lock();
+    let Some(n) = g.as_ref() else { return vec!["no adapter".into()] };
+    let r = |x| n.nic.phy_read(x).map(|v| format!("{:04x}", v)).unwrap_or("----".into());
+    let mut v = vec![
+        format!("BMCR {} BMSR {} ID {}:{}", r(0), r(1), r(2), r(3)),
+        format!("ANAR {} (we advertise)  ANLPAR {} (partner)", r(4), r(5)),
+        format!("1000T-CTRL {} (we advertise gigabit: bits 8/9)  1000T-STAT {} (partner gigabit: bits 10/11)", r(9), r(10)),
+        format!("MAC PHY_CTRL {:08x} (bit 3/6 = gigabit disabled, 1/2 = low-power link)", n.nic.phy_ctrl()),
+    ];
+    if let (Some(c), Some(st)) = (n.nic.phy_read(9), n.nic.phy_read(10)) {
+        v.push(format!(
+            "verdict: we {} gigabit, partner {} gigabit",
+            if c & 0x300 != 0 { "offer" } else { "do NOT offer" },
+            if st & 0xc00 != 0 { "offers" } else { "does not offer (cable/switch, or 100M port)" }
+        ));
+    }
+    v
+}
+
 pub fn quiesce() {
     if let Some(n) = NET.lock().as_ref() {
         n.nic.stop();
@@ -162,6 +201,18 @@ pub fn quiesce() {
 
 pub fn owns(d: &crate::hw::pci::Device) -> bool {
     NET.lock().as_ref().map(|n| n.pci == (d.bus, d.dev, d.func)).unwrap_or(false)
+}
+
+/// "ip/prefix,gw,dns1,dns2" for handing to the next kernel.
+pub fn lease_string() -> Option<String> {
+    let g = NET.lock();
+    let n = g.as_ref()?;
+    let ip = n.ip?;
+    let mut s = format!("{},{}", ip, n.gateway.map(|g| format!("{}", g)).unwrap_or_default());
+    for d in &n.dns_servers {
+        s.push_str(&format!(",{}", d));
+    }
+    Some(s)
 }
 
 pub fn gateway() -> Option<String> {
@@ -273,9 +324,10 @@ pub fn poll() {
     match ev {
         Some(Some((address, router, dns_servers))) => {
             apply(n, address, router, dns_servers);
+            n.dhcp_bound = true;
             crate::info!("net: DHCP {} gw {:?} dns {:?}", address, router, n.dns_servers);
         }
-        Some(None) if n.ip.is_none() => {} // initial reset, nothing to undo
+        Some(None) if !n.dhcp_bound => {} // initial reset / carried-over lease
         Some(None) => {
             n.iface.update_ip_addrs(|a| a.clear());
             n.iface.routes_mut().remove_default_ipv4_route();

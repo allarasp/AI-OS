@@ -22,6 +22,25 @@ pub const NOT_FOUND: Status = ERR | 14;
 pub struct Guid(pub u32, pub u16, pub u16, pub [u8; 8]);
 
 pub const GOP_GUID: Guid = Guid(0x9042a9de, 0x23dc, 0x4a38, [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a]);
+pub const EDID_ACTIVE_GUID: Guid = Guid(0xbd8c1056, 0x9f36, 0x44ec, [0x92, 0xa8, 0xa6, 0x33, 0x7f, 0x81, 0x79, 0x86]);
+pub const EDID_DISCOVERED_GUID: Guid = Guid(0x1c0c34f6, 0xd380, 0x41fa, [0xa0, 0x49, 0x8a, 0xd0, 0x6c, 0x1a, 0x66, 0xaa]);
+
+#[repr(C)]
+pub struct EdidProtocol {
+    pub size: u32,
+    pub edid: *const u8,
+}
+
+/// What the firmware offered for display, recorded during the firmware
+/// phase for the `hw` report.
+pub struct DisplayInfo {
+    pub initial: (u32, u32),
+    pub modes: [(u32, u32); 48],
+    pub n: usize,
+    pub edid: Option<(u32, u32)>,
+}
+pub static mut DISPLAY: DisplayInfo = DisplayInfo { initial: (0, 0), modes: [(0, 0); 48], n: 0, edid: None };
+
 pub const ACPI2_GUID: Guid = Guid(0x8868e871, 0xe4f1, 0x11d3, [0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81]);
 pub const ACPI1_GUID: Guid = Guid(0xeb9d2d30, 0x2d88, 0x11d3, [0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d]);
 pub const SMBIOS3_GUID: Guid = Guid(0xf2fd1544, 0x9794, 0x4a2c, [0x99, 0x2e, 0xe5, 0xbb, 0xcf, 0x20, 0xe3, 0x94]);
@@ -360,37 +379,74 @@ impl Firmware {
         Some(unsafe { &mut *(p as *mut Gop) })
     }
 
-    /// Pick the best graphics mode: the largest mode not exceeding 1920x1200,
-    /// favouring the firmware's current (usually the panel-native) mode.
-    pub fn choose_mode(&self, gop: &mut Gop) {
+    /// Pick the graphics mode: `want` (from config `display=WxH`), else
+    /// the monitor's preferred mode from EDID, else the firmware's current
+    /// mode if reasonable, else the largest mode up to 2560x1600.
+    pub fn choose_mode(&self, gop: &mut Gop, want: Option<(u32, u32)>) {
         unsafe {
+            let d = &mut *(&raw mut DISPLAY);
             let mode = &*gop.mode;
             let cur = &*mode.info;
-            if cur.hres >= 1280 && cur.hres <= 2560 {
-                return;
-            }
+            d.initial = (cur.hres, cur.vres);
             let qm: extern "efiapi" fn(*mut Gop, u32, *mut usize, *mut *mut GopModeInfo) -> Status =
                 core::mem::transmute(gop.query_mode);
-            let mut best = (0u32, 0u64);
+            let mut modes: [(u32, u32, u32); 48] = [(0, 0, 0); 48];
+            let mut n = 0;
             for m in 0..mode.max_mode {
                 let mut sz = 0usize;
                 let mut info: *mut GopModeInfo = ptr::null_mut();
-                if qm(gop, m, &mut sz, &mut info) != SUCCESS {
+                if qm(gop, m, &mut sz, &mut info) != SUCCESS || info.is_null() {
                     continue;
                 }
                 let i = &*info;
-                if i.pixel_format > 1 || i.hres > 1920 || i.vres > 1200 {
+                if i.pixel_format > 1 || n == modes.len() {
                     continue;
                 }
-                let area = i.hres as u64 * i.vres as u64;
-                if area > best.1 {
-                    best = (m, area);
+                modes[n] = (m, i.hres, i.vres);
+                n += 1;
+            }
+            d.n = n;
+            for k in 0..n {
+                d.modes[k] = (modes[k].1, modes[k].2);
+            }
+            d.edid = self.edid_preferred();
+            let find = |w: u32, h: u32| modes[..n].iter().find(|m| m.1 == w && m.2 == h).map(|m| m.0);
+            let pick = want
+                .and_then(|(w, h)| find(w, h))
+                .or_else(|| d.edid.and_then(|(w, h)| find(w, h)))
+                .or_else(|| if cur.hres >= 1280 && cur.hres <= 2560 { Some(mode.mode) } else { None })
+                .or_else(|| modes[..n].iter().filter(|m| m.1 <= 2560 && m.2 <= 1600).max_by_key(|m| m.1 as u64 * m.2 as u64).map(|m| m.0));
+            if let Some(m) = pick {
+                if m != mode.mode {
+                    (gop.set_mode)(gop, m);
                 }
             }
-            if best.1 > 0 {
-                (gop.set_mode)(gop, best.0);
+        }
+    }
+
+    /// Preferred resolution from the monitor's EDID (first detailed timing).
+    fn edid_preferred(&self) -> Option<(u32, u32)> {
+        for g in [&EDID_ACTIVE_GUID, &EDID_DISCOVERED_GUID] {
+            for &h in self.handles(&GOP_GUID) {
+                let Some(p) = self.proto::<EdidProtocol>(h, g) else { continue };
+                let e = unsafe { &*p };
+                if e.size < 128 || e.edid.is_null() {
+                    continue;
+                }
+                let b = unsafe { core::slice::from_raw_parts(e.edid, e.size as usize) };
+                let t = &b[54..72];
+                let clock = u16::from_le_bytes([t[0], t[1]]);
+                if clock == 0 {
+                    continue;
+                }
+                let w = t[2] as u32 | ((t[4] as u32 & 0xf0) << 4);
+                let hh = t[5] as u32 | ((t[7] as u32 & 0xf0) << 4);
+                if w > 0 && hh > 0 {
+                    return Some((w, hh));
+                }
             }
         }
+        None
     }
 
     pub fn proto<T>(&self, h: Handle, g: &Guid) -> Option<*mut T> {

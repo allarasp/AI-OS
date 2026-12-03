@@ -12,6 +12,7 @@
   aios keys <text>               type into the UI ("\\n" = Enter)
   aios crash                     message of the last crash (kept across reboot)
   aios deploy [image.efi]        hot-boot a new kernel from RAM and wait for it
+  aios deploy --persist          write the kernel to the SSD and reboot into it
   aios reboot
 
 Device: --host IP, $AIOS_HOST, or the last paired machine (~/.config/aios/devices.json).
@@ -27,7 +28,7 @@ import sys
 import time
 import zlib
 
-PORT = 7700
+PORT = int(os.environ.get("AIOS_PORT", "7700"))
 CFG = os.environ.get("AIOS_CONFIG") or os.path.expanduser("~/.config/aios/devices.json")
 EFI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "kernel/target/x86_64-unknown-uefi/release/aios.efi")
 
@@ -243,9 +244,28 @@ def main(argv):
     elif cmd == "deploy":
         path = next((a for a in args if a.endswith(".efi")), EFI)
         img = open(path, "rb").read()
-        k = connect(args, timeout=60)
+        k = connect(args, timeout=120)
         old = info_dict(k)
         t0 = time.time()
+        if "--persist" in args:
+            # write to the SSD, then a real firmware reboot into it
+            print(k.req("PERSIST", img).decode())
+            k.req("REBOOT")
+            k.s.close()
+            t_reboot = time.time()
+            print("rebooting through the firmware...")
+            time.sleep(5)
+            while time.time() - t0 < 180:
+                try:
+                    k = connect(args, timeout=5)
+                    inf = info_dict(k)
+                    if int(inf.get("uptime_ms", "0")) < (time.time() - t_reboot) * 1000 and inf.get("generation") == "0":
+                        print(f"up after {time.time() - t0:.1f} s from disk: build {inf['build']}")
+                        return 0
+                except (OSError, Err):
+                    pass
+                time.sleep(2)
+            raise Err("the machine did not come back within 180 s after reboot")
         print(k.req("BOOT", img).decode(), f"({len(img) // 1024} KB, old build {old.get('build')})")
         k.s.close()
         # wait for the new kernel to come back on the network

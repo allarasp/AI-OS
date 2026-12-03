@@ -12,3 +12,4 @@ pub mod json;
 pub mod rng;
 pub mod task;
 pub mod kexec;
+pub mod persist;

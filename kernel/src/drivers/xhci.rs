@@ -439,7 +439,7 @@ impl Xhci {
         }
         let st = ring.push(0, 0, (TRB_STATUS << 10) | (1 << 5) | (((!input || len == 0) as u32) << 16));
         self.ring_db(slot, 1);
-        self.wait_event(EV_TRANSFER, st, 500).map(|_| ())
+        self.wait_event(EV_TRANSFER, st, 150).map(|_| ())
     }
 
     fn handle_transfer(&mut self, e: Trb) {

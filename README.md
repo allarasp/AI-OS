@@ -35,6 +35,7 @@ through bounded, journaled, benchmark-verified transactions the kernel enforces.
 | Network | Intel e1000e / I219-LM driver (polled), smoltcp IPv4: DHCP, DNS, TCP |
 | TLS | TLS 1.3 (embedded-tls) with **pinned roots** (GTS Root R4, ISRG Root X2), full chain + hostname + validity checks |
 | Remote development | Port 7700 service for Claude Code on your PC: pair with an on-screen code, run commands, follow the screen, screenshots, logs, and **hot deploy** a new kernel from RAM in ~2 s with automatic rollback if it crashes (`tools/aios`) |
+| Storage | Native AHCI (SATA) driver; GPT/MBR/El Torito partition discovery; FAT32 writer that replaces only AI-OS boot files, crash-safe ordering, read-back verification (`disks`, `make persist`) |
 | Claude | Messages API agent loop (`claude-opus-5-5`, adaptive thinking, server-side refusal fallback). Tools: `get_self_model`, `get_telemetry`, `run_benchmark`, `run_experiment`, `set_tunable`, `read_log`. Multi-turn, append-only history |
 
 ### Next
@@ -50,6 +51,7 @@ make test       # headless boot test + screenshots (tools/harness.py)
 python3 tools/test_install.py   # installer end-to-end (NVMe disk in QEMU)
 tools/test_remote.sh            # remote development: pair, deploy x2, crash rollback
 tools/test_ai.sh                # Claude agent loop against a local mock
+tools/test_persist.sh           # write a kernel to an emulated SATA SSD, reboot from it
 ```
 
 Requirements: Rust nightly (`rust-toolchain.toml` pins it), `mtools`, `xorriso`,
@@ -82,7 +84,8 @@ tools/aios pair 192.168.1.50     # AI-OS shows a 6-digit code; type it here once
 tools/aios run status            # any AI-OS command, output as text
 tools/aios shot screen.png       # screenshot
 tools/aios log 50                # kernel log
-make deploy                      # build + hot-boot the new kernel (≈2 s), no reflash
+make deploy                      # build + hot-boot the new kernel from RAM (≈2 s)
+make persist                     # write it to the machine's SSD and reboot into it
 tools/aios crash                 # if a deployed build crashed: its message
 ```
 

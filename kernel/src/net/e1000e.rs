@@ -35,6 +35,9 @@ const MTA: u32 = 0x5200;
 const RAL0: u32 = 0x5400;
 const RAH0: u32 = 0x5404;
 const FWSM: u32 = 0x5b54;
+const MDIC: u32 = 0x0020;
+const EXTCNF_CTRL: u32 = 0x0f00;
+const PHY_CTRL: u32 = 0x0f10;
 const H2ME: u32 = 0x5b50;
 const FEXTNVM11: u32 = 0x5bbc;
 const TARC1: u32 = 0x3940;
@@ -94,6 +97,7 @@ pub struct E1000 {
     pub tx_recoveries: u32,
     pub notes: Vec<alloc::string::String>,
     pci: (u8, u8, u8),
+    warm: bool,
 }
 
 unsafe impl Send for E1000 {}
@@ -123,7 +127,7 @@ impl E1000 {
         unsafe { core::ptr::write_volatile((self.mmio + reg as u64) as *mut u32, v) }
     }
 
-    pub fn new(d: &Device) -> Option<E1000> {
+    pub fn new(d: &Device, warm: bool) -> Option<E1000> {
         let (model, pch) = supported(d)?;
         let mmio = d.bars[0] & !0xf;
         if mmio == 0 || d.bars[0] & 1 == 1 {
@@ -157,8 +161,10 @@ impl E1000 {
             tx_recoveries: 0,
             notes: Vec::new(),
             pci: (d.bus, d.dev, d.func),
+            warm,
         };
         n.init();
+        n.warm = false; // later re-inits (transmit recovery) do reset
         Some(n)
     }
 
@@ -176,6 +182,8 @@ impl E1000 {
         // MAC reset: the only reliable way to clear transmit/receive rings
         // the firmware's driver left behind. On PCH parts the PHY is left
         // alone (its reset is broken there: iPXE INTEL_NO_PHY_RST).
+        // I219: a transmit ring that was ever programmed only restarts after
+        // a MAC reset, even if it was cleanly disabled (measured on hardware)
         self.mac_reset();
         // Tell the management engine a driver is now in charge.
         self.w(CTRL_EXT, self.r(CTRL_EXT) | (1 << 28));
@@ -191,6 +199,17 @@ impl E1000 {
             self.w(MTA + i * 4, 0);
         }
 
+        // queues must be disabled (and seen disabled) before their base,
+        // length, head or tail change (iPXE intel_disable_ring)
+        for q in [RXDCTL, TXDCTL] {
+            self.w(q, self.r(q) & !(1 << 25));
+            for _ in 0..1000 {
+                if self.r(q) & (1 << 25) == 0 {
+                    break;
+                }
+                crate::time::spin_us(100);
+            }
+        }
         unsafe {
             for i in 0..N_RX {
                 *self.rx.add(i) = RxDesc { addr: self.rx_bufs + (i * BUF) as u64, len: 0, csum: 0, status: 0, errors: 0, special: 0 };
@@ -401,6 +420,76 @@ impl E1000 {
         self.w(IMC, 0xffff_ffff);
         self.w(RCTL, 0);
         self.w(TCTL, 0);
+        for q in [RXDCTL, TXDCTL] {
+            self.w(q, self.r(q) & !(1 << 25));
+            for _ in 0..1000 {
+                if self.r(q) & (1 << 25) == 0 {
+                    break;
+                }
+                crate::time::spin_us(100);
+            }
+        }
+    }
+
+    /// Take the software/firmware semaphore that guards PHY access on PCH.
+    fn swflag(&self, take: bool) -> bool {
+        if !self.pch {
+            return true;
+        }
+        if !take {
+            self.w(EXTCNF_CTRL, self.r(EXTCNF_CTRL) & !(1 << 5));
+            return true;
+        }
+        for _ in 0..1000 {
+            if self.r(EXTCNF_CTRL) & (1 << 5) == 0 {
+                break;
+            }
+            crate::time::spin_us(100);
+        }
+        self.w(EXTCNF_CTRL, self.r(EXTCNF_CTRL) | (1 << 5));
+        for _ in 0..1000 {
+            if self.r(EXTCNF_CTRL) & (1 << 5) != 0 {
+                return true;
+            }
+            crate::time::spin_us(100);
+        }
+        false
+    }
+
+    fn mdic(&self, op: u32, reg: u32, data: u16) -> Option<u16> {
+        let phy = if self.pch { 2 } else { 1 };
+        self.w(MDIC, (data as u32) | (reg << 16) | (phy << 21) | (op << 26));
+        for _ in 0..2000 {
+            let v = self.r(MDIC);
+            if v & (1 << 28) != 0 {
+                return if v & (1 << 30) != 0 { None } else { Some(v as u16) };
+            }
+            crate::time::spin_us(50);
+        }
+        None
+    }
+
+    /// Read a PHY register (page 0 / IEEE registers).
+    pub fn phy_read(&self, reg: u32) -> Option<u16> {
+        if !self.swflag(true) {
+            return None;
+        }
+        let r = self.mdic(2, reg, 0);
+        self.swflag(false);
+        r
+    }
+
+    pub fn phy_write(&self, reg: u32, v: u16) -> bool {
+        if !self.swflag(true) {
+            return false;
+        }
+        let r = self.mdic(1, reg, v).is_some();
+        self.swflag(false);
+        r
+    }
+
+    pub fn phy_ctrl(&self) -> u32 {
+        self.r(PHY_CTRL)
     }
 
     /// Raw register snapshot for diagnostics.

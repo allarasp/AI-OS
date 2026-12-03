@@ -82,7 +82,7 @@ class Vm:
             "qemu-system-x86_64", "-machine", os.environ.get("AIOS_MACHINE", "q35"), "-cpu", "max", "-m", str(mem), "-smp", str(smp),
             "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF}/OVMF_CODE_4M.fd",
             "-drive", f"if=pflash,format=raw,file={vars_fd}",
-            *([] if iso is None else ["-drive", f"format=raw,file={iso},if=virtio"] if iso.endswith(".img") else ["-cdrom", iso]), "-serial", f"file:{self.serial}", "-display", "none",
+            *([] if iso is None else ["-drive", f"format=raw,file={iso[5:]},if=none,id=aiosdisk", "-device", "ide-hd,drive=aiosdisk,bus=ide.0,bootindex=0"] if iso.startswith("sata:") else ["-drive", f"format=raw,file={iso},if=virtio"] if iso.endswith(".img") else ["-cdrom", iso]), "-serial", f"file:{self.serial}", "-display", "none",
             "-vga", "std", "-monitor", f"unix:{self.sock},server,nowait", *([] if os.environ.get("AIOS_ALLOW_REBOOT") else ["-no-reboot"]),
         ]
         if nic:
