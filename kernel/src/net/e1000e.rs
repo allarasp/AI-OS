@@ -46,7 +46,9 @@ const TXDCTL1: u32 = 0x3928;
 const PCICFG_DESC_RING_STATUS: u16 = 0xe4;
 const FLUSH_DESC_REQUIRED: u32 = 0x100;
 
-const N_RX: usize = 64;
+/// 256 x 2 KiB: ~30 ms of line-rate 100 Mbit/s traffic, enough to ride
+/// out a full-frame redraw between polls
+const N_RX: usize = 256;
 const N_TX: usize = 64;
 const BUF: usize = 2048;
 
@@ -89,6 +91,7 @@ pub struct E1000 {
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub rx_errors: u64,
+    pub rx_missed: u64,
     pub promisc: bool,
     tx_clean: usize,
     /// frames the hardware reported as transmitted
@@ -154,6 +157,7 @@ impl E1000 {
             rx_bytes: 0,
             tx_bytes: 0,
             rx_errors: 0,
+            rx_missed: 0,
             promisc: false,
             tx_clean: 0,
             tx_done: 0,
@@ -393,6 +397,13 @@ impl E1000 {
             self.w(RAL0, u32::from_le_bytes([m[0], m[1], m[2], m[3]]));
             self.w(RAH0, u16::from_le_bytes([m[4], m[5]]) as u32 | (1 << 31));
         }
+    }
+
+    /// Frames the card dropped because no receive descriptor was free
+    /// (MPC is clear-on-read, so accumulate).
+    pub fn missed(&mut self) -> u64 {
+        self.rx_missed += self.r(0x4010) as u64;
+        self.rx_missed
     }
 
     pub fn link_up(&self) -> bool {

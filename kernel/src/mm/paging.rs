@@ -76,6 +76,33 @@ pub fn map_mmio(start: u64, len: u64) {
     }
 }
 
+/// Make [start, start+len) write-combining (2 MiB granularity; the range
+/// must lie below the fine-grained limit, e.g. a framebuffer that grew).
+pub fn set_wc(start: u64, len: u64) {
+    use core::sync::atomic::Ordering;
+    let pml4 = PML4.load(Ordering::Relaxed) as *mut u64;
+    if pml4.is_null() {
+        return;
+    }
+    let mut a = start & !(MIB2 - 1);
+    while a < start + len {
+        unsafe {
+            let l4 = *pml4.add((a >> 39) as usize & 511);
+            if l4 & P != 0 {
+                let pdpt = (l4 & !0xfff) as *mut u64;
+                let l3 = *pdpt.add((a >> 30) as usize & 511);
+                if l3 & P != 0 && l3 & PS == 0 {
+                    let pd = (l3 & !0xfff) as *mut u64;
+                    let e = pd.add((a >> 21) as usize & 511);
+                    *e = (*e & !(PCD | PWT | G)) | PWT;
+                }
+            }
+        }
+        a += MIB2;
+    }
+    unsafe { crate::arch::write_cr3(crate::arch::read_cr3()) };
+}
+
 /// Build and activate the identity map. Returns the number of bytes of
 /// page-table memory used.
 pub fn build(plan: &MapPlan) -> u64 {

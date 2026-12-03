@@ -82,8 +82,10 @@ pub fn maybe_start() {
         loop {
             match accept().await {
                 Ok(s) => {
+                    // serve it concurrently; listen again at once so the next
+                    // client is never refused
                     SESSIONS.fetch_add(1, Ordering::Relaxed);
-                    session(s).await;
+                    crate::sys::task::spawn("devd-session", session(s));
                 }
                 Err(_) => crate::sys::task::yield_now().await,
             }

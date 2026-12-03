@@ -165,6 +165,7 @@ pub fn run(line: &str) -> Outcome {
                 Err(er) => Outcome::Entries(vec![e(Kind::Error, "write", vec![er])]),
             }
         }
+        "gpu" => Outcome::Entries(vec![e(Kind::System, "display engine", crate::drivers::igfx::describe())]),
         "disks" | "disk" | "storage" => {
             let mut v = crate::drivers::ahci::describe();
             v.extend(crate::sys::persist::partitions());

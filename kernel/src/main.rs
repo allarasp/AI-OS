@@ -316,6 +316,19 @@ extern "sysv64" fn kernel_main() -> ! {
     let pci = hw::pci::scan(max_bus);
     hw::pci::map_bars(&pci);
     info!("PCI: {} functions", pci.len());
+    // native resolution when the firmware only scaled a small mode up
+    let mut fb = b.fb;
+    match drivers::igfx::native_mode(&pci, &mut fb) {
+        Ok(true) => {
+            info!("display: native {}x{} (firmware drew {}x{} through the scaler)", fb.width, fb.height, b.fb.width, b.fb.height);
+            unsafe {
+                (*(&raw mut BOOT)).fb = fb;
+                *(&raw mut CRASH_FB) = Some(fb);
+            }
+        }
+        Ok(false) => {}
+        Err(e) => warn!("display: staying at the firmware mode: {}", e),
+    }
     let smbios = hw::smbios::parse(b.smbios3, b.smbios);
     if let Some(s) = &smbios {
         info!("SMBIOS: {} {} / BIOS {} {}", s.manufacturer, s.product, s.bios_vendor, s.bios_version);
@@ -387,7 +400,7 @@ extern "sysv64" fn kernel_main() -> ! {
             smbios,
             pci,
             mem: stats,
-            fb: b.fb,
+            fb,
             firmware,
             firmware_rev: b.fw_rev,
             tsc_hz: time::tsc_hz(),
@@ -411,7 +424,7 @@ extern "sysv64" fn kernel_main() -> ! {
     hw::machine_mut().boot_ms = time::uptime_ms();
     info!("boot complete in {} ms (firmware hand-off to UI)", hw::machine().boot_ms);
 
-    let mut app = ui::App::new(gfx::Screen { info: b.fb });
+    let mut app = ui::App::new(gfx::Screen { info: fb });
     if let Some(cmd) = sys::config::get("autorun") {
         for c in cmd.split(';') {
             if let Some(o) = app.submit(c) {

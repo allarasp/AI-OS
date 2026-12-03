@@ -249,6 +249,9 @@ fn status_inner() -> String {
 }
 
 pub fn describe() -> Vec<String> {
+    if let Some(n) = NET.lock().as_mut() {
+        n.nic.missed();
+    }
     let g = NET.lock();
     let Some(n) = g.as_ref() else {
         return vec![String::from("no supported network adapter found")];
@@ -261,7 +264,7 @@ pub fn describe() -> Vec<String> {
         format!("dns       {}", n.dns_servers.iter().map(|d| format!("{}", d)).collect::<Vec<_>>().join(", ")),
         format!("traffic   rx {} pkts / {} KB, tx {} pkts / {} KB", n.nic.rx_packets, n.nic.rx_bytes / 1024, n.nic.tx_packets, n.nic.tx_bytes / 1024),
         format!("transmit  hardware completed {} of {} frames{}", n.nic.tx_done, n.nic.tx_packets, if n.nic.tx_recoveries > 0 { format!(", {} restarts", n.nic.tx_recoveries) } else { String::new() }),
-        format!("errors    rx {}{}", n.nic.rx_errors, if n.nic.promisc { "  (promiscuous fallback on)" } else { "" }),
+        format!("errors    rx {}, missed (ring full) {}{}", n.nic.rx_errors, n.nic.rx_missed, if n.nic.promisc { "  (promiscuous fallback on)" } else { "" }),
         format!("diagnosis {}", diagnose(n)),
         {
             let r = n.nic.regs();

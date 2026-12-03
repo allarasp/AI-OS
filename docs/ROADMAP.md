@@ -91,7 +91,7 @@ OS. The plan has stages, each useful on its own:
 |---|---|---|
 | 1 | Remote development (done) | Port 7700 service, pairing, screenshots, hot deploy with rollback, `tools/aios`, `CLAUDE.md` |
 | 2 | Persistence | AHCI driver and `make persist` (done, verified on the EliteDesk); NVMe driver; object store on a data partition; journal, logs and conversations survive reboots |
-| 3 | Desktop (first version done: compositor, windows, dock, USB mouse, Files, Notes, Calculator, Monitor) | Native Intel display driver (Skylake/Kaby Lake: the firmware only offers 1024x768 on the target, the monitor wants 1600x900), USB hubs, HID mouse/keyboard (report-descriptor parsing), PS/2 mouse; compositor with surfaces, cursor, damage tracking; UI toolkit (layout, text editing, scrolling, theming) |
+| 3 | Desktop (first version done: compositor, windows, dock, USB mouse, Files, Notes, Calculator, Monitor) | Native Intel display: native resolution done (plane + scaler); next: page flipping/vsync and full modesetting, USB hubs, HID mouse/keyboard (report-descriptor parsing), PS/2 mouse; compositor with surfaces, cursor, damage tracking; UI toolkit (layout, text editing, scrolling, theming) |
 | 4 | App runtime | Wasm interpreter + capability API (surfaces, input, storage, network); app launcher; first apps: terminal, file manager, calculator |
 | 5 | Creative and office | Text/document editor (rich text, styles, export to .docx/PDF), spreadsheet (formula engine, charts, .xlsx import/export), paint (layers, brushes, selections), all AI-addressable |
 | 6 | Media | Intel HDA audio, PNG/JPEG/WebP, Opus/AAC, VP9/AV1 software decode, video player, YouTube client |

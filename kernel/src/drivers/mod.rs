@@ -1,6 +1,7 @@
 //! Driver registry: which driver (if any) owns each PCI function.
 
 pub mod ahci;
+pub mod igfx;
 pub mod xhci;
 
 use crate::hw::pci::Device;
