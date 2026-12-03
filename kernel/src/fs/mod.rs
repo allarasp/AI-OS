@@ -119,6 +119,44 @@ pub fn write(vol: usize, path: &str, data: &[u8]) -> Result<(), String> {
     with(vol, |f, d| f.write_file(d, path, data))
 }
 
+/// Write for the AI: optional parent creation, and the previous content of
+/// a replaced file is kept under /aios/history (returned).
+pub fn write_versioned(vol: usize, path: &str, data: &[u8], create_folders: bool) -> Result<Option<String>, String> {
+    if protected(path) {
+        return Err("the /EFI folder holds the boot files and is read-only".into());
+    }
+    let path = if path.starts_with('/') { String::from(path) } else { format!("/{}", path) };
+    if create_folders {
+        let mut acc = String::new();
+        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+        for p in &parts[..parts.len().saturating_sub(1)] {
+            acc.push('/');
+            acc.push_str(p);
+            if list(vol, &acc).is_err() {
+                mkdir(vol, &acc)?;
+            }
+        }
+    }
+    let mut backup = None;
+    if let Ok(old) = read(vol, &path) {
+        if old == data {
+            return Ok(None);
+        }
+        for d in ["/aios", "/aios/history"] {
+            if list(vol, d).is_err() {
+                mkdir(vol, d)?;
+            }
+        }
+        let (date, time) = dos_now();
+        let flat: String = path.trim_start_matches('/').chars().map(|c| if c == '/' { '_' } else { c }).collect();
+        let b = format!("/aios/history/{}-{:04x}{:04x}-{}", 1980 + (date >> 9), date & 0x1ff, time, flat);
+        write(vol, &b, &old)?;
+        backup = Some(b);
+    }
+    write(vol, &path, data)?;
+    Ok(backup)
+}
+
 pub fn mkdir(vol: usize, path: &str) -> Result<(), String> {
     if protected(path) {
         return Err("the /EFI folder holds the boot files and is read-only".into());

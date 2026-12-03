@@ -54,6 +54,7 @@ pub enum DeskReq {
     FilesChanged,
     OpenImage { vol: usize, path: String, data: Vec<u8> },
     OpenSheet { vol: usize, path: String, data: Vec<u8> },
+    OpenApp(AppId),
 }
 
 static REQUESTS: crate::sys::sync::IrqLock<Vec<DeskReq>> = crate::sys::sync::IrqLock::new(Vec::new());
@@ -300,6 +301,7 @@ impl App {
                     self.open_with(AppId::Notes, Content::App(Box::new(e)));
                 }
                 DeskReq::OpenFiles => self.open(AppId::Files),
+                DeskReq::OpenApp(a) => self.open(a),
                 DeskReq::OpenSheet { vol, path, data } => self.open_with(AppId::Sheets, Content::App(Box::new(Sheet::open_csv(vol, path, &data)))),
                 DeskReq::OpenImage { vol, path, data } => match Paint::open(vol, path, &data) {
                     Ok(p) => self.open_with(AppId::Paint, Content::App(Box::new(p))),

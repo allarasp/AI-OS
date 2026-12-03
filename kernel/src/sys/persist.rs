@@ -33,6 +33,12 @@ fn le64(b: &[u8], o: usize) -> u64 {
 /// EFI system partitions on a disk: (first LBA, sectors).
 pub fn fat_partitions(d: &mut Disk) -> Result<Vec<(u64, u64)>, String> {
     let mut s = vec![0u8; 512];
+    // a whole-disk FAT32 volume without a partition table ("superfloppy")
+    d.read(0, &mut s)?;
+    if &s[82..90] == b"FAT32   " && le16(&s, 11) == 512 && s[510] == 0x55 && s[511] == 0xaa {
+        let total = le32(&s, 32) as u64;
+        return Ok(vec![(0, total)]);
+    }
     d.read(1, &mut s)?;
     let mut out = Vec::new();
     if &s[0..8] == b"EFI PART" {

@@ -49,7 +49,7 @@ class H(BaseHTTPRequestHandler):
                 problems.append(f"roles not alternating: {roles}")
         if req.get("model") != "claude-opus-5-5":
             problems.append(f"model {req.get('model')}")
-        if {t["name"] for t in req.get("tools", [])} != {"get_self_model", "get_telemetry", "run_benchmark", "run_experiment", "set_tunable", "read_log"}:
+        if {t["name"] for t in req.get("tools", [])} != {"get_self_model", "get_telemetry", "run_benchmark", "run_experiment", "set_tunable", "read_log", "list_files", "read_file", "write_file", "open_app"}:
             problems.append("tool set differs")
         for m in msgs:
             if m["role"] == "assistant" and m["content"][0] != THINK:
@@ -68,11 +68,22 @@ class H(BaseHTTPRequestHandler):
                 problems.append("missing tool_result for toolu_1")
             out = reply([THINK, {"type": "tool_use", "id": "toolu_2", "name": "set_tunable",
                                  "input": {"key": "sched.tick_hz", "value": 100, "reason": "input is IRQ-driven; fewer wakeups"}}], "tool_use")
-        else:
+        elif rounds == 2:
             res = tool_results[0]["content"] if tool_results else ""
             if "ok:" not in res:
                 problems.append(f"set_tunable did not succeed: {res}")
-            out = reply([THINK, {"type": "text", "text": "Done. **Timer** lowered to 100 Hz:\n- 60% fewer wakeups\n- input stays instant"}], "end_turn")
+            out = reply([THINK, {"type": "tool_use", "id": "toolu_3", "name": "write_file",
+                                 "input": {"path": "/notes/power.txt", "content": "Timer: 100 Hz\nwhy: fewer wakeups", "create_folders": True}}], "tool_use")
+        elif rounds == 3:
+            res = tool_results[0]["content"] if tool_results else ""
+            if "saved /notes/power.txt" not in res or tool_results[0].get("is_error"):
+                problems.append(f"write_file failed: {res}")
+            out = reply([THINK, {"type": "tool_use", "id": "toolu_4", "name": "read_file", "input": {"path": "/notes/power.txt"}}], "tool_use")
+        else:
+            res = tool_results[0]["content"] if tool_results else ""
+            if res != "Timer: 100 Hz\nwhy: fewer wakeups":
+                problems.append(f"read_file returned {res!r}")
+            out = reply([THINK, {"type": "text", "text": "Done. **Timer** lowered to 100 Hz:\n- 60% fewer wakeups\n- input stays instant\n- notes in /notes/power.txt"}], "end_turn")
         if not req.get("stream"):
             problems.append("request was not streaming")
         self.send_response(200)

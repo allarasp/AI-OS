@@ -40,7 +40,7 @@ through bounded, journaled, benchmark-verified transactions the kernel enforces.
 | Files | FAT32 with long file names: browse, read, create, replace, mkdir; `/EFI` read-only to apps; `ls`, `cat`, `mkdir`, `write` commands |
 | Time | Wall clock set by NTP when the network comes up (the target's RTC was years off) |
 | Storage | Native AHCI (SATA) driver; GPT/MBR/El Torito partition discovery; FAT32 writer that replaces only AI-OS boot files, crash-safe ordering, read-back verification (`disks`, `make persist`) |
-| Claude | Messages API agent loop (`claude-opus-5-5`, adaptive thinking, server-side refusal fallback). Tools: `get_self_model`, `get_telemetry`, `run_benchmark`, `run_experiment`, `set_tunable`, `read_log`. Multi-turn, append-only history |
+| Claude | Messages API agent loop (`claude-opus-5-5`, adaptive thinking, server-side refusal fallback). Tools: `get_self_model`, `get_telemetry`, `run_benchmark`, `run_experiment`, `set_tunable`, `read_log`, plus files and apps: `list_files`, `read_file`, `write_file` (replaced files are versioned in `/aios/history`), `open_app`. Multi-turn, append-only history |
 
 ### Next
 See [docs/ROADMAP.md](docs/ROADMAP.md): persistence (NVMe/AHCI + own file

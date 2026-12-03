@@ -19,6 +19,7 @@ const SYSTEM: &str = "You are the AI control plane of AI-OS, an operating system
 You can observe the machine through tools (self-model, telemetry, benchmarks, kernel log) and change it only through bounded tunables. Every change you make is journaled with your reason. \
 Prefer run_experiment over set_tunable when a benchmark can tell whether a change helps: it measures, compares to a fresh baseline and always rolls back, so you can then commit the winner with set_tunable. \
 Never claim a speedup you did not measure. One-way tunables (risk 'one-way') cannot be set by you; recommend them to the user instead. \
+You also work with the user's files and apps: list_files, read_file and write_file operate on the FAT32 disk (paths like /docs/notes.txt; the /EFI boot folder is read-only, and every file you replace is first copied to /aios/history so the user can undo you). open_app shows an app or opens a file on the user's desktop. File formats: Notes edits plain text (.txt, .md); Sheets opens CSV where cells may hold formulas such as =SUM(B1:B5), =AVERAGE(...), =IF(B4>100,\"high\",\"ok\"); Paint opens 24-bit BMP. When you create a document for the user, save it and open it so they see it. \
 The user sees your reply on a text console about 90 columns wide: answer in plain text without Markdown headings, tables or bold; short paragraphs and simple '-' lists are fine. Be concise and concrete, and cite numbers you measured.";
 
 fn tools_json() -> &'static str {
@@ -28,7 +29,11 @@ fn tools_json() -> &'static str {
 {"name":"run_benchmark","description":"Run the built-in benchmark suite (memcpy bandwidth, random memory latency, integer throughput, L1 streaming). Takes a few seconds; the UI is paused meanwhile.","input_schema":{"type":"object","properties":{},"additionalProperties":false},"strict":true},
 {"name":"run_experiment","description":"Transactional experiment: benchmark a fresh baseline, apply key=value, benchmark again, then ALWAYS restore the old value. Returns both results and a relative score (100 = unchanged; >103 is a real win).","input_schema":{"type":"object","properties":{"key":{"type":"string"},"value":{"type":"integer"}},"required":["key","value"],"additionalProperties":false},"strict":true},
 {"name":"set_tunable","description":"Commit a tunable change. Bounds and risk are enforced by the kernel; one-way tunables are refused. Give a short reason; it is shown to the user in the journal.","input_schema":{"type":"object","properties":{"key":{"type":"string"},"value":{"type":"integer"},"reason":{"type":"string"}},"required":["key","value","reason"],"additionalProperties":false},"strict":true},
-{"name":"read_log","description":"Last lines of the kernel log.","input_schema":{"type":"object","properties":{"lines":{"type":"integer"}},"required":["lines"],"additionalProperties":false},"strict":true}
+{"name":"read_log","description":"Last lines of the kernel log.","input_schema":{"type":"object","properties":{"lines":{"type":"integer"}},"required":["lines"],"additionalProperties":false},"strict":true},
+{"name":"list_files","description":"List a folder on the disk: names, sizes, dates. '/' is the root; '1:/x' selects volume 1.","input_schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false},"strict":true},
+{"name":"read_file","description":"Read a text file (up to 64 KB).","input_schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false},"strict":true},
+{"name":"write_file","description":"Create or replace a text file (UTF-8). A replaced file's old content is kept in /aios/history. The folder must exist unless create_folders is true.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"create_folders":{"type":"boolean"}},"required":["path","content","create_folders"],"additionalProperties":false},"strict":true},
+{"name":"open_app","description":"Show an app on the user's desktop: notes, sheets, paint, files, calculator, monitor. With a path, open that file in the matching app (.csv in sheets, .bmp in paint, other text in notes).","input_schema":{"type":"object","properties":{"app":{"type":"string","enum":["notes","sheets","paint","files","calculator","monitor"]},"path":{"type":"string"}},"required":["app","path"],"additionalProperties":false},"strict":true}
 ]"#
 }
 
@@ -116,6 +121,89 @@ fn run_tool(name: &str, input: &Node) -> (String, bool, Option<Entry>) {
                     (format!("ok: {} changed from {:?} to {}", key, from, value), false, Some(card))
                 }
                 Err(e) => (e, true, None),
+            }
+        }
+        "list_files" => {
+            let (vol, path) = crate::fs::parse_path(input.get("path").and_then(|n| n.str()).unwrap_or("/"));
+            match crate::fs::list(vol, &path) {
+                Ok(v) => {
+                    let mut s = String::from("[");
+                    for (i, e) in v.iter().enumerate() {
+                        if i > 0 {
+                            s.push(',');
+                        }
+                        s.push_str(&format!("{{\"name\":{},\"folder\":{},\"size\":{},\"modified\":{}}}", esc(&e.name), e.dir, e.size, esc(&crate::fs::fmt_time(e.mtime))));
+                    }
+                    s.push(']');
+                    (s, false, None)
+                }
+                Err(e) => (e, true, None),
+            }
+        }
+        "read_file" => {
+            let (vol, path) = crate::fs::parse_path(input.get("path").and_then(|n| n.str()).unwrap_or(""));
+            match crate::fs::read(vol, &path) {
+                Ok(d) if d.iter().take(4096).any(|&b| b == 0) => (format!("{} is a binary file ({} bytes)", path, d.len()), true, None),
+                Ok(d) => {
+                    let n = d.len().min(65536);
+                    let mut t = String::from_utf8_lossy(&d[..n]).into_owned();
+                    if d.len() > n {
+                        t.push_str(&format!("\n[truncated: {} of {} bytes shown]", n, d.len()));
+                    }
+                    (t, false, None)
+                }
+                Err(e) => (e, true, None),
+            }
+        }
+        "write_file" => {
+            let (vol, path) = crate::fs::parse_path(input.get("path").and_then(|n| n.str()).unwrap_or(""));
+            let content = input.get("content").and_then(|n| n.str()).unwrap_or("");
+            let folders = matches!(input.get("create_folders").map(|n| &n.v), Some(json::Value::Bool(true)));
+            match crate::fs::write_versioned(vol, &path, content.as_bytes(), folders) {
+                Ok(backup) => {
+                    crate::ui::desk::request(crate::ui::desk::DeskReq::FilesChanged);
+                    let mut lines = vec![format!("{} ({} bytes)", path, content.len())];
+                    if let Some(b) = &backup {
+                        lines.push(format!("previous version kept as {}", b));
+                    }
+                    let card = Entry::new(Kind::Ai, "Claude wrote a file", lines);
+                    (format!("saved {}{}", path, backup.map(|b| format!("; previous version at {}", b)).unwrap_or_default()), false, Some(card))
+                }
+                Err(e) => (e, true, None),
+            }
+        }
+        "open_app" => {
+            use crate::ui::desk::{request, AppId, DeskReq};
+            let app = input.get("app").and_then(|n| n.str()).unwrap_or("");
+            let p = input.get("path").and_then(|n| n.str()).unwrap_or("").trim();
+            if !p.is_empty() {
+                let (vol, path) = crate::fs::parse_path(p);
+                match crate::fs::read(vol, &path) {
+                    Ok(data) => {
+                        let lower = path.to_ascii_lowercase();
+                        if lower.ends_with(".csv") {
+                            request(DeskReq::OpenSheet { vol, path: path.clone(), data });
+                        } else if lower.ends_with(".bmp") {
+                            request(DeskReq::OpenImage { vol, path: path.clone(), data });
+                        } else {
+                            request(DeskReq::OpenEditor { vol, path: Some(path.clone()), text: String::from_utf8_lossy(&data).into_owned() });
+                        }
+                        (format!("opened {} on the desktop", path), false, None)
+                    }
+                    Err(e) => (e, true, None),
+                }
+            } else {
+                let id = match app {
+                    "notes" => AppId::Notes,
+                    "sheets" => AppId::Sheets,
+                    "paint" => AppId::Paint,
+                    "files" => AppId::Files,
+                    "calculator" => AppId::Calc,
+                    "monitor" => AppId::Monitor,
+                    _ => return (format!("unknown app {}", app), true, None),
+                };
+                request(DeskReq::OpenApp(id));
+                (format!("{} is open", app), false, None)
             }
         }
         "read_log" => {
