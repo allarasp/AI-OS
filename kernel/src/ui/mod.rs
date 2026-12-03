@@ -104,6 +104,12 @@ pub trait Surface {
         None
     }
     fn wheel(&mut self, _lines: i32) {}
+    /// Pointer moved while a button pressed inside the client is held.
+    fn drag(&mut self, _x: i32, _y: i32) {}
+    /// The button was released (client coordinates, may be outside).
+    fn release(&mut self, _x: i32, _y: i32) -> Option<shell::Outcome> {
+        None
+    }
     /// Files on disk changed (refresh listings).
     fn files_changed(&mut self) {}
 }

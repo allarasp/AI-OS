@@ -66,6 +66,10 @@ impl Calc {
     }
 }
 
+pub fn fmt_num(v: f64) -> String {
+    fmt(v)
+}
+
 fn fmt(v: f64) -> String {
     if v.is_nan() {
         return "undefined".into();

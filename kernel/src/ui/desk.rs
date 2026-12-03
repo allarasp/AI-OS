@@ -13,7 +13,7 @@
 //! straight onto the framebuffer, so moving it costs two small rectangle
 //! copies instead of a frame.
 
-use super::apps::{calc::Calc, editor::Editor, files::Files, monitor::Monitor};
+use super::apps::{calc::Calc, editor::Editor, files::Files, monitor::Monitor, paint::Paint, sheet::Sheet};
 use super::theme::*;
 use super::{shell, Console, Entry, Surface};
 use crate::gfx::{mix, rgb, Canvas, Color, Screen, Size};
@@ -40,9 +40,11 @@ pub enum AppId {
     Calc,
     Files,
     Notes,
+    Paint,
+    Sheets,
 }
 
-const DOCK: [(AppId, &str); 5] = [(AppId::Console, "Claude"), (AppId::Files, "Files"), (AppId::Notes, "Notes"), (AppId::Calc, "Calculator"), (AppId::Monitor, "Monitor")];
+const DOCK: [(AppId, &str); 7] = [(AppId::Console, "Claude"), (AppId::Files, "Files"), (AppId::Notes, "Notes"), (AppId::Sheets, "Sheets"), (AppId::Paint, "Paint"), (AppId::Calc, "Calculator"), (AppId::Monitor, "Monitor")];
 
 /// Requests from apps to the desktop (open another app, ...).
 pub enum DeskReq {
@@ -50,6 +52,8 @@ pub enum DeskReq {
     NewNote { vol: usize, dir: String },
     OpenFiles,
     FilesChanged,
+    OpenImage { vol: usize, path: String, data: Vec<u8> },
+    OpenSheet { vol: usize, path: String, data: Vec<u8> },
 }
 
 static REQUESTS: crate::sys::sync::IrqLock<Vec<DeskReq>> = crate::sys::sync::IrqLock::new(Vec::new());
@@ -82,6 +86,7 @@ impl Win {
 }
 
 enum Drag {
+    Client,
     Move { dx: i32, dy: i32 },
     Resize { ox: i32, oy: i32, w: i32, h: i32 },
 }
@@ -188,13 +193,15 @@ impl App {
             AppId::Calc => (aw / 2 - 160, ay + 40, 320, (ah - 60).min(480)),
             AppId::Files => (aw / 2 - 330, ay + 24, 660.min(aw - 40), (ah - 48).min(520)),
             AppId::Notes => (aw / 2 - 300, ay + 36, 640.min(aw - 40), (ah - 60).min(540)),
+            AppId::Paint => ((aw - 900.min(aw - 24)) / 2, ay + 12, 900.min(aw - 24), (ah - 24).min(640)),
+            AppId::Sheets => ((aw - 860.min(aw - 24)) / 2, ay + 20, 860.min(aw - 24), (ah - 40).min(600)),
         }
     }
 
     /// Open an app, or bring its window to the front (Notes always opens
     /// a new window).
     pub fn open(&mut self, app: AppId) {
-        if app != AppId::Notes {
+        if !matches!(app, AppId::Notes | AppId::Paint | AppId::Sheets) {
             if let Some(i) = self.wins.iter().position(|w| w.app == app) {
                 self.raise(i);
                 return;
@@ -206,6 +213,11 @@ impl App {
             AppId::Calc => Content::App(Box::new(Calc::new())),
             AppId::Files => Content::App(Box::new(Files::new())),
             AppId::Notes => Content::App(Box::new(Editor::new(0, None, ""))),
+            AppId::Sheets => Content::App(Box::new(Sheet::new())),
+            AppId::Paint => {
+                let (_, _, w, h) = self.default_rect(AppId::Paint);
+                Content::App(Box::new(Paint::new(w - 2 - 76 - 20, h - TITLE_H - 1 - 26 - 18)))
+            }
         };
         self.open_with(app, content);
     }
@@ -288,6 +300,11 @@ impl App {
                     self.open_with(AppId::Notes, Content::App(Box::new(e)));
                 }
                 DeskReq::OpenFiles => self.open(AppId::Files),
+                DeskReq::OpenSheet { vol, path, data } => self.open_with(AppId::Sheets, Content::App(Box::new(Sheet::open_csv(vol, path, &data)))),
+                DeskReq::OpenImage { vol, path, data } => match Paint::open(vol, path, &data) {
+                    Ok(p) => self.open_with(AppId::Paint, Content::App(Box::new(p))),
+                    Err(e) => self.console.push(Entry::new(super::Kind::Warn, "Paint", vec![e])),
+                },
                 DeskReq::FilesChanged => {
                     for w in self.wins.iter_mut() {
                         if let Content::App(a) = &mut w.content {
@@ -396,10 +413,26 @@ impl App {
                         self.wins[i].max = false;
                         self.set_rect(i, wx, wy, w + x - ox, h + y - oy);
                     }
+                    Drag::Client => {
+                        if ev.dx != 0 || ev.dy != 0 {
+                            let (cx, cy, _, _) = self.wins[i].client();
+                            if let Content::App(a) = &mut self.wins[i].content {
+                                a.drag(x - cx, y - cy);
+                            }
+                            self.dirty = true;
+                        }
+                    }
                 }
             }
         }
         if released & 1 != 0 {
+            if let (Some(Drag::Client), Some(i)) = (&self.drag, self.wins.len().checked_sub(1)) {
+                let (cx, cy, _, _) = self.wins[i].client();
+                if let Content::App(a) = &mut self.wins[i].content {
+                    out = a.release(x - cx, y - cy);
+                }
+                self.dirty = true;
+            }
             self.drag = None;
         }
         // dock hover tooltip
@@ -444,6 +477,9 @@ impl App {
                         Content::Console => None,
                         Content::App(a) => a.click(x - cx, y - cy, b),
                     };
+                    if b == 1 {
+                        self.drag = Some(Drag::Client);
+                    }
                 }
                 self.dirty = true;
             }
@@ -542,6 +578,21 @@ impl App {
                     for k in 0..4 {
                         cv.fill(x + 17, y + 14 + k * 6, if k == 3 { 10 } else { w - 34 }, 2, if k == 0 { AI } else { DIM });
                     }
+                }
+                AppId::Sheets => {
+                    cv.round_rect(x + 10, y + 10, w - 20, h - 20, 4, mix(TEXT, GOOD, 60));
+                    for k in 0..3 {
+                        cv.fill(x + 10, y + 19 + k * 8, w - 20, 1, BG);
+                    }
+                    cv.fill(x + 21, y + 10, 1, h - 20, BG);
+                    cv.fill(x + 10, y + 10, w - 20, 9, GOOD);
+                }
+                AppId::Paint => {
+                    cv.round_rect(x + 9, y + 11, w - 18, h - 22, 13, mix(TEXT, WARN, 40));
+                    for (k, c) in [BAD, GOOD, ACCENT, AI].iter().enumerate() {
+                        cv.circle(x + 17 + (k as i32 % 2) * 9, y + 19 + (k as i32 / 2) * 9, 3, *c);
+                    }
+                    cv.circle(x + w - 17, y + h - 17, 5, BG);
                 }
                 AppId::Calc => {
                     cv.round_rect(x + 12, y + 9, w - 24, h - 18, 4, BORDER);

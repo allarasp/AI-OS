@@ -35,7 +35,7 @@ through bounded, journaled, benchmark-verified transactions the kernel enforces.
 | Network | Intel e1000e / I219-LM driver (polled), smoltcp IPv4: DHCP, DNS, TCP |
 | TLS | TLS 1.3 (embedded-tls) with **pinned roots** (GTS Root R4, ISRG Root X2), full chain + hostname + validity checks |
 | Remote development | Port 7700 service for Claude Code on your PC: pair with an on-screen code, run commands, follow the screen, screenshots, logs, and **hot deploy** a new kernel from RAM in ~2 s with automatic rollback if it crashes (`tools/aios`) |
-| Desktop | Compositor with windows (drag, resize, maximize, Alt+Tab), dock, mouse cursor; apps: Claude console, Files, Notes (text editor, Ctrl+K asks Claude about the document), Calculator, System monitor |
+| Desktop | Compositor with windows (drag, resize, maximize, Alt+Tab), dock, mouse cursor; apps: Claude console, Files, Notes (text editor), Sheets (spreadsheet: formulas, ranges, SUM/AVERAGE/MIN/MAX/COUNT/ROUND/IF, CSV), Paint (brush, shapes, fill, undo, BMP), Calculator, System monitor; Ctrl+K in Notes and Sheets asks Claude about the document |
 | Input | USB HID mice (report descriptors, wheel) and keyboards via the native xHCI driver |
 | Files | FAT32 with long file names: browse, read, create, replace, mkdir; `/EFI` read-only to apps; `ls`, `cat`, `mkdir`, `write` commands |
 | Time | Wall clock set by NTP when the network comes up (the target's RTC was years off) |

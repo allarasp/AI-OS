@@ -23,7 +23,7 @@ OVMF = os.path.expanduser("~/.local/aios-tools/root/usr/share/OVMF")
 KEYMAP = {
     " ": "spc", "\n": "ret", "-": "minus", "=": "equal", ".": "dot", ",": "comma",
     "/": "slash", ";": "semicolon", "'": "apostrophe", "[": "bracket_left",
-    "]": "bracket_right", "\\": "backslash", "`": "grave_accent",
+    "]": "bracket_right", "\\": "backslash", "`": "grave_accent", "\t": "tab",
 }
 SHIFTED = {
     "_": "minus", "+": "equal", ":": "semicolon", '"': "apostrophe", "?": "slash",

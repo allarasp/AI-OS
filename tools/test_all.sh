@@ -1,0 +1,16 @@
+#!/bin/bash
+# Full regression suite (QEMU, ~15 min under TCG). Prints one line per test.
+cd "$(dirname "$0")/.."
+make iso >/dev/null 2>&1 || { echo "build: FAIL"; exit 1; }
+fails=0
+run() { local out; out=$(timeout 700 "$@" 2>&1 | tail -1); echo "$out"; [[ "$out" == *PASS* ]] || fails=$((fails+1)); for p in $(pgrep -x qemu-system-x86); do kill "$p" 2>/dev/null; done; }
+run bash tools/test_ai.sh
+run python3 tools/test_install.py
+run bash tools/test_remote.sh
+run bash tools/test_persist.sh
+run python3 tools/test_desktop.py
+run python3 tools/test_apps.py
+run python3 tools/test_paint.py
+run python3 tools/test_sheet.py
+echo "failures: $fails"
+exit $fails

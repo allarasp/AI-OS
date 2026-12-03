@@ -4,3 +4,5 @@ pub mod calc;
 pub mod editor;
 pub mod files;
 pub mod monitor;
+pub mod paint;
+pub mod sheet;

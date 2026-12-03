@@ -81,6 +81,12 @@ impl Files {
             return;
         }
         match fs::read(self.vol, &p) {
+            Ok(d) if e.name.to_ascii_lowercase().ends_with(".csv") => {
+                request(DeskReq::OpenSheet { vol: self.vol, path: p, data: d });
+            }
+            Ok(d) if e.name.to_ascii_lowercase().ends_with(".bmp") => {
+                request(DeskReq::OpenImage { vol: self.vol, path: p, data: d });
+            }
             Ok(d) => {
                 let binary = d.iter().take(4096).filter(|&&b| b == 0).count() > 0;
                 if binary {
