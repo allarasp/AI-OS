@@ -83,7 +83,7 @@ class Vm:
             "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF}/OVMF_CODE_4M.fd",
             "-drive", f"if=pflash,format=raw,file={vars_fd}",
             *([] if iso is None else ["-drive", f"format=raw,file={iso},if=virtio"] if iso.endswith(".img") else ["-cdrom", iso]), "-serial", f"file:{self.serial}", "-display", "none",
-            "-vga", "std", "-monitor", f"unix:{self.sock},server,nowait", "-no-reboot",
+            "-vga", "std", "-monitor", f"unix:{self.sock},server,nowait", *([] if os.environ.get("AIOS_ALLOW_REBOOT") else ["-no-reboot"]),
         ]
         if nic:
             cmd += ["-netdev", "user,id=n0" + os.environ.get("AIOS_NETDEV_EXTRA", ""), "-device", f"{nic},netdev=n0"]

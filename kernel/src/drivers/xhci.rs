@@ -514,6 +514,14 @@ fn process_report(k: &mut Kbd, r: &[u8; 8]) {
     k.prev = *r;
 }
 
+/// Stop every controller's DMA (before handing the machine to a new kernel).
+pub fn quiesce() {
+    for x in XHCI.lock().iter() {
+        w32(x.op, r32(x.op) & !1); // USBCMD.R/S = 0
+        wait(|| r32(x.op + 4) & 1 != 0, 50); // USBSTS.HCH
+    }
+}
+
 pub fn init() {
     let m = crate::hw::machine();
     for d in m.pci.iter().filter(|d| d.class == 0x0c && d.subclass == 0x03 && d.prog_if == 0x30) {

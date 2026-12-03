@@ -28,6 +28,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("cpus", "per-core status (SMP)"),
     ("fetch", "fetch <host> [path]: HTTPS GET with verified TLS"),
     ("connect", "link Claude: opens a pairing page for your phone, or connect <api-key>"),
+    ("dev", "remote development from Claude Code: status, 'dev unpair'"),
     ("log", "kernel log"),
     ("clear", "clear the canvas"),
     ("reboot", "restart the machine"),
@@ -213,6 +214,21 @@ pub fn run(line: &str) -> Outcome {
                     Err(err) => Outcome::Entries(vec![e(Kind::Error, "tune", vec![err])]),
                 }
             }
+        }
+        "dev" | "remote" => {
+            if rest == "crashtest" {
+                // exercises crash capture and (for hot-deployed builds) rollback
+                panic!("crash test requested from the command line");
+            }
+            if rest == "unpair" {
+                crate::net::devd::unpair();
+                return Outcome::Entries(vec![e(Kind::Good, "remote development", vec!["pairing revoked: remote tools must pair again".into()])]);
+            }
+            let mut v = crate::net::devd::describe();
+            if let Some(c) = crate::last_crash() {
+                v.push(format!("last crash  {}", c));
+            }
+            Outcome::Entries(vec![e(Kind::System, "remote development", v)])
         }
         "journal" => {
             let j = tune::JOURNAL.lock();

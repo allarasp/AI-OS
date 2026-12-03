@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Drive an AI-OS machine over the LAN (remote development service, port 7700).
+
+  aios pair <ip>                 pair once (enter the code shown on the AI-OS screen)
+  aios info                      build, uptime, AI and network state
+  aios run <command...>          run an AI-OS command, print the resulting cards
+  aios ask <prompt...>           ask the built-in Claude agent and wait for its answer
+  aios feed [--since N] [--wait S]   cards shown on screen (follow with --wait)
+  aios shot [out.png]            screenshot
+  aios log [N]                   kernel log tail
+  aios model                     the self-model JSON the AI sees
+  aios keys <text>               type into the UI ("\\n" = Enter)
+  aios crash                     message of the last crash (kept across reboot)
+  aios deploy [image.efi]        hot-boot a new kernel from RAM and wait for it
+  aios reboot
+
+Device: --host IP, $AIOS_HOST, or the last paired machine (~/.config/aios/devices.json).
+Standard library only.
+"""
+import hashlib
+import hmac
+import json
+import os
+import socket
+import struct
+import sys
+import time
+import zlib
+
+PORT = 7700
+CFG = os.environ.get("AIOS_CONFIG") or os.path.expanduser("~/.config/aios/devices.json")
+EFI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "kernel/target/x86_64-unknown-uefi/release/aios.efi")
+
+
+def load_cfg():
+    try:
+        with open(CFG) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {"devices": {}, "default": None}
+
+
+def save_cfg(c):
+    os.makedirs(os.path.dirname(CFG), exist_ok=True)
+    fd = os.open(CFG, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(c, f, indent=1)
+
+
+class Err(Exception):
+    pass
+
+
+class Conn:
+    def __init__(self, host, timeout=20):
+        self.s = socket.create_connection((host, PORT), timeout=timeout)
+        self.buf = b""
+        greet = self.line().split()
+        if len(greet) < 3 or greet[0] != "AIOS-DEV":
+            raise Err(f"not an AI-OS dev service: {greet}")
+        self.nonce = greet[2]
+        self.build = greet[3] if len(greet) > 3 else "?"
+
+    def line(self):
+        while b"\n" not in self.buf:
+            d = self.s.recv(65536)
+            if not d:
+                raise Err("connection closed")
+            self.buf += d
+        l, self.buf = self.buf.split(b"\n", 1)
+        return l.decode(errors="replace").strip()
+
+    def exact(self, n):
+        while len(self.buf) < n:
+            d = self.s.recv(1 << 20)
+            if not d:
+                raise Err("connection closed")
+            self.buf += d
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def auth(self, token):
+        mac = hmac.new(token.encode(), self.nonce.encode(), hashlib.sha256).hexdigest()
+        self.s.sendall(f"AUTH {mac}\n".encode())
+        r = self.line()
+        if r != "OK":
+            raise Err(r)
+
+    def req(self, verb, payload=b""):
+        if isinstance(payload, str):
+            payload = payload.encode()
+        self.s.sendall(f"{verb} {len(payload)}\n".encode() + payload)
+        tag, n = self.line().split(" ", 1)
+        body = self.exact(int(n))
+        if tag != "OK":
+            raise Err(body.decode(errors="replace"))
+        return body
+
+
+def resolve(args):
+    c = load_cfg()
+    host = None
+    if "--host" in args:
+        i = args.index("--host")
+        host = args[i + 1]
+        del args[i:i + 2]
+    host = host or os.environ.get("AIOS_HOST") or c.get("default")
+    if not host:
+        raise Err("no AI-OS machine known: run  aios pair <ip>")
+    tok = c["devices"].get(host)
+    if not tok:
+        raise Err(f"{host} is not paired: run  aios pair {host}")
+    return host, tok
+
+
+def connect(args, timeout=20):
+    host, tok = resolve(args)
+    k = Conn(host, timeout)
+    k.auth(tok)
+    return k
+
+
+def png(path, w, h, rgb):
+    raw = b"".join(b"\0" + rgb[y * w * 3:(y + 1) * w * 3] for y in range(h))
+
+    def chunk(t, d):
+        c = struct.pack(">I", len(d)) + t + d
+        return c + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+def decode_shot(b):
+    w, h = struct.unpack_from("<II", b)
+    out = bytearray()
+    i = 8
+    while i + 4 <= len(b):
+        n = b[i]
+        out += bytes(b[i + 1:i + 4]) * n
+        i += 4
+    return w, h, bytes(out[: w * h * 3])
+
+
+def feed_seq(text):
+    seqs = [int(l[1:]) for l in text.splitlines() if l.startswith("#") and l[1:].isdigit()]
+    return max(seqs) if seqs else None
+
+
+def strip_seq(text):
+    return "\n".join(l for l in text.splitlines() if not (l.startswith("#") and l[1:].isdigit()))
+
+
+def info_dict(k):
+    return dict(l.split("=", 1) for l in k.req("INFO").decode().splitlines() if "=" in l)
+
+
+def main(argv):
+    args = argv[1:]
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    cmd, args = args[0], args[1:]
+
+    if cmd == "pair":
+        if not args:
+            raise Err("usage: aios pair <ip>")
+        host = args[0]
+        k = Conn(host, timeout=180)
+        name = f"{os.environ.get('USER', 'dev')}@{socket.gethostname()}"
+        k.s.sendall(f"PAIR {name}\n".encode())
+        r = k.line()
+        if r != "CODE?":
+            raise Err(r)
+        code = args[1] if len(args) > 1 else input("Enter the 6-digit code shown on the AI-OS screen: ").strip()
+        k.s.sendall(f"CODE {code}\n".encode())
+        r = k.line()
+        if not r.startswith("OK "):
+            raise Err(r)
+        c = load_cfg()
+        c["devices"][host] = r[3:].strip()
+        c["default"] = host
+        save_cfg(c)
+        print(f"paired with {host} (build {k.build}); token saved in {CFG}")
+        return 0
+
+    if cmd == "info":
+        k = connect(args)
+        sys.stdout.write(k.req("INFO").decode())
+    elif cmd == "run":
+        k = connect(args)
+        out = k.req("RUN", " ".join(args)).decode()
+        print(strip_seq(out))
+    elif cmd == "ask":
+        k = connect(args, timeout=200)
+        out = k.req("RUN", "ai " + " ".join(args)).decode()
+        print(strip_seq(out))
+        seq = feed_seq(out) or int(info_dict(k)["feed_seq"])
+        deadline = time.time() + 600
+        while time.time() < deadline:
+            more = k.req("FEED", f"{seq} 20000").decode()
+            if more:
+                print(strip_seq(more))
+                seq = feed_seq(more) or seq
+            inf = info_dict(k)
+            if not inf.get("ai_activity") and not more:
+                break
+    elif cmd == "feed":
+        since, wait = 0, 0
+        for flag in ("--since", "--wait"):
+            if flag in args:
+                i = args.index(flag)
+                v = args[i + 1]
+                del args[i:i + 2]
+                if flag == "--since":
+                    since = int(v)
+                else:
+                    wait = float(v)
+        k = connect(args, timeout=max(30, wait + 30))
+        out = k.req("FEED", f"{since} {int(wait * 1000)}").decode()
+        print(out, end="")
+    elif cmd == "shot":
+        k = connect(args, timeout=60)
+        path = next((a for a in args if not a.startswith("-")), "aios-shot.png")
+        w, h, rgb = decode_shot(k.req("SHOT"))
+        png(path, w, h, rgb)
+        print(f"{path} ({w}x{h})")
+    elif cmd == "log":
+        k = connect(args)
+        print(k.req("LOG", args[0] if args else "200").decode())
+    elif cmd == "model":
+        k = connect(args)
+        print(k.req("MODEL").decode())
+    elif cmd == "keys":
+        k = connect(args)
+        k.req("KEYS", " ".join(args).encode().decode("unicode_escape"))
+    elif cmd == "crash":
+        k = connect(args)
+        print(k.req("CRASH").decode() or "no crash recorded")
+    elif cmd == "reboot":
+        k = connect(args)
+        print(k.req("REBOOT").decode())
+    elif cmd == "deploy":
+        path = next((a for a in args if a.endswith(".efi")), EFI)
+        img = open(path, "rb").read()
+        k = connect(args, timeout=60)
+        old = info_dict(k)
+        t0 = time.time()
+        print(k.req("BOOT", img).decode(), f"({len(img) // 1024} KB, old build {old.get('build')})")
+        k.s.close()
+        # wait for the new kernel to come back on the network
+        time.sleep(2)
+        while time.time() - t0 < 90:
+            try:
+                k = connect(args, timeout=5)
+                inf = info_dict(k)
+                if int(inf.get("uptime_ms", "0")) < int(old.get("uptime_ms", "0")) + (time.time() - t0) * 1000 - 1000:
+                    print(f"up after {time.time() - t0:.1f} s: build {inf['build']}, generation {inf['generation']}")
+                    crash = k.req("CRASH").decode()
+                    if crash:
+                        print("note: last recorded crash:", crash)
+                    return 0
+            except (OSError, Err):
+                pass
+            time.sleep(1)
+        raise Err("the new build did not come back within 90 s (a crash rolls back to the disk image; check 'aios crash')")
+    else:
+        raise Err(f"unknown command {cmd}; see aios --help")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv))
+    except Err as e:
+        print(f"aios: {e}", file=sys.stderr)
+        sys.exit(1)
+    except OSError as e:
+        print(f"aios: {e}", file=sys.stderr)
+        sys.exit(2)

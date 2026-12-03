@@ -34,12 +34,12 @@ through bounded, journaled, benchmark-verified transactions the kernel enforces.
 | Config | `key=value` from `\aios\config` on the boot drive and UEFI NVRAM (persists without a disk driver) |
 | Network | Intel e1000e / I219-LM driver (polled), smoltcp IPv4: DHCP, DNS, TCP |
 | TLS | TLS 1.3 (embedded-tls) with **pinned roots** (GTS Root R4, ISRG Root X2), full chain + hostname + validity checks |
+| Remote development | Port 7700 service for Claude Code on your PC: pair with an on-screen code, run commands, follow the screen, screenshots, logs, and **hot deploy** a new kernel from RAM in ~2 s with automatic rollback if it crashes (`tools/aios`) |
 | Claude | Messages API agent loop (`claude-opus-5-5`, adaptive thinking, server-side refusal fallback). Tools: `get_self_model`, `get_telemetry`, `run_benchmark`, `run_experiment`, `set_tunable`, `read_log`. Multi-turn, append-only history |
 
 ### Next
-- Streaming AI responses; AI-written sandboxed tools
-- USB hubs and mice; native NVMe driver for an AI-OS data partition
-- Validation on the physical EliteDesk (I219-LM PHY quirks, Speed Shift tuning)
+See [docs/ROADMAP.md](docs/ROADMAP.md): persistence (NVMe/AHCI + own file
+system), mouse and a desktop, an app runtime, then the applications.
 
 ## Try it
 
@@ -48,6 +48,8 @@ make            # kernel + build/aios.iso
 make run        # boot in QEMU with a window
 make test       # headless boot test + screenshots (tools/harness.py)
 python3 tools/test_install.py   # installer end-to-end (NVMe disk in QEMU)
+tools/test_remote.sh            # remote development: pair, deploy x2, crash rollback
+tools/test_ai.sh                # Claude agent loop against a local mock
 ```
 
 Requirements: Rust nightly (`rust-toolchain.toml` pins it), `mtools`, `xorriso`,
@@ -70,11 +72,33 @@ Requirements: Rust nightly (`rust-toolchain.toml` pins it), `mtools`, `xorriso`,
 If the network stays at "waiting for DHCP", run `net`: the traffic, errors and
 register lines show whether frames are being sent and received.
 
+## Remote development from Claude Code
+
+AI-OS runs a development service on TCP port 7700 once the network is up.
+From your PC (WSL works; the PC only makes outgoing connections):
+
+```sh
+tools/aios pair 192.168.1.50     # AI-OS shows a 6-digit code; type it here once
+tools/aios run status            # any AI-OS command, output as text
+tools/aios shot screen.png       # screenshot
+tools/aios log 50                # kernel log
+make deploy                      # build + hot-boot the new kernel (≈2 s), no reflash
+tools/aios crash                 # if a deployed build crashed: its message
+```
+
+A hot-deployed build runs from RAM. If it crashes, the machine reboots into
+the image on disk (automatic rollback) and the crash message is kept in NVRAM.
+Pairing needs the code from the physical screen; afterwards each session
+authenticates with HMAC-SHA256 challenge-response (the token never crosses the
+wire). Traffic is not encrypted: use it on your own network. `dev` shows the
+status on AI-OS, `dev unpair` revokes access, `set dev off` disables it.
+`CLAUDE.md` tells Claude Code how to use all of this.
+
 ## Commands
 
 `help` · `status` · `hw` · `cpu` · `mem` · `pci` · `acpi` · `bench` ·
 `optimize` · `tune [key value]` · `journal` · `model` · `ai [question]` ·
-`connect [key]` · `net` · `fetch <host> [path]` · `log` · `clear` · `reboot` · `shutdown`
+`connect [key]` · `dev` · `net` · `fetch <host> [path]` · `log` · `clear` · `reboot` · `shutdown`
 
 Plain language works too ("make this faster", "how hot is the CPU?"). Without
 the AI it is matched locally; with Claude connected it goes to the model.

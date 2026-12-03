@@ -4,3 +4,4 @@ target/
 *.iso
 *.ppm
 config.local
+__pycache__/

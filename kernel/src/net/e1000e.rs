@@ -262,6 +262,13 @@ impl E1000 {
         self.promisc = on;
     }
 
+    /// Stop all DMA (before handing the machine to a new kernel).
+    pub fn stop(&self) {
+        self.w(IMC, 0xffff_ffff);
+        self.w(RCTL, 0);
+        self.w(TCTL, 0);
+    }
+
     /// Raw register snapshot for diagnostics.
     pub fn regs(&self) -> alloc::string::String {
         alloc::format!(

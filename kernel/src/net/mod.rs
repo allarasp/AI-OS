@@ -4,6 +4,7 @@
 //! HTTP requests to the AI) are ordinary `async fn`s driven by the kernel's
 //! task executor; they return `Pending` until the socket has data.
 
+pub mod devd;
 pub mod e1000e;
 pub mod https;
 pub mod pair;
@@ -118,6 +119,12 @@ pub fn init() {
         next_port: 49152 + (crate::sys::rng::u64() % 8192) as u16,
         graveyard: Vec::new(),
     });
+}
+
+pub fn quiesce() {
+    if let Some(n) = NET.lock().as_ref() {
+        n.nic.stop();
+    }
 }
 
 pub fn owns(d: &crate::hw::pci::Device) -> bool {

@@ -50,6 +50,33 @@ pub struct Entry {
     pub at_ms: u64,
 }
 
+/// Every card shown, as text with a sequence number: what remote tools
+/// (the dev service) read to follow the screen.
+pub static FEED: crate::sys::sync::IrqLock<alloc::collections::VecDeque<(u64, String)>> = crate::sys::sync::IrqLock::new(alloc::collections::VecDeque::new());
+pub static FEED_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn feed(e: &Entry) {
+    let tag = match e.kind {
+        Kind::User => "»",
+        Kind::System => "system",
+        Kind::Ai => "ai",
+        Kind::Good => "ok",
+        Kind::Warn => "warn",
+        Kind::Error => "error",
+    };
+    let mut t = format!("[{}] {}", tag, e.title);
+    for l in &e.lines {
+        t.push_str("\n    ");
+        t.push_str(l);
+    }
+    let seq = FEED_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    let mut f = FEED.lock();
+    f.push_back((seq, t));
+    while f.len() > 300 {
+        f.pop_front();
+    }
+}
+
 impl Entry {
     pub fn new(kind: Kind, title: &str, lines: Vec<String>) -> Self {
         Entry { kind, title: title.to_string(), lines, at_ms: crate::time::uptime_ms() }
@@ -121,12 +148,34 @@ impl App {
     }
 
     pub fn push(&mut self, e: Entry) {
+        feed(&e);
         self.entries.push(e);
         if self.entries.len() > 200 {
             self.entries.remove(0);
         }
         self.scroll = 0;
         self.dirty = true;
+    }
+
+    /// Screen contents for remote tools: u32 width, u32 height, then runs
+    /// of (count 1..=255, r, g, b).
+    pub fn snapshot(&self) -> Vec<u8> {
+        let cv = &self.canvas;
+        let mut out = Vec::with_capacity(64 * 1024);
+        out.extend_from_slice(&(cv.w as u32).to_le_bytes());
+        out.extend_from_slice(&(cv.h as u32).to_le_bytes());
+        let px = &cv.px;
+        let mut i = 0;
+        while i < px.len() {
+            let p = px[i];
+            let mut n = 1;
+            while n < 255 && i + n < px.len() && px[i + n] == p {
+                n += 1;
+            }
+            out.extend_from_slice(&[n as u8, (p >> 16) as u8, (p >> 8) as u8, p as u8]);
+            i += n;
+        }
+        out
     }
 
     pub fn tick_caret(&mut self) {
@@ -245,6 +294,7 @@ impl App {
             if let shell::Outcome::Entries(v) = shell::run(&cmd) {
                 // replace the placeholder
                 self.entries.pop();
+                FEED.lock().pop_back();
                 for e in v {
                     self.push(e);
                 }

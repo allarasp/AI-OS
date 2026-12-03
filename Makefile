@@ -4,6 +4,7 @@
 #   make run        boot the ISO in QEMU (window)
 #   make test       headless boot test with screenshots (tools/harness.py)
 #   make usb DEV=/dev/sdX   write the ISO to a USB stick (Linux host)
+#   make deploy     hot-deploy the kernel to a paired AI-OS machine over the LAN
 
 SHELL   := /bin/bash
 CARGO   ?= $(shell command -v cargo || echo $(HOME)/.cargo/bin/cargo)
@@ -13,12 +14,16 @@ ESP     := $(BUILD)/esp.img
 ISO     := $(BUILD)/aios.iso
 OVMF_DIR ?= $(HOME)/.local/aios-tools/root/usr/share/OVMF
 
-.PHONY: all kernel esp iso run test clean usb
+.PHONY: all kernel esp iso run test clean usb deploy
 
 all: iso
 
 kernel:
-	cd kernel && $(CARGO) build --release
+	cd kernel && AIOS_BUILD=$$(git describe --always --dirty 2>/dev/null || echo dev)-$$(date -u +%m%d.%H%M) $(CARGO) build --release
+
+# hot-deploy the fresh kernel to a paired AI-OS machine (tools/aios pair <ip> first)
+deploy: kernel
+	python3 tools/aios deploy $(EFI)
 
 $(BUILD):
 	mkdir -p $(BUILD)

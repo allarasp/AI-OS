@@ -35,7 +35,7 @@ use uefi::{memtype, Firmware, MemoryDescriptor};
 
 // ------------------------------------------------------------ boot hand-off
 
-struct BootData {
+pub(crate) struct BootData {
     fb: FbInfo,
     rsdp: Option<u64>,
     smbios3: Option<u64>,
@@ -49,14 +49,18 @@ struct BootData {
     config_len: usize,
     image: (u64, u64),
     tsc_start: u64,
+    /// reserved region holding this image when it was hot-deployed
+    region: (u64, u64),
+    /// 0 = booted by firmware, n = n-th hot deploy since
+    generation: u32,
 }
 
 const MAP_BYTES: usize = 64 * 1024;
 #[repr(C, align(16))]
 struct MapBuf([u8; MAP_BYTES]);
-static mut MEMMAP: MapBuf = MapBuf([0; MAP_BYTES]);
-static mut CONFIG_FILE: [u8; 4096] = [0; 4096];
-static mut BOOT: BootData = BootData {
+pub(crate) static mut MEMMAP: MapBuf = MapBuf([0; MAP_BYTES]);
+pub(crate) static mut CONFIG_FILE: [u8; 4096] = [0; 4096];
+pub(crate) static mut BOOT: BootData = BootData {
     fb: FbInfo { base: 0, size: 0, width: 0, height: 0, stride: 0, rgb: false },
     rsdp: None,
     smbios3: None,
@@ -70,6 +74,8 @@ static mut BOOT: BootData = BootData {
     config_len: 0,
     image: (0, 0),
     tsc_start: 0,
+    region: (0, 0),
+    generation: 0,
 };
 
 const KSTACK_BYTES: usize = 1024 * 1024;
@@ -82,6 +88,10 @@ static mut CRASH_FB: Option<FbInfo> = None;
 #[no_mangle]
 pub extern "efiapi" fn efi_main(image: uefi::Handle, st: *mut uefi::SystemTable) -> uefi::Status {
     let tsc_start = arch::rdtsc();
+    // Hot deploy from a running AI-OS: the "image handle" is a hand-off.
+    if !image.is_null() && unsafe { core::ptr::read_volatile(image as *const u64) } == sys::kexec::MAGIC {
+        unsafe { from_handoff(&*(image as *const sys::kexec::Handoff)) }
+    }
     let fw = Firmware { image, st };
     fw.print("AI-OS: taking over the machine...\n");
     unsafe {
@@ -161,7 +171,46 @@ pub extern "efiapi" fn efi_main(image: uefi::Handle, st: *mut uefi::SystemTable)
     }
 }
 
-fn memory_map() -> impl Iterator<Item = MemoryDescriptor> {
+/// Second entry path: adopt the hand-off from the previous kernel, then
+/// continue exactly like a firmware boot after ExitBootServices.
+unsafe fn from_handoff(h: &sys::kexec::Handoff) -> ! {
+    arch::interrupts_disable();
+    let b = &mut *(&raw mut BOOT);
+    b.fb = FbInfo { base: h.fb_base, size: h.fb_size, width: h.fb_width, height: h.fb_height, stride: h.fb_stride, rgb: h.fb_rgb != 0 };
+    let opt = |v: u64| if v == 0 { None } else { Some(v) };
+    b.rsdp = opt(h.rsdp);
+    b.smbios3 = opt(h.smbios3);
+    b.smbios = opt(h.smbios);
+    b.vendor = h.vendor;
+    b.vendor_len = (h.vendor_len as usize).min(64);
+    b.fw_rev = h.fw_rev as u32;
+    b.runtime = h.runtime as *mut uefi::RuntimeServices;
+    let map = &mut (*(&raw mut MEMMAP)).0;
+    let n = (h.map_len as usize).min(MAP_BYTES);
+    core::ptr::copy_nonoverlapping(h.map_ptr as *const u8, map.as_mut_ptr(), n);
+    b.map_len = n;
+    b.desc_size = h.desc_size as usize;
+    let cfg = &mut *(&raw mut CONFIG_FILE);
+    let cn = (h.config_len as usize).min(cfg.len());
+    core::ptr::copy_nonoverlapping(h.config_ptr as *const u8, cfg.as_mut_ptr(), cn);
+    b.config_len = cn;
+    b.image = (h.image_base, h.image_size);
+    b.region = (h.region_base, h.region_size);
+    b.generation = h.generation as u32;
+    b.tsc_start = h.tsc_start;
+    let top = (&raw const KSTACK as u64) + KSTACK_BYTES as u64;
+    core::arch::asm!(
+        "mov rsp, {top}",
+        "xor ebp, ebp",
+        "call {main}",
+        "ud2",
+        top = in(reg) top,
+        main = sym kernel_main,
+        options(noreturn)
+    );
+}
+
+pub(crate) fn memory_map() -> impl Iterator<Item = MemoryDescriptor> {
     let b = unsafe { &*(&raw const BOOT) };
     let base = unsafe { (*(&raw const MEMMAP)).0.as_ptr() };
     let n = b.map_len / b.desc_size.max(1);
@@ -297,6 +346,18 @@ extern "sysv64" fn kernel_main() -> ! {
         }
     }
     sys::config::load_nvram();
+    {
+        let mut buf = [0u8; 512];
+        if let Some(n) = sys::config::runtime().get_var("AiosCrash", &mut buf) {
+            let m = String::from_utf8_lossy(&buf[..n]).into_owned();
+            warn!("previous session crashed: {}", m);
+            *LAST_CRASH.lock() = Some(m);
+            sys::config::runtime().set_var("AiosCrash", &[]);
+        }
+    }
+    if b.generation > 0 {
+        info!("hot-deployed build {} (generation {})", net::devd::BUILD, b.generation);
+    }
     if let Some(t) = sys::config::runtime().time() {
         time::WALL_AT_BOOT.store(time::unix_from(t.year as i64, t.month as u32, t.day as u32, t.hour as u32, t.minute as u32, t.second as u32), Ordering::Relaxed);
     }
@@ -371,6 +432,45 @@ fn handle(app: &mut ui::App, o: ui::shell::Outcome) {
     }
 }
 
+/// Requests from the remote development service that need the UI.
+fn service_remote(app: &mut ui::App) {
+    let reqs: alloc::vec::Vec<_> = core::mem::take(&mut *net::devd::REQS.lock());
+    for (id, r) in reqs {
+        let res = match r {
+            net::devd::Req::Run(cmd) => {
+                let before = ui::FEED_SEQ.load(Ordering::Relaxed);
+                if let Some(o) = app.submit(&cmd) {
+                    handle(app, o);
+                }
+                app.run_pending();
+                Ok(net::devd::render_feed(before).into_bytes())
+            }
+            net::devd::Req::Shot => Ok(app.snapshot()),
+            net::devd::Req::Boot(image) => {
+                app.push(ui::Entry::new(ui::Kind::System, "deploying a new build...", alloc::vec![alloc::format!("{} KB received over the network; hot-booting it now", image.len() / 1024)]));
+                app.render();
+                match sys::kexec::boot(&image) {
+                    Err(e) => Err(alloc::string::String::from(e)),
+                    Ok(never) => match never {},
+                }
+            }
+        };
+        net::devd::RESP.lock().push((id, res));
+    }
+}
+
+/// (hot-deploy generation, image base)
+pub fn boot_info() -> (u32, u64) {
+    let b = unsafe { &*(&raw const BOOT) };
+    (b.generation, b.image.0)
+}
+
+static LAST_CRASH: sys::sync::IrqLock<Option<String>> = sys::sync::IrqLock::new(None);
+
+pub fn last_crash() -> Option<String> {
+    LAST_CRASH.lock().clone()
+}
+
 fn run_loop(mut app: ui::App) -> ! {
     let mut live_seen = 0u64;
     let mut next_sample = 0u64;
@@ -384,6 +484,8 @@ fn run_loop(mut app: ui::App) -> ! {
         if app.pending.is_some() && !app.dirty {
             app.run_pending();
         }
+        net::devd::maybe_start();
+        service_remote(&mut app);
         drivers::xhci::poll();
         net::poll();
         if sys::task::poll_all() {
@@ -498,6 +600,20 @@ pub fn crash(args: core::fmt::Arguments) -> ! {
     sys::log::serial_fmt(format_args!("\n*** AI-OS CRASH: {}\n", msg));
     if let Some(info) = unsafe { *(&raw const CRASH_FB) } {
         gfx::panic_paint(&info, msg);
+    }
+    static IN_CRASH: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if !IN_CRASH.swap(true, Ordering::SeqCst) {
+        let generation = unsafe { (*(&raw const BOOT)).generation };
+        // keep the message for the next boot (remote tools read it)
+        let mut rec = FixedBuf { buf: [0; 512], len: 0 };
+        let _ = write!(rec, "build {} gen {} at {} ms: {}", net::devd::BUILD, generation, time::uptime_ms(), msg);
+        sys::config::runtime().set_var("AiosCrash", &rec.buf[..rec.len]);
+        if generation > 0 {
+            // a hot-deployed build crashed: roll back to the image on disk
+            sys::log::serial_fmt(format_args!("rolling back to the disk image in 5 s\n"));
+            time::spin_us(5_000_000);
+            reboot();
+        }
     }
     loop {
         unsafe { core::arch::asm!("cli; hlt") };

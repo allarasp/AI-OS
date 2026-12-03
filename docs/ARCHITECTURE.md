@@ -87,6 +87,24 @@ executed against the kernel's bounded APIs, and the history is append-only.
 `ai_endpoint=http://<private-ip>:port` redirects to a local mock for testing
 (`tools/test_ai.sh`).
 
+## Remote development and hot deploy
+
+`net::devd` listens on TCP 7700. A client pairs once with a code shown on the
+physical screen and receives a token (kept in NVRAM on AI-OS); every later
+session proves it holds the token with HMAC-SHA256 over a server nonce.
+Requests that need the UI (run a command, screenshot, deploy) go through a
+queue the main loop services; the rest (log, self-model, feed of cards) are
+answered from the service task directly.
+
+`sys::kexec` boots a new image from RAM: it loads the PE sections, applies
+base relocations, rewrites the original UEFI memory map (new region reserved,
+old image reclaimable), stops DMA (NIC, xHCI, bus mastering), parks the APs
+with INIT, switches to page tables inside the reserved region, and calls the
+new `efi_main` with a versioned `Handoff` in place of the image handle. The
+new kernel then runs exactly the kernel phase of a firmware boot. A panic in
+a hot-deployed generation is written to NVRAM (`AiosCrash`) and reboots into
+the disk image, which is an automatic rollback.
+
 ## Installer
 
 `installer.rs` runs in the firmware phase, so it uses the firmware's own
@@ -143,7 +161,8 @@ Current knobs: `ui.refresh_ms`, `sched.tick_hz`, `cpu.idle`,
 ## Roadmap
 
 Done: network + TLS + Claude agent loop with streaming; native xHCI keyboard;
-SMP; installer; PM-timer clock calibration.
+SMP; installer; PM-timer clock calibration; remote development with hot
+deploy. The long-term plan is in `ROADMAP.md`.
 
 1. Validation on the physical EliteDesk 800 G3 Mini (I219-LM PHY/ULP quirks,
    Intel xHCI, Speed Shift and RAPL telemetry on real silicon).

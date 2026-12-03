@@ -97,6 +97,12 @@ pub fn send_ipi(dest: u32, icr_low: u32) {
     }
 }
 
+/// Mask and stop the local timer.
+pub fn stop() {
+    write(LVT_TIMER, 1 << 16);
+    write(TIMER_INIT, 0);
+}
+
 pub fn start_timer(hz: u32) {
     let hz = hz.clamp(10, 2000);
     TICK_HZ.store(hz, Ordering::Relaxed);

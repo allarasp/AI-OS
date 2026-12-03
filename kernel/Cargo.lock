@@ -43,9 +43,11 @@ version = "0.1.0"
 dependencies = [
  "embedded-io-async",
  "embedded-tls",
+ "hmac",
  "noto-sans-mono-bitmap",
  "p256",
  "rand_core",
+ "sha2",
  "smoltcp",
 ]
 
