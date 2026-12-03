@@ -13,7 +13,7 @@
 //! straight onto the framebuffer, so moving it costs two small rectangle
 //! copies instead of a frame.
 
-use super::apps::{calc::Calc, editor::Editor, files::Files, monitor::Monitor, paint::Paint, sheet::Sheet};
+use super::apps::{calc::Calc, circuits::Circuits, editor::Editor, files::Files, monitor::Monitor, paint::Paint, sheet::Sheet};
 use super::theme::*;
 use super::{shell, Console, Entry, Surface};
 use crate::gfx::{mix, rgb, Canvas, Color, Screen, Size};
@@ -42,9 +42,10 @@ pub enum AppId {
     Notes,
     Paint,
     Sheets,
+    Circuits,
 }
 
-const DOCK: [(AppId, &str); 7] = [(AppId::Console, "Claude"), (AppId::Files, "Files"), (AppId::Notes, "Notes"), (AppId::Sheets, "Sheets"), (AppId::Paint, "Paint"), (AppId::Calc, "Calculator"), (AppId::Monitor, "Monitor")];
+const DOCK: [(AppId, &str); 8] = [(AppId::Console, "Claude"), (AppId::Files, "Files"), (AppId::Notes, "Notes"), (AppId::Sheets, "Sheets"), (AppId::Paint, "Paint"), (AppId::Calc, "Calculator"), (AppId::Circuits, "Circuits (game)"), (AppId::Monitor, "Monitor")];
 
 /// Requests from apps to the desktop (open another app, ...).
 pub enum DeskReq {
@@ -196,6 +197,7 @@ impl App {
             AppId::Notes => (aw / 2 - 300, ay + 36, 640.min(aw - 40), (ah - 60).min(540)),
             AppId::Paint => ((aw - 900.min(aw - 24)) / 2, ay + 12, 900.min(aw - 24), (ah - 24).min(640)),
             AppId::Sheets => ((aw - 860.min(aw - 24)) / 2, ay + 20, 860.min(aw - 24), (ah - 40).min(600)),
+            AppId::Circuits => (aw / 2 - 300, ay + 16, 600, (ah - 32).min(620)),
         }
     }
 
@@ -215,6 +217,7 @@ impl App {
             AppId::Files => Content::App(Box::new(Files::new())),
             AppId::Notes => Content::App(Box::new(Editor::new(0, None, ""))),
             AppId::Sheets => Content::App(Box::new(Sheet::new())),
+            AppId::Circuits => Content::App(Box::new(Circuits::new())),
             AppId::Paint => {
                 let (_, _, w, h) = self.default_rect(AppId::Paint);
                 Content::App(Box::new(Paint::new(w - 2 - 76 - 20, h - TITLE_H - 1 - 26 - 18)))
@@ -580,6 +583,14 @@ impl App {
                     for k in 0..4 {
                         cv.fill(x + 17, y + 14 + k * 6, if k == 3 { 10 } else { w - 34 }, 2, if k == 0 { AI } else { DIM });
                     }
+                }
+                AppId::Circuits => {
+                    let c = rgb(0x7d, 0xcf, 0xff);
+                    cv.fill(x + 10, y + h / 2 - 2, w - 20, 4, c);
+                    cv.fill(x + w / 2 - 2, y + 10, 4, h / 2 - 8, c);
+                    cv.circle(x + 12, y + h / 2, 5, GOOD);
+                    cv.circle(x + w - 12, y + h / 2, 5, GOOD);
+                    cv.diamond(x + w / 2, y + h / 2, 9, AI);
                 }
                 AppId::Sheets => {
                     cv.round_rect(x + 10, y + 10, w - 20, h - 20, 4, mix(TEXT, GOOD, 60));

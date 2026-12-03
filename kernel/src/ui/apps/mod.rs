@@ -1,6 +1,7 @@
 //! Built-in applications (each one a `Surface` shown in a window).
 
 pub mod calc;
+pub mod circuits;
 pub mod editor;
 pub mod files;
 pub mod monitor;

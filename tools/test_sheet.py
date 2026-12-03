@@ -19,7 +19,7 @@ vm = Vm("sata:" + disk, OUT, 2048, 4, "e1000e", ["-device", "qemu-xhci,id=xh", "
 ok = vm.wait_for("AIOS-READY", 180) == "ok"
 time.sleep(1.5)
 W, H = 1280, 800
-n, tile, gap = 7, 48, 12
+n, tile, gap = 8, 48, 12
 x0 = (W - (n * tile + (n - 1) * gap + 28)) // 2 + 14
 # move to the Sheets tile and click
 tx, ty = x0 + 3 * (tile + gap) + 24, H - 64 + 8 + 24
