@@ -438,6 +438,7 @@ fn handle(app: &mut ui::App, o: ui::shell::Outcome) {
             shutdown()
         }
         ui::shell::Outcome::Ai(prompt) => {
+            app.show_console();
             for e in ai::ask(&prompt) {
                 app.push(e);
             }
@@ -495,7 +496,30 @@ fn run_loop(mut app: ui::App) -> ! {
                 handle(&mut app, o);
             }
         }
-        if app.pending.is_some() && !app.dirty {
+        // pointer: coalesce motion with unchanged buttons into one event
+        let mut acc: Option<hw::mouse::MouseEvent> = None;
+        while let Some(ev) = hw::mouse::EVENTS.pop() {
+            match acc.as_mut() {
+                Some(a) if a.buttons == ev.buttons && ev.wheel == 0 && a.wheel == 0 => {
+                    a.dx += ev.dx;
+                    a.dy += ev.dy;
+                }
+                _ => {
+                    if let Some(a) = acc.take() {
+                        if let Some(o) = app.pointer(a) {
+                            handle(&mut app, o);
+                        }
+                    }
+                    acc = Some(ev);
+                }
+            }
+        }
+        if let Some(a) = acc {
+            if let Some(o) = app.pointer(a) {
+                handle(&mut app, o);
+            }
+        }
+        if app.pending() && !app.dirty {
             app.run_pending();
         }
         net::devd::maybe_start();
@@ -508,8 +532,7 @@ fn run_loop(mut app: ui::App) -> ! {
         let lv = ai::live_version();
         if lv != live_seen {
             live_seen = lv;
-            app.live = ai::live();
-            app.dirty = true;
+            app.set_live(ai::live());
         }
         {
             let mut out = ai::OUTBOX.lock();

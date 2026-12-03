@@ -1,16 +1,19 @@
-//! The AI-OS surface: one conversational canvas instead of windows.
+//! The AI-OS user interface.
 //!
-//!  ┌ top bar: mark · live chips · clock ───────────────────────────────┐
-//!  │ canvas: a stream of cards (you, the system,   │ self-model panel │
-//!  │ the AI), scrollable                           │ live graphs,     │
-//!  │                                               │ tunables, journal│
-//!  └ intent bar: type a command or just say what you want ─────────────┘
+//! `desk` is the compositor (wallpaper, top bar, windows, dock, cursor);
+//! every window shows a `Surface`. The first surface is the `Console`: a
+//! conversational stream of cards (you, the system, the AI) with an intent
+//! bar where you type a command or just say what you want.
 
+pub mod apps;
+pub mod desk;
 pub mod shell;
 pub mod theme;
 
+pub use desk::App;
+
 use crate::sys::{telemetry, tune};
-use crate::gfx::{Canvas, Color, Screen, Size};
+use crate::gfx::{Canvas, Color, Size};
 use crate::hw::keyboard::{Key, KeyEvent};
 use crate::hw::machine;
 use alloc::format;
@@ -88,7 +91,22 @@ const INPUT_H: i32 = 56;
 const PAD: i32 = 16;
 const LH: i32 = 20; // body line height (16px font)
 
-pub struct App {
+/// A window's content.
+pub trait Surface {
+    fn title(&self) -> String;
+    /// Draw the whole client area.
+    fn render(&mut self, cv: &mut Canvas);
+    fn key(&mut self, _ev: KeyEvent) -> Option<shell::Outcome> {
+        None
+    }
+    /// Mouse button pressed at client coordinates.
+    fn click(&mut self, _x: i32, _y: i32, _button: u8) -> Option<shell::Outcome> {
+        None
+    }
+    fn wheel(&mut self, _lines: i32) {}
+}
+
+pub struct Console {
     pub entries: Vec<Entry>,
     input: Vec<char>,
     cursor: usize,
@@ -99,17 +117,12 @@ pub struct App {
     pub pending: Option<String>,
     caret_on: bool,
     canvas: Canvas,
-    screen: Screen,
-    side_w: i32,
     pub live: Option<Entry>,
 }
 
-impl App {
-    pub fn new(screen: Screen) -> Self {
-        let w = screen.info.width;
-        let h = screen.info.height;
-        let side_w = if w >= 1200 { (w as i32 * 30 / 100).clamp(380, 560) } else { 0 };
-        let mut a = App {
+impl Console {
+    pub fn new() -> Self {
+        let mut a = Console {
             entries: Vec::new(),
             input: Vec::new(),
             cursor: 0,
@@ -119,9 +132,7 @@ impl App {
             dirty: true,
             pending: None,
             caret_on: true,
-            canvas: Canvas::new(w, h),
-            screen,
-            side_w,
+            canvas: Canvas::new(0, 0),
             live: None,
         };
         a.welcome();
@@ -155,27 +166,6 @@ impl App {
         }
         self.scroll = 0;
         self.dirty = true;
-    }
-
-    /// Screen contents for remote tools: u32 width, u32 height, then runs
-    /// of (count 1..=255, r, g, b).
-    pub fn snapshot(&self) -> Vec<u8> {
-        let cv = &self.canvas;
-        let mut out = Vec::with_capacity(64 * 1024);
-        out.extend_from_slice(&(cv.w as u32).to_le_bytes());
-        out.extend_from_slice(&(cv.h as u32).to_le_bytes());
-        let px = &cv.px;
-        let mut i = 0;
-        while i < px.len() {
-            let p = px[i];
-            let mut n = 1;
-            while n < 255 && i + n < px.len() && px[i + n] == p {
-                n += 1;
-            }
-            out.extend_from_slice(&[n as u8, (p >> 16) as u8, (p >> 8) as u8, p as u8]);
-            i += n;
-        }
-        out
     }
 
     pub fn tick_caret(&mut self) {
@@ -304,66 +294,17 @@ impl App {
 
     // ------------------------------------------------------------ drawing
 
-    pub fn render(&mut self) {
-        let t0 = crate::arch::rdtsc();
+    /// Draw into the window's canvas (borrowed for the duration).
+    pub fn render_into(&mut self, cv: &mut Canvas) {
+        core::mem::swap(&mut self.canvas, cv);
         let w = self.canvas.w;
         let h = self.canvas.h;
-        let side_w = self.side_w;
-        {
-            let cv = &mut self.canvas;
-            cv.reset_clip();
-            cv.clear(BG);
-        }
-        self.draw_top(w);
-        let main_w = if side_w > 0 { w - side_w - PAD } else { w };
-        self.draw_stream(0, TOP, main_w, h - TOP - INPUT_H);
-        if side_w > 0 {
-            self.draw_side(w - side_w - PAD, TOP + 8, side_w, h - TOP - INPUT_H - 8);
-        }
-        self.draw_input(0, h - INPUT_H, main_w);
-        self.screen.present_all(&self.canvas);
-        let us = crate::time::cycles_to_ns(crate::arch::rdtsc() - t0) / 1000;
-        telemetry::FRAME_US.store(us, core::sync::atomic::Ordering::Relaxed);
+        self.canvas.reset_clip();
+        self.canvas.clear(BG);
+        self.draw_stream(0, 0, w, h - INPUT_H);
+        self.draw_input(0, h - INPUT_H, w);
+        core::mem::swap(&mut self.canvas, cv);
         self.dirty = false;
-    }
-
-    fn draw_top(&mut self, w: i32) {
-        let cv = &mut self.canvas;
-        cv.vgradient(0, 0, w, TOP, BG_TOP, BG);
-        cv.fill(0, TOP - 1, w, 1, BORDER);
-        cv.diamond(PAD + 8, TOP / 2, 8, ACCENT);
-        cv.diamond(PAD + 8, TOP / 2, 4, AI);
-        let x = cv.text(PAD + 24, 10, "AI-OS", TEXT, Size::S20, true);
-        let _ = cv.text(x + 10, 13, env!("CARGO_PKG_VERSION"), DIM, Size::S16, false);
-
-        let s = telemetry::last();
-        let m = machine();
-        let mut chips: Vec<(String, Color)> = vec![
-            (format!("CPU {}%", s.load_pct), if s.load_pct > 80 { WARN } else { TEXT }),
-            (format!("MEM {}/{} MB", s.mem_used >> 20, m.mem.total_usable >> 20), TEXT),
-        ];
-        if s.eff_mhz > 0 {
-            chips.push((format!("{} MHz", s.eff_mhz), TEXT));
-        }
-        if let Some(t) = s.temp_c {
-            chips.push((format!("{}°C", t), if t > 85 { BAD } else if t > 70 { WARN } else { TEXT }));
-        }
-        if let Some(wt) = s.pkg_watts_x10 {
-            chips.push((format!("{}.{} W", wt / 10, wt % 10), TEXT));
-        }
-        let (ai_txt, ai_col) = crate::ai::chip();
-        chips.push((ai_txt, ai_col));
-        let mut cx = 200;
-        for (t, c) in chips {
-            let tw = Canvas::text_width(&t, Size::S16) + 20;
-            cv.round_rect(cx, 8, tw, 24, 12, PANEL_HI);
-            cv.text(cx + 10, 12, &t, c, Size::S16, false);
-            cx += tw + 8;
-        }
-        let (hh, mm, ss) = crate::time::hms();
-        let clock = format!("{:02}:{:02}:{:02} UTC", hh, mm, ss);
-        let cw = Canvas::text_width(&clock, Size::S16);
-        cv.text(w - PAD - cw, 12, &clock, DIM, Size::S16, false);
     }
 
     fn draw_stream(&mut self, x: i32, y: i32, w: i32, h: i32) {
@@ -479,120 +420,25 @@ impl App {
         }
     }
 
-    fn draw_side(&mut self, x: i32, y: i32, w: i32, h: i32) {
-        let m = machine();
-        let s = telemetry::last();
-        let cv = &mut self.canvas;
-        cv.set_clip(x, y, w, h);
-        let mut cy = y;
-        let section = |cv: &mut Canvas, cy: &mut i32, title: &str| {
-            cv.text(x + 4, *cy, title, DIM, Size::S16, true);
-            *cy += 24;
-        };
+}
 
-        section(cv, &mut cy, "SELF-MODEL");
-        // machine card
-        cv.round_rect(x, cy, w, 92, 10, PANEL);
-        cv.text(x + 14, cy + 10, &trunc(&m.product(), (w - 28) / Size::S16.width()), TEXT, Size::S16, true);
-        cv.text(x + 14, cy + 32, &trunc(&m.cpu.brand, (w - 28) / Size::S16.width()), DIM, Size::S16, false);
-        let feats = format!("{} cores · {} MHz TSC · {}", m.cores(), m.tsc_hz / 1_000_000, if m.cpu.has.avx2 { "AVX2" } else if m.cpu.has.avx { "AVX" } else { "SSE" });
-        cv.text(x + 14, cy + 52, &trunc(&feats, (w - 28) / Size::S16.width()), DIM, Size::S16, false);
-        let dev = format!("{} PCI devices · {}x{}", m.pci.len(), m.fb.width, m.fb.height);
-        cv.text(x + 14, cy + 70, &dev, DIM, Size::S16, false);
-        cy += 104;
-
-        // live graph
-        section(cv, &mut cy, "LIVE");
-        let gh = 96;
-        cv.round_rect(x, cy, w, gh + 44, 10, PANEL);
-        let hist = telemetry::history(60);
-        let gx = x + 12;
-        let gy = cy + 10;
-        let gw = w - 24;
-        for k in 0..=4 {
-            cv.fill(gx, gy + k * gh / 4, gw, 1, BORDER);
-        }
-        if hist.len() >= 2 {
-            let n = hist.len() as i32;
-            let px = |i: i32| gx + i * gw / 59.max(n - 1).max(1);
-            let off = 60 - n;
-            let mut prev: Option<(i32, i32)> = None;
-            for (i, sm) in hist.iter().enumerate() {
-                let xx = px(i as i32 + off.max(0));
-                let yy = gy + gh - (sm.load_pct as i32 * gh / 100);
-                // area fill
-                cv.fill(xx, yy, 2, gy + gh - yy, crate::gfx::mix(PANEL, ACCENT, 60));
-                if let Some((px0, py0)) = prev {
-                    cv.line(px0, py0, xx, yy, ACCENT);
-                }
-                prev = Some((xx, yy));
-            }
-        }
-        let mut info = format!("load {}%", s.load_pct);
-        if s.eff_mhz > 0 {
-            info.push_str(&format!(" · {} MHz", s.eff_mhz));
-        }
-        if let Some(t) = s.temp_c {
-            info.push_str(&format!(" · {}°C", t));
-        }
-        if let Some(wt) = s.pkg_watts_x10 {
-            info.push_str(&format!(" · {}.{}W", wt / 10, wt % 10));
-        }
-        info.push_str(&format!(" · frame {}us", s.frame_us));
-        cv.text(x + 14, cy + gh + 18, &trunc(&info, (w - 28) / Size::S16.width()), TEXT, Size::S16, false);
-        cy += gh + 56;
-
-        // memory bar
-        section(cv, &mut cy, "MEMORY");
-        cv.round_rect(x, cy, w, 50, 10, PANEL);
-        let total = m.mem.total_usable.max(1);
-        let used = s.mem_used.min(total);
-        let bw = w - 28;
-        cv.round_rect(x + 14, cy + 12, bw, 8, 4, BORDER);
-        cv.round_rect(x + 14, cy + 12, ((bw as u64 * used / total) as i32).max(8), 8, 4, GOOD);
-        cv.text(x + 14, cy + 26, &format!("{} MB used of {} MB", used >> 20, total >> 20), DIM, Size::S16, false);
-        cy += 62;
-
-        // tunables
-        section(cv, &mut cy, "TUNABLES");
-        let rows: Vec<(String, String, bool)> = tune::TUNABLES
-            .iter()
-            .filter_map(|t| {
-                let v = (t.get)()?;
-                let changed = tune::JOURNAL.lock().iter().any(|c| c.key == t.key);
-                Some((t.key.to_string(), tune::fmt_value(t, v), changed))
-            })
-            .collect();
-        let th = rows.len() as i32 * 20 + 16;
-        cv.round_rect(x, cy, w, th, 10, PANEL);
-        for (k, (key, val, changed)) in rows.iter().enumerate() {
-            let ry = cy + 8 + k as i32 * 20;
-            cv.text(x + 14, ry, key, DIM, Size::S16, false);
-            let vw = Canvas::text_width(val, Size::S16);
-            cv.text(x + w - 14 - vw, ry, val, if *changed { GOOD } else { TEXT }, Size::S16, *changed);
-        }
-        cy += th + 12;
-
-        // journal
-        let j = tune::JOURNAL.lock();
-        if !j.is_empty() && cy + 60 < y + h {
-            drop(j);
-            section(cv, &mut cy, "RECENT DECISIONS");
-            let j = tune::JOURNAL.lock();
-            let room = ((y + h - cy - 16) / 20).max(0) as usize;
-            let items: Vec<String> = j.iter().rev().filter(|c| c.reason != "restore after experiment" && c.reason != "experiment").take(room.min(6)).map(|c| format!("{} {} -> {} ({})", c.by, c.key, c.to, c.reason)).collect();
-            drop(j);
-            let jh = items.len() as i32 * 20 + 16;
-            cv.round_rect(x, cy, w, jh, 10, PANEL);
-            for (k, it) in items.iter().enumerate() {
-                cv.text(x + 14, cy + 8 + k as i32 * 20, &trunc(it, (w - 28) / Size::S16.width()), DIM, Size::S16, false);
-            }
-        }
-        cv.reset_clip();
+impl Surface for Console {
+    fn title(&self) -> String {
+        String::from(if crate::ai::ready() { "Claude · console" } else { "Console" })
+    }
+    fn render(&mut self, cv: &mut Canvas) {
+        self.render_into(cv);
+    }
+    fn key(&mut self, ev: KeyEvent) -> Option<shell::Outcome> {
+        Console::key(self, ev)
+    }
+    fn wheel(&mut self, lines: i32) {
+        self.scroll = (self.scroll + lines).max(0);
+        self.dirty = true;
     }
 }
 
-fn trunc(s: &str, n: i32) -> String {
+pub fn trunc(s: &str, n: i32) -> String {
     let n = n.max(4) as usize;
     if s.chars().count() <= n {
         s.to_string()

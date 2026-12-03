@@ -91,6 +91,8 @@ struct Cpu {
     jobs_done: AtomicU64,
     idle_cycles: AtomicU64,
     since: AtomicU64,
+    /// TSC when the current sleep began, 0 while awake
+    asleep_at: AtomicU64,
 }
 
 static CPUS: [Cpu; MAX_CPUS] = [const {
@@ -103,6 +105,7 @@ static CPUS: [Cpu; MAX_CPUS] = [const {
         jobs_done: AtomicU64::new(0),
         idle_cycles: AtomicU64::new(0),
         since: AtomicU64::new(0),
+        asleep_at: AtomicU64::new(0),
     }
 }; MAX_CPUS];
 
@@ -197,6 +200,7 @@ extern "sysv64" fn ap_main() -> ! {
             continue;
         }
         let t0 = super::rdtsc();
+        me.asleep_at.store(t0, Ordering::Relaxed);
         // Sleep until an IPI arrives. With MONITOR/MWAIT we watch our own
         // job slot, so a plain store also wakes us; deepest C-state hint.
         if crate::sys::tune::IDLE_MODE.load(Ordering::Relaxed) == 1 {
@@ -209,6 +213,7 @@ extern "sysv64" fn ap_main() -> ! {
         } else {
             super::sti_hlt();
         }
+        me.asleep_at.store(0, Ordering::Relaxed);
         me.idle_cycles.fetch_add(super::rdtsc() - t0, Ordering::Relaxed);
     }
 }
@@ -251,7 +256,9 @@ pub fn stats() -> alloc::vec::Vec<(u32, u64, u64)> {
         .map(|i| {
             let c = &CPUS[i];
             let span = now.saturating_sub(c.since.load(Ordering::Relaxed)).max(1);
-            (c.apic_id.load(Ordering::Relaxed), c.jobs_done.load(Ordering::Relaxed), (c.idle_cycles.load(Ordering::Relaxed) as u128 * 100 / span as u128).min(100) as u64)
+            let a = c.asleep_at.load(Ordering::Relaxed);
+            let idle = c.idle_cycles.load(Ordering::Relaxed) + if a != 0 { now.saturating_sub(a) } else { 0 };
+            (c.apic_id.load(Ordering::Relaxed), c.jobs_done.load(Ordering::Relaxed), (idle as u128 * 100 / span as u128).min(100) as u64)
         })
         .collect()
 }

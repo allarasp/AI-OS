@@ -75,6 +75,9 @@ impl Ring {
 struct Kbd {
     slot: u8,
     dci: u8,
+    /// Some(layout) for a mouse; None for a boot keyboard
+    mouse: Option<crate::hw::mouse::Layout>,
+    mps: u16,
     ring: Ring,
     bufs: u64,
     prev: [u8; 8],
@@ -357,6 +360,10 @@ impl Xhci {
         let mut i = 0;
         let mut found: Option<(u8, u8, u16, u8)> = None; // iface, ep addr, mps, interval
         let mut cur_iface: Option<u8> = None;
+        let mut is_mouse = false;
+        let mut cur_mouse = false;
+        let mut hid_len = 0u16;
+        let mut cur_hid_len = 0u16;
         let mut class_desc = String::from("device");
         while i + 2 <= cfg.len() {
             let len = cfg[i] as usize;
@@ -366,7 +373,9 @@ impl Xhci {
             match cfg[i + 1] {
                 4 => {
                     let (cls, sub, proto) = (cfg[i + 5], cfg[i + 6], cfg[i + 7]);
-                    cur_iface = if cls == 3 && sub == 1 && proto == 1 { Some(cfg[i + 2]) } else { None };
+                    // boot keyboards and mice (boot or report protocol)
+                    cur_mouse = cls == 3 && proto == 2;
+                    cur_iface = if cls == 3 && ((sub == 1 && proto == 1) || proto == 2) { Some(cfg[i + 2]) } else { None };
                     class_desc = match (cls, proto) {
                         (3, 1) => "keyboard".into(),
                         (3, 2) => "mouse".into(),
@@ -377,11 +386,14 @@ impl Xhci {
                         _ => format!("class {:#x}", cls),
                     };
                 }
+                0x21 if len >= 9 => cur_hid_len = u16::from_le_bytes([cfg[i + 7], cfg[i + 8]]),
                 5 => {
                     if let (Some(ifc), None) = (cur_iface, found) {
                         let addr = cfg[i + 2];
                         if addr & 0x80 != 0 && cfg[i + 3] & 3 == 3 {
-                            found = Some((ifc, addr, u16::from_le_bytes([cfg[i + 4], cfg[i + 5]]), cfg[i + 6]));
+                            found = Some((ifc, addr, u16::from_le_bytes([cfg[i + 4], cfg[i + 5]]) & 0x7ff, cfg[i + 6]));
+                            is_mouse = cur_mouse;
+                            hid_len = cur_hid_len;
                         }
                     }
                 }
@@ -394,7 +406,24 @@ impl Xhci {
             return Ok(()); // not a keyboard; leave it addressed
         };
         self.control(slot, &mut ep0, 0x00, 9, cfg_value as u16, 0, 0, buf)?; // SET_CONFIGURATION
-        let _ = self.control(slot, &mut ep0, 0x21, 0x0b, 0, ifc as u16, 0, buf); // SET_PROTOCOL boot
+        let mut layout = None;
+        if is_mouse {
+            // report protocol with the device's own layout (gives the wheel);
+            // boot protocol if the descriptor can't be understood
+            let n = hid_len.clamp(1, 1024);
+            if hid_len > 0 && self.control(slot, &mut ep0, 0x81, 6, 0x2200, ifc as u16, n, buf).is_ok() {
+                let d = unsafe { core::slice::from_raw_parts(buf as *const u8, n as usize) }.to_vec();
+                layout = crate::hw::mouse::Layout::parse(&d);
+            }
+            if layout.is_some() {
+                let _ = self.control(slot, &mut ep0, 0x21, 0x0b, 1, ifc as u16, 0, buf); // SET_PROTOCOL report
+            } else {
+                let _ = self.control(slot, &mut ep0, 0x21, 0x0b, 0, ifc as u16, 0, buf);
+                layout = Some(crate::hw::mouse::Layout::BOOT);
+            }
+        } else {
+            let _ = self.control(slot, &mut ep0, 0x21, 0x0b, 0, ifc as u16, 0, buf); // SET_PROTOCOL boot
+        }
         let _ = self.control(slot, &mut ep0, 0x21, 0x0a, 0, ifc as u16, 0, buf); // SET_IDLE 0
 
         // configure the interrupt IN endpoint
@@ -418,12 +447,18 @@ impl Xhci {
         }
         self.command(input, 0, (TRB_CONFIGURE_EP << 10) | ((slot as u32) << 24))?;
         let bufs = alloc_dma32(4096, 4096).ok_or("oom")?;
-        let mut k = Kbd { slot, dci, ring, bufs, prev: [0; 8], held: None, next_repeat: 0 };
+        let xfer = if layout.is_some() { mps.clamp(1, 64) } else { 8 };
+        let mut k = Kbd { slot, dci, mouse: layout, mps: xfer, ring, bufs, prev: [0; 8], held: None, next_repeat: 0 };
         for n in 0..16u64 {
-            k.ring.push(bufs + n * 64, 8, (TRB_NORMAL << 10) | (1 << 5) | (1 << 2));
+            k.ring.push(bufs + n * 64, xfer as u32, (TRB_NORMAL << 10) | (1 << 5) | (1 << 2));
         }
         self.ring_db(slot, dci);
-        crate::info!("xhci: USB keyboard {:04x}:{:04x} on port {} (slot {}, ep {:#x})", vid, pid, port, slot, ep_addr);
+        if let Some(l) = layout {
+            crate::hw::mouse::count_add();
+            crate::info!("xhci: USB mouse {:04x}:{:04x} on port {} ({})", vid, pid, port, if l.wheel.is_some() { "report protocol, wheel" } else { "boot protocol" });
+        } else {
+            crate::info!("xhci: USB keyboard {:04x}:{:04x} on port {} (slot {}, ep {:#x})", vid, pid, port, slot, ep_addr);
+        }
         self.kbds.push(k);
         Ok(())
     }
@@ -450,11 +485,19 @@ impl Xhci {
         // the event points at the TRB; recover which buffer it used
         let trb = unsafe { read_volatile(e.p as *const Trb) };
         if code == 1 || code == 13 {
-            let r = unsafe { core::ptr::read_volatile(trb.p as *const [u8; 8]) };
-            process_report(k, &r);
+            if let Some(l) = k.mouse {
+                let got = (k.mps as u32).saturating_sub(e.s & 0xff_ffff) as usize;
+                let r = unsafe { core::slice::from_raw_parts(trb.p as *const u8, got.max(3)) };
+                if let Some(ev) = l.decode(r) {
+                    crate::hw::mouse::push(ev);
+                }
+            } else {
+                let r = unsafe { core::ptr::read_volatile(trb.p as *const [u8; 8]) };
+                process_report(k, &r);
+            }
         }
         // recycle the buffer
-        k.ring.push(trb.p, 8, (TRB_NORMAL << 10) | (1 << 5) | (1 << 2));
+        k.ring.push(trb.p, k.mps as u32, (TRB_NORMAL << 10) | (1 << 5) | (1 << 2));
         let (s, d) = (k.slot, k.dci);
         self.ring_db(s, d);
     }
@@ -468,6 +511,9 @@ impl Xhci {
         // typematic repeat in software
         let now = crate::time::uptime_ms();
         for k in &mut self.kbds {
+            if k.mouse.is_some() {
+                continue;
+            }
             if let Some((usage, since)) = k.held {
                 if now > since + 450 && now >= k.next_repeat {
                     let shift = k.prev[0] & 0x22 != 0;
@@ -482,7 +528,7 @@ impl Xhci {
     }
 
     pub fn keyboards(&self) -> usize {
-        self.kbds.len()
+        self.kbds.iter().filter(|k| k.mouse.is_none()).count()
     }
 }
 
@@ -548,13 +594,16 @@ pub fn describe() -> Vec<String> {
     let g = XHCI.lock();
     let mut v = Vec::new();
     for x in g.iter() {
-        v.push(format!("{}: {} ports, {} keyboard(s)", x.name, x.max_ports, x.kbds.len()));
+        v.push(format!("{}: {} ports, {} keyboard(s), {} mouse/mice", x.name, x.max_ports, x.keyboards(), x.kbds.len() - x.keyboards()));
         for d in &x.devices {
             v.push(format!("  {}", d));
         }
     }
     if v.is_empty() {
         v.push(String::from("no xHCI controller driven"));
+    }
+    if crate::hw::mouse::present() {
+        v.push(format!("mouse reports received: {}", crate::hw::mouse::RECEIVED.load(core::sync::atomic::Ordering::Relaxed)));
     }
     v
 }

@@ -1,0 +1,603 @@
+//! The desktop compositor.
+//!
+//!  ┌ top bar: mark · live chips · clock ───────────────────────────┐
+//!  │  wallpaper                                                    │
+//!  │   ┌ window ─────────────○○┐  ┌ window ──────────○○┐           │
+//!  │   │ surface (own canvas)  │  │                    │           │
+//!  │   └───────────────────────┘  └────────────────────┘           │
+//!  │                 ┌ dock: Claude · Monitor · Calculator ┐       │
+//!  └───────────────────────────────────────────────────────────────┘
+//!
+//! Every window renders into its own canvas; the compositor stacks them on
+//! a cached wallpaper and presents one frame. The mouse cursor is drawn
+//! straight onto the framebuffer, so moving it costs two small rectangle
+//! copies instead of a frame.
+
+use super::apps::{calc::Calc, monitor::Monitor};
+use super::theme::*;
+use super::{shell, Console, Entry, Surface};
+use crate::gfx::{mix, rgb, Canvas, Color, Screen, Size};
+use crate::hw::keyboard::{Key, KeyEvent};
+use crate::hw::machine;
+use crate::hw::mouse::MouseEvent;
+use crate::sys::telemetry;
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+const TOP: i32 = 40;
+const DOCK_H: i32 = 64;
+const TITLE_H: i32 = 30;
+const MIN_W: i32 = 240;
+const MIN_H: i32 = 160;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AppId {
+    Console,
+    Monitor,
+    Calc,
+}
+
+const DOCK: [(AppId, &str); 3] = [(AppId::Console, "Claude"), (AppId::Monitor, "Monitor"), (AppId::Calc, "Calculator")];
+
+enum Content {
+    Console,
+    App(Box<dyn Surface>),
+}
+
+struct Win {
+    app: AppId,
+    content: Content,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    canvas: Canvas,
+    max: bool,
+    restore: (i32, i32, i32, i32),
+}
+
+impl Win {
+    fn client(&self) -> (i32, i32, i32, i32) {
+        (self.x + 1, self.y + TITLE_H, self.w - 2, self.h - TITLE_H - 1)
+    }
+}
+
+enum Drag {
+    Move { dx: i32, dy: i32 },
+    Resize { ox: i32, oy: i32, w: i32, h: i32 },
+}
+
+pub struct App {
+    pub console: Console,
+    screen: Screen,
+    frame: Canvas,
+    wall: Canvas,
+    wins: Vec<Win>, // z-order: last is on top and has focus
+    pub dirty: bool,
+    cursor: (i32, i32),
+    buttons: u8,
+    drag: Option<Drag>,
+    cursor_on_fb: Option<(i32, i32)>,
+    hover_dock: Option<usize>,
+    last_click: (u64, i32, i32),
+}
+
+fn wallpaper(w: i32, h: i32) -> Canvas {
+    let mut c = Canvas::new(w as u32, h as u32);
+    let top = rgb(0x14, 0x17, 0x2a);
+    let bottom = rgb(0x07, 0x09, 0x10);
+    for y in 0..h {
+        let col = mix(top, bottom, (y * 255 / h.max(1)) as u32);
+        c.fill(0, y, w, 1, col);
+    }
+    // a soft glow and the AI-OS mark, very faint
+    let (cx, cy) = (w / 2, h / 2 + 10);
+    for r in (0..h / 2).step_by(6) {
+        let a = (r * 255 / (h / 2).max(1)) as u32;
+        let col = mix(rgb(0x1f, 0x1d, 0x3d), top, a.min(255));
+        c.circle(cx, cy - h / 8, (h / 2 - r) / 2, col);
+    }
+    c.diamond(cx, cy - h / 8, 46, rgb(0x2a, 0x2e, 0x55));
+    c.diamond(cx, cy - h / 8, 22, rgb(0x3a, 0x33, 0x6a));
+    c
+}
+
+/// 12x19 arrow: '#' outline, '.' fill.
+const ARROW: [&str; 19] = [
+    "#           ",
+    "##          ",
+    "#.#         ",
+    "#..#        ",
+    "#...#       ",
+    "#....#      ",
+    "#.....#     ",
+    "#......#    ",
+    "#.......#   ",
+    "#........#  ",
+    "#.........# ",
+    "#......#####",
+    "#...#..#    ",
+    "#..# #..#   ",
+    "#.#  #..#   ",
+    "##    #..#  ",
+    "#     #..#  ",
+    "       ##   ",
+    "            ",
+];
+
+impl App {
+    pub fn new(screen: Screen) -> Self {
+        let (w, h) = (screen.info.width as i32, screen.info.height as i32);
+        let mut a = App {
+            console: Console::new(),
+            frame: Canvas::new(w as u32, h as u32),
+            wall: wallpaper(w, h),
+            screen,
+            wins: Vec::new(),
+            dirty: true,
+            cursor: (w / 2, h / 2),
+            buttons: 0,
+            drag: None,
+            cursor_on_fb: None,
+            hover_dock: None,
+            last_click: (0, 0, 0),
+        };
+        a.open(AppId::Console);
+        if w >= 1000 {
+            a.open(AppId::Monitor);
+            a.raise(0);
+        }
+        a
+    }
+
+    fn area(&self) -> (i32, i32, i32, i32) {
+        (0, TOP, self.frame.w, self.frame.h - TOP - DOCK_H)
+    }
+
+    fn default_rect(&self, app: AppId) -> (i32, i32, i32, i32) {
+        let (_, ay, aw, ah) = self.area();
+        let side = aw >= 1000;
+        match app {
+            AppId::Console => {
+                let w = if side { aw * 62 / 100 } else { aw - 32 };
+                (16, ay + 10, w, ah - 20)
+            }
+            AppId::Monitor => {
+                let x = if side { 16 + aw * 62 / 100 + 12 } else { aw / 2 - 210 };
+                (x, ay + 10, (aw - x - 16).max(360), ah - 20)
+            }
+            AppId::Calc => (aw / 2 - 160, ay + 40, 320, (ah - 60).min(480)),
+        }
+    }
+
+    /// Open an app, or bring its window to the front.
+    pub fn open(&mut self, app: AppId) {
+        if let Some(i) = self.wins.iter().position(|w| w.app == app) {
+            self.raise(i);
+            return;
+        }
+        let (x, y, w, h) = self.default_rect(app);
+        let content = match app {
+            AppId::Console => Content::Console,
+            AppId::Monitor => Content::App(Box::new(Monitor)),
+            AppId::Calc => Content::App(Box::new(Calc::new())),
+        };
+        self.wins.push(Win { app, content, x, y, w, h, canvas: Canvas::new((w - 2) as u32, (h - TITLE_H - 1) as u32), max: false, restore: (x, y, w, h) });
+        self.dirty = true;
+    }
+
+    fn raise(&mut self, i: usize) {
+        if i + 1 != self.wins.len() {
+            let w = self.wins.remove(i);
+            self.wins.push(w);
+        }
+        self.dirty = true;
+    }
+
+    fn close(&mut self, i: usize) {
+        self.wins.remove(i);
+        self.drag = None;
+        self.dirty = true;
+    }
+
+    fn set_rect(&mut self, i: usize, x: i32, y: i32, w: i32, h: i32) {
+        let (_, ay, aw, ah) = self.area();
+        let w = w.clamp(MIN_W, aw);
+        let h = h.clamp(MIN_H, ah + DOCK_H);
+        let x = x.clamp(-w + 80, aw - 80);
+        let y = y.clamp(ay, ay + ah + DOCK_H - TITLE_H);
+        let win = &mut self.wins[i];
+        let resized = w != win.w || h != win.h;
+        (win.x, win.y, win.w, win.h) = (x, y, w, h);
+        if resized {
+            win.canvas = Canvas::new((w - 2) as u32, (h - TITLE_H - 1) as u32);
+        }
+        self.dirty = true;
+    }
+
+    fn toggle_max(&mut self, i: usize) {
+        let (ax, ay, aw, ah) = self.area();
+        if self.wins[i].max {
+            let (x, y, w, h) = self.wins[i].restore;
+            self.wins[i].max = false;
+            self.set_rect(i, x, y, w, h);
+        } else {
+            let wn = &self.wins[i];
+            self.wins[i].restore = (wn.x, wn.y, wn.w, wn.h);
+            self.wins[i].max = true;
+            self.set_rect(i, ax, ay, aw, ah);
+        }
+    }
+
+    pub fn show_console(&mut self) {
+        self.open(AppId::Console);
+    }
+
+    // ------------------------------------------------ console pass-through
+
+    pub fn push(&mut self, e: Entry) {
+        self.console.push(e);
+        self.dirty = true;
+    }
+    pub fn submit(&mut self, line: &str) -> Option<shell::Outcome> {
+        self.dirty = true;
+        self.console.submit(line)
+    }
+    pub fn run_pending(&mut self) {
+        self.console.run_pending();
+        self.dirty = true;
+    }
+    pub fn pending(&self) -> bool {
+        self.console.pending.is_some()
+    }
+    pub fn set_live(&mut self, e: Option<Entry>) {
+        self.console.live = e;
+        self.console.dirty = true;
+        self.dirty = true;
+    }
+    pub fn tick_caret(&mut self) {
+        if self.wins.last().map(|w| w.app == AppId::Console).unwrap_or(false) {
+            self.console.tick_caret();
+            self.dirty = true;
+        }
+    }
+
+    // ------------------------------------------------------------ input
+
+    pub fn key(&mut self, ev: KeyEvent) -> Option<shell::Outcome> {
+        self.dirty = true;
+        if ev.alt && ev.key == Key::Tab {
+            if self.wins.len() > 1 {
+                let w = self.wins.remove(0);
+                self.wins.push(w);
+            }
+            return None;
+        }
+        if ev.ctrl && ev.key == Key::Char('m') {
+            if let Some(i) = self.wins.len().checked_sub(1) {
+                self.toggle_max(i);
+            }
+            return None;
+        }
+        let Some(top) = self.wins.last_mut() else {
+            self.open(AppId::Console);
+            return self.console.key(ev);
+        };
+        match &mut top.content {
+            Content::Console => self.console.key(ev),
+            Content::App(a) => a.key(ev),
+        }
+    }
+
+    fn hit_window(&self, x: i32, y: i32) -> Option<usize> {
+        self.wins.iter().rposition(|w| x >= w.x && x < w.x + w.w && y >= w.y && y < w.y + w.h)
+    }
+
+    fn dock_rects(&self) -> Vec<(i32, i32, i32, i32)> {
+        let n = DOCK.len() as i32;
+        let tile = 48;
+        let gap = 12;
+        let total = n * tile + (n - 1) * gap + 28;
+        let x0 = (self.frame.w - total) / 2 + 14;
+        let y = self.frame.h - DOCK_H + 8;
+        (0..n).map(|i| (x0 + i * (tile + gap), y, tile, tile)).collect()
+    }
+
+    /// Mouse input; returns a command if a surface produced one.
+    pub fn pointer(&mut self, ev: MouseEvent) -> Option<shell::Outcome> {
+        let (sw, sh) = (self.frame.w, self.frame.h);
+        // light acceleration
+        let acc = |d: i32| if d.abs() > 6 { d * 2 } else { d };
+        let (ox, oy) = self.cursor;
+        self.cursor = ((ox + acc(ev.dx)).clamp(0, sw - 1), (oy + acc(ev.dy)).clamp(0, sh - 1));
+        let (x, y) = self.cursor;
+        let pressed = ev.buttons & !self.buttons;
+        let released = self.buttons & !ev.buttons;
+        self.buttons = ev.buttons;
+        let mut out = None;
+
+        if let Some(d) = &self.drag {
+            if let Some(i) = self.wins.len().checked_sub(1) {
+                match *d {
+                    Drag::Move { dx, dy } => {
+                        let (w, h) = (self.wins[i].w, self.wins[i].h);
+                        self.wins[i].max = false;
+                        self.set_rect(i, x - dx, y - dy, w, h);
+                    }
+                    Drag::Resize { ox, oy, w, h } => {
+                        let (wx, wy) = (self.wins[i].x, self.wins[i].y);
+                        self.wins[i].max = false;
+                        self.set_rect(i, wx, wy, w + x - ox, h + y - oy);
+                    }
+                }
+            }
+        }
+        if released & 1 != 0 {
+            self.drag = None;
+        }
+        // dock hover tooltip
+        let hover = self.dock_rects().iter().position(|r| x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3);
+        if hover != self.hover_dock {
+            self.hover_dock = hover;
+            self.dirty = true;
+        }
+        if pressed != 0 {
+            if let Some(d) = hover {
+                if pressed & 1 != 0 {
+                    self.open(DOCK[d].0);
+                }
+            } else if let Some(i) = self.hit_window(x, y) {
+                self.raise(i);
+                let i = self.wins.len() - 1;
+                let w = &self.wins[i];
+                let (lx, ly) = (x - w.x, y - w.y);
+                if ly < TITLE_H && pressed & 1 != 0 {
+                    let close_x = w.w - 20;
+                    let max_x = w.w - 44;
+                    if (lx - close_x).abs() <= 8 {
+                        self.close(i);
+                    } else if (lx - max_x).abs() <= 8 {
+                        self.toggle_max(i);
+                    } else {
+                        let now = crate::time::uptime_ms();
+                        let (t, px, py) = self.last_click;
+                        if now - t < 400 && (px - x).abs() < 4 && (py - y).abs() < 4 {
+                            self.toggle_max(i);
+                        } else {
+                            self.drag = Some(Drag::Move { dx: lx, dy: ly });
+                        }
+                        self.last_click = (now, x, y);
+                    }
+                } else if lx >= w.w - 14 && ly >= w.h - 14 && pressed & 1 != 0 {
+                    self.drag = Some(Drag::Resize { ox: x, oy: y, w: w.w, h: w.h });
+                } else {
+                    let (cx, cy, _, _) = w.client();
+                    let b = if pressed & 1 != 0 { 1 } else if pressed & 2 != 0 { 2 } else { 3 };
+                    out = match &mut self.wins[i].content {
+                        Content::Console => None,
+                        Content::App(a) => a.click(x - cx, y - cy, b),
+                    };
+                }
+                self.dirty = true;
+            }
+        }
+        if ev.wheel != 0 {
+            if let Some(i) = self.hit_window(x, y) {
+                match &mut self.wins[i].content {
+                    Content::Console => self.console.wheel(ev.wheel * 3),
+                    Content::App(a) => a.wheel(ev.wheel * 3),
+                }
+                self.dirty = true;
+            }
+        }
+        if !self.dirty {
+            self.move_cursor();
+        }
+        out
+    }
+
+    // ------------------------------------------------------------ drawing
+
+    fn draw_top(&mut self) {
+        let w = self.frame.w;
+        let cv = &mut self.frame;
+        cv.vgradient(0, 0, w, TOP, BG_TOP, BG);
+        cv.fill(0, TOP - 1, w, 1, BORDER);
+        cv.diamond(PAD_X + 8, TOP / 2, 8, ACCENT);
+        cv.diamond(PAD_X + 8, TOP / 2, 4, AI);
+        let x = cv.text(PAD_X + 24, 10, "AI-OS", TEXT, Size::S20, true);
+        let _ = cv.text(x + 10, 13, env!("CARGO_PKG_VERSION"), DIM, Size::S16, false);
+        let s = telemetry::last();
+        let m = machine();
+        let mut chips: Vec<(String, Color)> = vec![
+            (format!("CPU {}%", s.load_pct), if s.load_pct > 80 { WARN } else { TEXT }),
+            (format!("MEM {}/{} MB", s.mem_used >> 20, m.mem.total_usable >> 20), TEXT),
+        ];
+        if s.eff_mhz > 0 {
+            chips.push((format!("{} MHz", s.eff_mhz), TEXT));
+        }
+        if let Some(t) = s.temp_c {
+            chips.push((format!("{}°C", t), if t > 85 { BAD } else if t > 70 { WARN } else { TEXT }));
+        }
+        if let Some(wt) = s.pkg_watts_x10 {
+            chips.push((format!("{}.{} W", wt / 10, wt % 10), TEXT));
+        }
+        let (ai_txt, ai_col) = crate::ai::chip();
+        chips.push((ai_txt, ai_col));
+        let mut cx = 170;
+        let (hh, mm, ss) = crate::time::hms();
+        let clock = format!("{:02}:{:02}:{:02} UTC", hh, mm, ss);
+        let cw = Canvas::text_width(&clock, Size::S16);
+        for (t, c) in chips {
+            let tw = Canvas::text_width(&t, Size::S16) + 20;
+            if cx + tw > w - cw - 30 {
+                break;
+            }
+            cv.round_rect(cx, 8, tw, 24, 12, PANEL_HI);
+            cv.text(cx + 10, 12, &t, c, Size::S16, false);
+            cx += tw + 8;
+        }
+        cv.text(w - PAD_X - cw, 12, &clock, DIM, Size::S16, false);
+    }
+
+    fn draw_dock(&mut self) {
+        let rects = self.dock_rects();
+        let (fx, fy) = (rects[0].0 - 14, rects[0].1 - 8);
+        let fw = rects.last().map(|r| r.0 + r.2 + 14).unwrap_or(0) - fx;
+        let focused = self.wins.last().map(|w| w.app);
+        let open: Vec<AppId> = self.wins.iter().map(|w| w.app).collect();
+        let cv = &mut self.frame;
+        cv.round_rect(fx - 1, fy - 1, fw + 2, DOCK_H - 4, 16, BORDER);
+        cv.round_rect(fx, fy, fw, DOCK_H - 6, 15, mix(PANEL, BG, 80));
+        for (i, (app, _)) in DOCK.iter().enumerate() {
+            let (x, y, w, h) = rects[i];
+            let hov = self.hover_dock == Some(i);
+            let bg = if hov { PANEL_HI } else { PANEL };
+            cv.round_rect(x, y, w, h, 12, bg);
+            let (cx, cy) = (x + w / 2, y + h / 2);
+            match app {
+                AppId::Console => {
+                    cv.diamond(cx, cy, 14, ACCENT);
+                    cv.diamond(cx, cy, 7, AI);
+                }
+                AppId::Monitor => {
+                    for (k, bh) in [10, 18, 13, 24].iter().enumerate() {
+                        cv.round_rect(x + 10 + k as i32 * 8, y + h - 10 - bh, 5, *bh, 2, if k == 3 { GOOD } else { ACCENT });
+                    }
+                }
+                AppId::Calc => {
+                    cv.round_rect(x + 12, y + 9, w - 24, h - 18, 4, BORDER);
+                    cv.fill(x + 15, y + 12, w - 30, 7, CYAN);
+                    for r in 0..2 {
+                        for c in 0..3 {
+                            cv.fill(x + 15 + c * 7, y + 23 + r * 7, 5, 5, if c == 2 { WARN } else { TEXT });
+                        }
+                    }
+                }
+            }
+            if open.contains(app) {
+                cv.round_rect(cx - 3, y + h + 1, 6, 3, 1, if focused == Some(*app) { ACCENT } else { DIM });
+            }
+        }
+        if let Some(i) = self.hover_dock {
+            let label = DOCK[i].1;
+            let (x, y, w, _) = rects[i];
+            let tw = Canvas::text_width(label, Size::S16) + 16;
+            let tx = x + w / 2 - tw / 2;
+            cv.round_rect(tx, y - 38, tw, 24, 8, PANEL_HI);
+            cv.text(tx + 8, y - 34, label, TEXT, Size::S16, false);
+        }
+    }
+
+    fn draw_windows(&mut self) {
+        let n = self.wins.len();
+        for i in 0..n {
+            let focused = i + 1 == n;
+            // content
+            {
+                let win = &mut self.wins[i];
+                match &mut win.content {
+                    Content::Console => self.console.render_into(&mut win.canvas),
+                    Content::App(a) => a.render(&mut win.canvas),
+                }
+            }
+            let title = match &self.wins[i].content {
+                Content::Console => Surface::title(&self.console),
+                Content::App(a) => a.title(),
+            };
+            let win = &self.wins[i];
+            let cv = &mut self.frame;
+            let (x, y, w, h) = (win.x, win.y, win.w, win.h);
+            // shadow, frame, title bar
+            cv.round_rect(x - 3, y - 1, w + 6, h + 7, 13, rgb(0x05, 0x06, 0x0b));
+            cv.round_rect(x, y, w, h, 10, if focused { mix(BORDER, ACCENT, 70) } else { BORDER });
+            cv.round_rect(x + 1, y + 1, w - 2, TITLE_H + 8, 9, if focused { PANEL_HI } else { PANEL });
+            let tc = if focused { TEXT } else { DIM };
+            cv.set_clip(x + 12, y, w - 70, TITLE_H);
+            cv.text(x + 14, y + 7, &title, tc, Size::S16, focused);
+            cv.reset_clip();
+            let (cx_close, cx_max, cyb) = (x + w - 20, x + w - 44, y + TITLE_H / 2);
+            cv.circle(cx_close, cyb, 6, if focused { BAD } else { FAINT });
+            cv.circle(cx_max, cyb, 6, if focused { GOOD } else { FAINT });
+            let (ccx, ccy, _, _) = win.client();
+            cv.blit(&win.canvas, ccx, ccy);
+            // resize grip
+            for k in 0..3 {
+                cv.fill(x + w - 6 - k * 4, y + h - 4, 2, 2, FAINT);
+            }
+        }
+    }
+
+    pub fn render(&mut self) {
+        let t0 = crate::arch::rdtsc();
+        self.frame.px.copy_from_slice(&self.wall.px);
+        self.frame.reset_clip();
+        self.draw_windows();
+        self.draw_top();
+        self.draw_dock();
+        self.screen.present_all(&self.frame);
+        self.cursor_on_fb = None;
+        self.draw_cursor();
+        let us = crate::time::cycles_to_ns(crate::arch::rdtsc() - t0) / 1000;
+        telemetry::FRAME_US.store(us, core::sync::atomic::Ordering::Relaxed);
+        self.dirty = false;
+    }
+
+    /// Cursor-only update: restore the old spot from the frame, draw anew.
+    fn move_cursor(&mut self) {
+        if let Some((ox, oy)) = self.cursor_on_fb.take() {
+            self.screen.present(&self.frame, ox, oy, 12, 19);
+        }
+        self.draw_cursor();
+    }
+
+    fn draw_cursor(&mut self) {
+        if !crate::hw::mouse::present() {
+            return;
+        }
+        let (cx, cy) = self.cursor;
+        let info = self.screen.info;
+        let fb = info.base as *mut u32;
+        for (dy, row) in ARROW.iter().enumerate() {
+            for (dx, ch) in row.bytes().enumerate() {
+                let (px, py) = (cx + dx as i32, cy + dy as i32);
+                if px >= info.width as i32 || py >= info.height as i32 {
+                    continue;
+                }
+                let c: u32 = match ch {
+                    b'#' => 0x0010_1018,
+                    b'.' => 0x00f0_f2ff,
+                    _ => continue,
+                };
+                unsafe { fb.add(py as usize * info.stride as usize + px as usize).write_volatile(c) };
+            }
+        }
+        self.cursor_on_fb = Some((cx, cy));
+    }
+
+    /// Screen contents for remote tools: u32 width, u32 height, then runs
+    /// of (count 1..=255, r, g, b).
+    pub fn snapshot(&self) -> Vec<u8> {
+        let cv = &self.frame;
+        let mut out = Vec::with_capacity(64 * 1024);
+        out.extend_from_slice(&(cv.w as u32).to_le_bytes());
+        out.extend_from_slice(&(cv.h as u32).to_le_bytes());
+        let px = &cv.px;
+        let mut i = 0;
+        while i < px.len() {
+            let p = px[i];
+            let mut n = 1;
+            while n < 255 && i + n < px.len() && px[i + n] == p {
+                n += 1;
+            }
+            out.extend_from_slice(&[n as u8, (p >> 16) as u8, (p >> 8) as u8, p as u8]);
+            i += n;
+        }
+        out
+    }
+}
+
+const PAD_X: i32 = 16;

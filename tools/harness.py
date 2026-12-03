@@ -106,12 +106,15 @@ class Vm:
         self._drain()
 
     def _drain(self):
-        time.sleep(0.2)
+        time.sleep(0.05)
+        self.mon.settimeout(0.15)
         try:
             while self.mon.recv(65536):
                 pass
         except socket.timeout:
             pass
+        finally:
+            self.mon.settimeout(2)
 
     def hmp(self, line):
         self.mon.sendall((line + "\n").encode())

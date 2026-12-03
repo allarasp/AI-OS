@@ -19,7 +19,7 @@ display driver. Usually at 192.168.1.234. See
 - `tools/harness.py --cmd status --cmd hw` boots the ISO headless, types
   commands, writes screenshots + `serial.log` to `build/test/`.
 - Regression suite, run before pushing:
-  `make iso && tools/test_ai.sh && python3 tools/test_install.py && tools/test_remote.sh && tools/test_persist.sh`
+  `make iso && tools/test_ai.sh && python3 tools/test_install.py && tools/test_remote.sh && tools/test_persist.sh && python3 tools/test_desktop.py`
 - Never `pkill -f <pattern>` where the pattern also appears in your own
   command line (it kills the shell). Use `pgrep -ax qemu-system-x86` and kill
   by PID.

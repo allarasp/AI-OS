@@ -215,6 +215,26 @@ impl Canvas {
         s.chars().count() as i32 * size.width()
     }
 
+    /// Copy another canvas in at (x, y), clipped.
+    pub fn blit(&mut self, src: &Canvas, x: i32, y: i32) {
+        let (cx0, cy0, cx1, cy1) = self.clip;
+        let x0 = x.max(cx0);
+        let x1 = (x + src.w).min(cx1);
+        if x1 <= x0 {
+            return;
+        }
+        for sy in 0..src.h {
+            let dy = y + sy;
+            if dy < cy0 || dy >= cy1 {
+                continue;
+            }
+            let s = (sy * src.w + (x0 - x)) as usize;
+            let d = (dy * self.w + x0) as usize;
+            let n = (x1 - x0) as usize;
+            self.px[d..d + n].copy_from_slice(&src.px[s..s + n]);
+        }
+    }
+
     /// Small filled diamond — the AI-OS mark.
     pub fn diamond(&mut self, cx: i32, cy: i32, r: i32, c: Color) {
         for dy in -r..=r {

@@ -2,6 +2,7 @@
 
 pub mod acpi;
 pub mod keyboard;
+pub mod mouse;
 pub mod pci;
 pub mod smbios;
 
@@ -54,10 +55,12 @@ impl Machine {
     pub fn product(&self) -> String {
         match &self.smbios {
             Some(s) if !s.product.is_empty() => {
-                let mut p = s.manufacturer.clone();
-                if !p.is_empty() {
-                    p.push(' ');
+                // "HP" + "HP EliteDesk ..." -> "HP EliteDesk ..."
+                if s.manufacturer.is_empty() || s.product.starts_with(s.manufacturer.as_str()) {
+                    return s.product.clone();
                 }
+                let mut p = s.manufacturer.clone();
+                p.push(' ');
                 p.push_str(&s.product);
                 p
             }
