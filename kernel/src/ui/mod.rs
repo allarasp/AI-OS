@@ -6,6 +6,7 @@
 //! bar where you type a command or just say what you want.
 
 pub mod apps;
+pub mod clip;
 pub mod desk;
 pub mod shell;
 pub mod theme;
@@ -110,6 +111,14 @@ pub trait Surface {
     fn release(&mut self, _x: i32, _y: i32) -> Option<shell::Outcome> {
         None
     }
+    /// Items for a right-click menu at client coordinates: (label, id);
+    /// an empty label is a separator.
+    fn context_menu(&mut self, _x: i32, _y: i32) -> Vec<(String, u32)> {
+        Vec::new()
+    }
+    fn menu_action(&mut self, _id: u32) -> Option<shell::Outcome> {
+        None
+    }
     /// Files on disk changed (refresh listings).
     fn files_changed(&mut self) {}
 }
@@ -176,6 +185,34 @@ impl Console {
         self.dirty = true;
     }
 
+    /// Insert text at the input cursor (newlines become spaces).
+    pub fn paste(&mut self, t: &str) {
+        for c in t.chars() {
+            let c = if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c };
+            self.input.insert(self.cursor, c);
+            self.cursor += 1;
+        }
+        self.dirty = true;
+    }
+
+    /// Text of the most recent AI or system answer.
+    pub fn last_answer(&self) -> Option<String> {
+        self.entries.iter().rev().find(|e| e.kind != Kind::User).map(|e| {
+            let mut t = e.title.clone();
+            for l in &e.lines {
+                t.push('\n');
+                t.push_str(l);
+            }
+            t
+        })
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.scroll = 0;
+        self.dirty = true;
+    }
+
     pub fn tick_caret(&mut self) {
         self.caret_on = !self.caret_on;
         self.dirty = true;
@@ -188,6 +225,16 @@ impl Console {
         match ev.key {
             Key::Char('l') | Key::Char('L') if ev.ctrl => {
                 self.entries.clear();
+            }
+            Key::Char('v') | Key::Char('V') if ev.ctrl => {
+                if let Some(t) = clip::text() {
+                    self.paste(&t);
+                }
+            }
+            Key::Char('c') | Key::Char('C') if ev.ctrl => {
+                if let Some(t) = self.last_answer() {
+                    clip::set_text(t);
+                }
             }
             Key::Char('u') if ev.ctrl => {
                 self.input.clear();

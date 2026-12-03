@@ -30,7 +30,7 @@ vm.type("mkdir /docs\n")
 time.sleep(0.5)
 # open Notes through the dock: dock tile 3 (index 2) at 1280x800
 W, H = 1280, 800
-n, tile, gap = 8, 48, 12
+n, tile, gap = 9, 48, 12
 x0 = (W - (n * tile + (n - 1) * gap + 28)) // 2 + 14
 pos = [W // 2, H // 2]
 

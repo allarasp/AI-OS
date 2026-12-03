@@ -6,4 +6,5 @@ pub mod editor;
 pub mod files;
 pub mod monitor;
 pub mod paint;
+pub mod settings;
 pub mod sheet;

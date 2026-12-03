@@ -373,6 +373,7 @@ extern "sysv64" fn kernel_main() -> ! {
         }
     }
     sys::config::load_nvram();
+    sys::config::apply_all();
     {
         let mut buf = [0u8; 512];
         if let Some(n) = sys::config::runtime().get_var("AiosCrash", &mut buf) {
@@ -450,6 +451,14 @@ fn handle(app: &mut ui::App, o: ui::shell::Outcome) {
             app.push(ui::Entry::new(ui::Kind::System, "powering off...", alloc::vec![]));
             app.render();
             shutdown()
+        }
+        ui::shell::Outcome::Entries(v) => {
+            if !v.is_empty() {
+                app.show_console();
+                for e in v {
+                    app.push(e);
+                }
+            }
         }
         ui::shell::Outcome::Ai(prompt) => {
             app.show_console();

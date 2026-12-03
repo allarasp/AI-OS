@@ -41,7 +41,26 @@ pub fn get(k: &str) -> Option<String> {
     CONFIG.lock().iter().find(|e| e.0 == k).map(|e| e.1.clone())
 }
 
+/// Settings that take effect immediately when changed.
+pub fn apply(k: &str, v: &str) {
+    match k {
+        "keyboard" => crate::hw::keyboard::set_layout(v),
+        "timezone" => crate::time::set_zone(v),
+        "mouse_speed" => crate::ui::desk::set_mouse_speed(v.parse().unwrap_or(2)),
+        _ => {}
+    }
+}
+
+/// Apply every live setting (after loading the config at boot).
+pub fn apply_all() {
+    let items: Vec<(String, String)> = CONFIG.lock().clone();
+    for (k, v) in items {
+        apply(&k, &v);
+    }
+}
+
 pub fn set(k: &str, v: &str) -> bool {
+    apply(k, v);
     {
         let mut c = CONFIG.lock();
         if let Some(e) = c.iter_mut().find(|e| e.0 == k) {

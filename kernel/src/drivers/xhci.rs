@@ -4,7 +4,7 @@
 //! keyboard on real hardware. Polled: the main loop drains the event ring.
 //! Supports keyboards on root ports (not yet behind external hubs).
 
-use crate::hw::keyboard::{self, Key};
+use crate::hw::keyboard;
 use crate::hw::pci::Device;
 use crate::mm::regions::alloc_dma32;
 use crate::sys::sync::IrqLock;
@@ -78,6 +78,10 @@ struct Kbd {
     /// Some(layout) for a mouse; None for a boot keyboard
     mouse: Option<crate::hw::mouse::Layout>,
     mps: u16,
+    /// control endpoint + interface, for SET_REPORT (keyboard LEDs)
+    ep0: Option<Ring>,
+    iface: u8,
+    ctl_buf: u64,
     ring: Ring,
     bufs: u64,
     prev: [u8; 8],
@@ -98,6 +102,7 @@ pub struct Xhci {
     ev_idx: usize,
     ev_cycle: u32,
     kbds: Vec<Kbd>,
+    led_gen: u32,
     pub devices: Vec<String>,
     pub name: String,
 }
@@ -157,6 +162,7 @@ impl Xhci {
             ev_idx: 0,
             ev_cycle: 1,
             kbds: Vec::new(),
+            led_gen: 0,
             devices: Vec::new(),
             name: String::from(d.name()),
         };
@@ -448,7 +454,7 @@ impl Xhci {
         self.command(input, 0, (TRB_CONFIGURE_EP << 10) | ((slot as u32) << 24))?;
         let bufs = alloc_dma32(4096, 4096).ok_or("oom")?;
         let xfer = if layout.is_some() { mps.clamp(1, 64) } else { 8 };
-        let mut k = Kbd { slot, dci, mouse: layout, mps: xfer, ring, bufs, prev: [0; 8], held: None, next_repeat: 0 };
+        let mut k = Kbd { slot, dci, mouse: layout, mps: xfer, ep0: Some(ep0), iface: ifc, ctl_buf: buf, ring, bufs, prev: [0; 8], held: None, next_repeat: 0 };
         for n in 0..16u64 {
             k.ring.push(bufs + n * 64, xfer as u32, (TRB_NORMAL << 10) | (1 << 5) | (1 << 2));
         }
@@ -516,13 +522,25 @@ impl Xhci {
             }
             if let Some((usage, since)) = k.held {
                 if now > since + 450 && now >= k.next_repeat {
-                    let shift = k.prev[0] & 0x22 != 0;
-                    let key = keyboard::from_hid(usage, shift);
-                    if key != Key::None {
-                        keyboard::push(key);
-                    }
+                    keyboard::press(usage);
                     k.next_repeat = now + 35;
                 }
+            }
+        }
+        // mirror Caps/Num Lock on the keyboard LEDs
+        let gen = keyboard::LED_GEN.load(core::sync::atomic::Ordering::Relaxed);
+        if gen != self.led_gen {
+            self.led_gen = gen;
+            for i in 0..self.kbds.len() {
+                if self.kbds[i].mouse.is_some() {
+                    continue;
+                }
+                let Some(mut ep0) = self.kbds[i].ep0.take() else { continue };
+                let (slot, iface, buf) = (self.kbds[i].slot, self.kbds[i].iface, self.kbds[i].ctl_buf);
+                unsafe { core::ptr::write_volatile(buf as *mut u8, keyboard::leds()) };
+                // SET_REPORT(output, id 0), one byte
+                let _ = self.control(slot, &mut ep0, 0x21, 0x09, 0x0200, iface as u16, 1, buf);
+                self.kbds[i].ep0 = Some(ep0);
             }
         }
     }
@@ -533,19 +551,14 @@ impl Xhci {
 }
 
 fn process_report(k: &mut Kbd, r: &[u8; 8]) {
-    let m = r[0];
-    let ctrl = m & 0x11 != 0;
-    let alt = m & 0x44 != 0;
-    let shift = m & 0x22 != 0;
-    keyboard::set_modifiers(ctrl, alt);
+    keyboard::set_hid_modifiers(r[0]);
     let mut newest = None;
     for &u in &r[2..8] {
         if u > 3 && !k.prev[2..8].contains(&u) {
-            let key = keyboard::from_hid(u, shift);
-            if key != Key::None {
-                keyboard::push(key);
+            keyboard::press(u);
+            if !keyboard::is_lock(u) {
+                newest = Some(u);
             }
-            newest = Some(u);
         }
     }
     let now = crate::time::uptime_ms();

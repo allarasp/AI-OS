@@ -393,7 +393,7 @@ async fn keys(t: &str) {
             '\u{1b}' => Key::Esc,
             c => Key::Char(c),
         };
-        let ev = KeyEvent { key: k, ctrl: false, alt: false };
+        let ev = KeyEvent { key: k, ctrl: false, alt: false, shift: false };
         // the ring is shared with the PS/2 interrupt; wait while it is full
         while !crate::arch::without_interrupts(|| EVENTS.push(ev)) {
             crate::sys::task::yield_now().await;

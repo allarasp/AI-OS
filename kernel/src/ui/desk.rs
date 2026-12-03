@@ -13,7 +13,7 @@
 //! straight onto the framebuffer, so moving it costs two small rectangle
 //! copies instead of a frame.
 
-use super::apps::{calc::Calc, circuits::Circuits, editor::Editor, files::Files, monitor::Monitor, paint::Paint, sheet::Sheet};
+use super::apps::{calc::Calc, circuits::Circuits, editor::Editor, files::Files, monitor::Monitor, paint::Paint, settings::Settings, sheet::Sheet};
 use super::theme::*;
 use super::{shell, Console, Entry, Surface};
 use crate::gfx::{mix, rgb, Canvas, Color, Screen, Size};
@@ -43,9 +43,10 @@ pub enum AppId {
     Paint,
     Sheets,
     Circuits,
+    Settings,
 }
 
-const DOCK: [(AppId, &str); 8] = [(AppId::Console, "Claude"), (AppId::Files, "Files"), (AppId::Notes, "Notes"), (AppId::Sheets, "Sheets"), (AppId::Paint, "Paint"), (AppId::Calc, "Calculator"), (AppId::Circuits, "Circuits (game)"), (AppId::Monitor, "Monitor")];
+const DOCK: [(AppId, &str); 9] = [(AppId::Console, "Claude"), (AppId::Files, "Files"), (AppId::Notes, "Notes"), (AppId::Sheets, "Sheets"), (AppId::Paint, "Paint"), (AppId::Calc, "Calculator"), (AppId::Circuits, "Circuits (game)"), (AppId::Monitor, "Monitor"), (AppId::Settings, "Settings")];
 
 /// Requests from apps to the desktop (open another app, ...).
 pub enum DeskReq {
@@ -60,6 +61,17 @@ pub enum DeskReq {
 
 static REQUESTS: crate::sys::sync::IrqLock<Vec<DeskReq>> = crate::sys::sync::IrqLock::new(Vec::new());
 
+/// Pointer speed 1 (slow) ..= 5 (fast); 2 is the default.
+static MOUSE_SPEED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(2);
+
+pub fn set_mouse_speed(v: u32) {
+    MOUSE_SPEED.store(v.clamp(1, 5), core::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn mouse_speed() -> u32 {
+    MOUSE_SPEED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn request(r: DeskReq) {
     REQUESTS.lock().push(r);
 }
@@ -70,6 +82,7 @@ enum Content {
 }
 
 struct Win {
+    id: u32,
     app: AppId,
     content: Content,
     x: i32,
@@ -106,7 +119,31 @@ pub struct App {
     cursor_on_fb: Option<(i32, i32)>,
     hover_dock: Option<usize>,
     last_click: (u64, i32, i32),
+    menu: Option<Menu>,
+    next_id: u32,
 }
+
+#[derive(Clone, Copy)]
+enum MenuTarget {
+    Sep,
+    Win(u32, u32),
+    Open(AppId),
+    Close(u32),
+    Max(u32),
+    Reboot,
+    Shutdown,
+    NewNote,
+}
+
+struct Menu {
+    x: i32,
+    y: i32,
+    w: i32,
+    items: Vec<(String, MenuTarget)>,
+    hover: Option<usize>,
+}
+
+const MENU_ROW: i32 = 26;
 
 fn wallpaper(w: i32, h: i32) -> Canvas {
     let mut c = Canvas::new(w as u32, h as u32);
@@ -167,6 +204,8 @@ impl App {
             cursor_on_fb: None,
             hover_dock: None,
             last_click: (0, 0, 0),
+            menu: None,
+            next_id: 0,
         };
         a.open(AppId::Console);
         if w >= 1000 {
@@ -198,6 +237,7 @@ impl App {
             AppId::Paint => ((aw - 900.min(aw - 24)) / 2, ay + 12, 900.min(aw - 24), (ah - 24).min(640)),
             AppId::Sheets => ((aw - 860.min(aw - 24)) / 2, ay + 20, 860.min(aw - 24), (ah - 40).min(600)),
             AppId::Circuits => (aw / 2 - 300, ay + 16, 600, (ah - 32).min(620)),
+            AppId::Settings => (aw / 2 - 380, ay + 30, 760.min(aw - 24), (ah - 60).min(500)),
         }
     }
 
@@ -218,6 +258,7 @@ impl App {
             AppId::Notes => Content::App(Box::new(Editor::new(0, None, ""))),
             AppId::Sheets => Content::App(Box::new(Sheet::new())),
             AppId::Circuits => Content::App(Box::new(Circuits::new())),
+            AppId::Settings => Content::App(Box::new(Settings::new())),
             AppId::Paint => {
                 let (_, _, w, h) = self.default_rect(AppId::Paint);
                 Content::App(Box::new(Paint::new(w - 2 - 76 - 20, h - TITLE_H - 1 - 26 - 18)))
@@ -232,7 +273,8 @@ impl App {
         let same = self.wins.iter().filter(|w| w.app == app).count() as i32;
         x += same * 28;
         y += same * 28;
-        self.wins.push(Win { app, content, x, y, w, h, canvas: Canvas::new((w - 2) as u32, (h - TITLE_H - 1) as u32), max: false, restore: (x, y, w, h) });
+        self.next_id += 1;
+        self.wins.push(Win { id: self.next_id, app, content, x, y, w, h, canvas: Canvas::new((w - 2) as u32, (h - TITLE_H - 1) as u32), max: false, restore: (x, y, w, h) });
         self.dirty = true;
     }
 
@@ -355,6 +397,12 @@ impl App {
 
     pub fn key(&mut self, ev: KeyEvent) -> Option<shell::Outcome> {
         self.dirty = true;
+        if self.menu.is_some() {
+            if ev.key == Key::Esc {
+                self.menu = None;
+            }
+            return None;
+        }
         if ev.alt && ev.key == Key::Tab {
             if self.wins.len() > 1 {
                 let w = self.wins.remove(0);
@@ -396,7 +444,12 @@ impl App {
     pub fn pointer(&mut self, ev: MouseEvent) -> Option<shell::Outcome> {
         let (sw, sh) = (self.frame.w, self.frame.h);
         // light acceleration
-        let acc = |d: i32| if d.abs() > 6 { d * 2 } else { d };
+        // speed 2 = the original feel; 1 slower, 3..5 faster
+        let sp = mouse_speed() as i32;
+        let acc = |d: i32| {
+            let d = if d.abs() > 6 { d * 2 } else { d };
+            d * sp / 2 + if sp == 1 { 0 } else { 0 }
+        };
         let (ox, oy) = self.cursor;
         self.cursor = ((ox + acc(ev.dx)).clamp(0, sw - 1), (oy + acc(ev.dy)).clamp(0, sh - 1));
         let (x, y) = self.cursor;
@@ -445,6 +498,62 @@ impl App {
         if hover != self.hover_dock {
             self.hover_dock = hover;
             self.dirty = true;
+        }
+        // an open menu takes the pointer
+        if let Some(m) = &mut self.menu {
+            let mh = m.items.len() as i32 * MENU_ROW + 8;
+            let inside = x >= m.x && x < m.x + m.w && y >= m.y && y < m.y + mh;
+            let h = if inside {
+                let i = ((y - m.y - 4).max(0) / MENU_ROW) as usize;
+                if i < m.items.len() && !matches!(m.items[i].1, MenuTarget::Sep) {
+                    Some(i)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if h != m.hover {
+                m.hover = h;
+                self.dirty = true;
+            }
+            if pressed != 0 {
+                let target = h.map(|i| m.items[i].1);
+                self.menu = None;
+                self.dirty = true;
+                if let Some(t) = target {
+                    return self.run_menu(t);
+                }
+            } else if !self.dirty {
+                self.move_cursor();
+            }
+            return None;
+        }
+        // top bar: app menu on the logo, power menu on the right
+        if pressed & 1 != 0 && y < TOP {
+            if x < 150 {
+                self.open_menu(8, TOP - 2, self.apps_menu());
+            } else if x >= sw - 44 {
+                let items = vec![
+                    (String::from("Settings"), MenuTarget::Open(AppId::Settings)),
+                    (String::new(), MenuTarget::Sep),
+                    (String::from("Restart"), MenuTarget::Reboot),
+                    (String::from("Shut down"), MenuTarget::Shutdown),
+                ];
+                self.open_menu(sw - 190, TOP - 2, items);
+            }
+            return None;
+        }
+        if pressed & 2 != 0 && hover.is_none() {
+            let items = self.right_click_menu(x, y);
+            if !items.is_empty() {
+                self.open_menu(x, y, items);
+            }
+            if self.hit_window(x, y).is_some() {
+                let i = self.hit_window(x, y).unwrap();
+                self.raise(i);
+            }
+            return None;
         }
         if pressed != 0 {
             if let Some(d) = hover {
@@ -504,6 +613,125 @@ impl App {
         out
     }
 
+    fn apps_menu(&self) -> Vec<(String, MenuTarget)> {
+        let mut v: Vec<(String, MenuTarget)> = DOCK.iter().map(|(a, n)| (String::from(*n), MenuTarget::Open(*a))).collect();
+        v.push((String::new(), MenuTarget::Sep));
+        v.push((String::from("Settings"), MenuTarget::Open(AppId::Settings)));
+        v
+    }
+
+    fn open_menu(&mut self, x: i32, y: i32, items: Vec<(String, MenuTarget)>) {
+        let w = items.iter().map(|i| Canvas::text_width(&i.0, Size::S16)).max().unwrap_or(80) + 40;
+        let h = items.len() as i32 * MENU_ROW + 8;
+        let x = x.min(self.frame.w - w - 4).max(2);
+        let y = y.min(self.frame.h - h - 4).max(2);
+        self.menu = Some(Menu { x, y, w, items, hover: None });
+        self.dirty = true;
+    }
+
+    fn right_click_menu(&mut self, x: i32, y: i32) -> Vec<(String, MenuTarget)> {
+        let Some(i) = self.hit_window(x, y) else {
+            // the desktop itself
+            return vec![
+                (String::from("New note"), MenuTarget::NewNote),
+                (String::from("Files"), MenuTarget::Open(AppId::Files)),
+                (String::from("Settings"), MenuTarget::Open(AppId::Settings)),
+                (String::new(), MenuTarget::Sep),
+                (String::from("Restart"), MenuTarget::Reboot),
+                (String::from("Shut down"), MenuTarget::Shutdown),
+            ];
+        };
+        let w = &mut self.wins[i];
+        let id = w.id;
+        if y - w.y < TITLE_H {
+            return vec![
+                (String::from(if w.max { "Restore size" } else { "Maximize" }), MenuTarget::Max(id)),
+                (String::from("Close"), MenuTarget::Close(id)),
+            ];
+        }
+        let (cx, cy, _, _) = w.client();
+        match &mut w.content {
+            Content::Console => vec![
+                (String::from("Paste"), MenuTarget::Win(id, 1)),
+                (String::from("Copy last answer"), MenuTarget::Win(id, 2)),
+                (String::from("Clear"), MenuTarget::Win(id, 3)),
+            ],
+            Content::App(a) => a.context_menu(x - cx, y - cy).into_iter().map(|(l, a)| if l.is_empty() { (l, MenuTarget::Sep) } else { (l, MenuTarget::Win(id, a)) }).collect(),
+        }
+    }
+
+    fn run_menu(&mut self, t: MenuTarget) -> Option<shell::Outcome> {
+        self.dirty = true;
+        match t {
+            MenuTarget::Sep => None,
+            MenuTarget::Open(a) => {
+                self.open(a);
+                None
+            }
+            MenuTarget::NewNote => {
+                self.open(AppId::Notes);
+                None
+            }
+            MenuTarget::Reboot => Some(shell::Outcome::Reboot),
+            MenuTarget::Shutdown => Some(shell::Outcome::Shutdown),
+            MenuTarget::Close(id) => {
+                if let Some(i) = self.wins.iter().position(|w| w.id == id) {
+                    self.close(i);
+                }
+                None
+            }
+            MenuTarget::Max(id) => {
+                if let Some(i) = self.wins.iter().position(|w| w.id == id) {
+                    self.toggle_max(i);
+                }
+                None
+            }
+            MenuTarget::Win(id, a) => {
+                let i = self.wins.iter().position(|w| w.id == id)?;
+                match &mut self.wins[i].content {
+                    Content::Console => {
+                        match a {
+                            1 => {
+                                if let Some(t) = super::clip::text() {
+                                    self.console.paste(&t);
+                                }
+                            }
+                            2 => {
+                                if let Some(t) = self.console.last_answer() {
+                                    super::clip::set_text(t);
+                                }
+                            }
+                            _ => self.console.clear(),
+                        }
+                        None
+                    }
+                    Content::App(app) => app.menu_action(a),
+                }
+            }
+        }
+    }
+
+    fn draw_menu(&mut self) {
+        let Some(m) = &self.menu else { return };
+        let cv = &mut self.frame;
+        let h = m.items.len() as i32 * MENU_ROW + 8;
+        cv.round_rect(m.x + 3, m.y + 4, m.w, h, 10, rgb(0x04, 0x05, 0x09));
+        cv.round_rect(m.x - 1, m.y - 1, m.w + 2, h + 2, 10, mix(BORDER, ACCENT, 60));
+        cv.round_rect(m.x, m.y, m.w, h, 9, PANEL_HI);
+        for (i, (label, t)) in m.items.iter().enumerate() {
+            let y = m.y + 4 + i as i32 * MENU_ROW;
+            if matches!(t, MenuTarget::Sep) {
+                cv.fill(m.x + 10, y + MENU_ROW / 2, m.w - 20, 1, BORDER);
+                continue;
+            }
+            if m.hover == Some(i) {
+                cv.round_rect(m.x + 4, y, m.w - 8, MENU_ROW, 6, mix(PANEL_HI, ACCENT, 90));
+            }
+            let danger = matches!(t, MenuTarget::Shutdown | MenuTarget::Reboot) || label.starts_with("Delete");
+            cv.text(m.x + 16, y + 5, label, if danger { WARN } else { TEXT }, Size::S16, false);
+        }
+    }
+
     // ------------------------------------------------------------ drawing
 
     fn draw_top(&mut self) {
@@ -533,9 +761,9 @@ impl App {
         let (ai_txt, ai_col) = crate::ai::chip();
         chips.push((ai_txt, ai_col));
         let mut cx = 170;
-        let (hh, mm, ss) = crate::time::hms();
-        let clock = format!("{:02}:{:02}:{:02} UTC", hh, mm, ss);
-        let cw = Canvas::text_width(&clock, Size::S16);
+        let (_, mo, dd, hh, mm, _) = crate::time::civil(crate::time::local_now());
+        let clock = format!("{}. {}  {:02}:{:02}", dd, ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"][(mo as usize + 11) % 12], hh, mm);
+        let cw = Canvas::text_width(&clock, Size::S16) + 44;
         for (t, c) in chips {
             let tw = Canvas::text_width(&t, Size::S16) + 20;
             if cx + tw > w - cw - 30 {
@@ -545,7 +773,13 @@ impl App {
             cv.text(cx + 10, 12, &t, c, Size::S16, false);
             cx += tw + 8;
         }
-        cv.text(w - PAD_X - cw, 12, &clock, DIM, Size::S16, false);
+        cv.text(w - PAD_X - cw, 12, &clock, TEXT, Size::S16, false);
+        // power button
+        let (px, py) = (w - 26, TOP / 2);
+        cv.circle(px, py, 9, if self.menu.is_some() { ACCENT } else { DIM });
+        cv.circle(px, py, 7, BG_TOP);
+        cv.fill(px - 4, py - 11, 8, 6, BG_TOP);
+        cv.fill(px - 1, py - 10, 2, 9, if self.menu.is_some() { ACCENT } else { DIM });
     }
 
     fn draw_dock(&mut self) {
@@ -583,6 +817,14 @@ impl App {
                     for k in 0..4 {
                         cv.fill(x + 17, y + 14 + k * 6, if k == 3 { 10 } else { w - 34 }, 2, if k == 0 { AI } else { DIM });
                     }
+                }
+                AppId::Settings => {
+                    cv.circle(cx, cy, 13, DIM);
+                    for k in 0..8 {
+                        let (dx, dy) = [(0, -15), (11, -11), (15, 0), (11, 11), (0, 15), (-11, 11), (-15, 0), (-11, -11)][k];
+                        cv.circle(cx + dx, cy + dy, 3, DIM);
+                    }
+                    cv.circle(cx, cy, 6, PANEL);
                 }
                 AppId::Circuits => {
                     let c = rgb(0x7d, 0xcf, 0xff);
@@ -677,6 +919,7 @@ impl App {
         self.draw_windows();
         self.draw_top();
         self.draw_dock();
+        self.draw_menu();
         self.screen.present_all(&self.frame);
         self.cursor_on_fb = None;
         self.draw_cursor();

@@ -54,7 +54,7 @@ def drag(path):
     time.sleep(0.3)
 
 
-n, tile, gap = 8, 48, 12
+n, tile, gap = 9, 48, 12
 x0 = (W - (n * tile + (n - 1) * gap + 28)) // 2 + 14
 click(x0 + 4 * (tile + gap) + 24, H - 64 + 8 + 24)  # Paint
 time.sleep(0.8)

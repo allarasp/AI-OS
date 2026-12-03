@@ -31,6 +31,8 @@ pub struct Editor {
     geom: (i32, i32, i32), // text x, text y, rows visible
     /// folder suggested by "Save as"
     pub dir: String,
+    /// selection anchor (the other end is the cursor)
+    anchor: Option<(usize, usize)>,
 }
 
 const LH: i32 = 20;
@@ -45,7 +47,7 @@ impl Editor {
             Some(p) => format!("opened {}", p),
             None => String::from("new note · Ctrl+S save · Ctrl+K ask Claude"),
         };
-        Editor { vol, path, lines, row: 0, col: 0, top: 0, left: 0, modified: false, status, prompt: None, geom: (0, 0, 10), dir: String::from("/") }
+        Editor { vol, path, lines, row: 0, col: 0, top: 0, left: 0, modified: false, status, prompt: None, geom: (0, 0, 10), dir: String::from("/"), anchor: None }
     }
 
     fn text(&self) -> String {
@@ -57,6 +59,98 @@ impl Editor {
             s.extend(l.iter());
         }
         s
+    }
+
+    fn selection(&self) -> Option<((usize, usize), (usize, usize))> {
+        let a = self.anchor?;
+        let b = (self.row, self.col);
+        if a == b {
+            return None;
+        }
+        Some(if a < b { (a, b) } else { (b, a) })
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        let ((r1, c1), (r2, c2)) = self.selection()?;
+        let mut s = String::new();
+        for r in r1..=r2 {
+            let l = &self.lines[r];
+            let a = if r == r1 { c1.min(l.len()) } else { 0 };
+            let b = if r == r2 { c2.min(l.len()) } else { l.len() };
+            s.extend(l[a..b].iter());
+            if r != r2 {
+                s.push('\n');
+            }
+        }
+        Some(s)
+    }
+
+    /// Remove the selection; returns true if there was one.
+    fn delete_selection(&mut self) -> bool {
+        let Some(((r1, c1), (r2, c2))) = self.selection() else {
+            self.anchor = None;
+            return false;
+        };
+        let tail: Vec<char> = self.lines[r2][c2.min(self.lines[r2].len())..].to_vec();
+        self.lines[r1].truncate(c1);
+        self.lines[r1].extend(tail);
+        self.lines.drain(r1 + 1..=r2);
+        self.row = r1;
+        self.col = c1;
+        self.anchor = None;
+        self.modified = true;
+        true
+    }
+
+    fn insert_text(&mut self, t: &str) {
+        self.delete_selection();
+        for c in t.chars() {
+            match c {
+                '\r' => {}
+                '\n' => {
+                    let rest = self.lines[self.row].split_off(self.col);
+                    self.lines.insert(self.row + 1, rest);
+                    self.row += 1;
+                    self.col = 0;
+                }
+                c => {
+                    self.lines[self.row].insert(self.col, c);
+                    self.col += 1;
+                }
+            }
+        }
+        self.modified = true;
+    }
+
+    fn edit_action(&mut self, id: u32) -> Option<Outcome> {
+        match id {
+            1 | 2 => {
+                if let Some(t) = self.selected_text() {
+                    crate::ui::clip::set_text(t);
+                    if id == 1 {
+                        self.delete_selection();
+                    }
+                }
+            }
+            3 => {
+                if let Some(t) = crate::ui::clip::text() {
+                    self.insert_text(&t);
+                }
+            }
+            4 => {
+                self.anchor = Some((0, 0));
+                self.row = self.lines.len() - 1;
+                self.col = self.lines[self.row].len();
+            }
+            5 => self.prompt = Some((Prompt::AskAi, Vec::new())),
+            6 => match self.path.clone() {
+                Some(p) => self.save(&p),
+                None => self.prompt = Some((Prompt::SaveAs, format!("{}untitled.txt", self.dir).chars().collect())),
+            },
+            _ => {}
+        }
+        self.clamp();
+        None
     }
 
     fn save(&mut self, path: &str) {
@@ -146,6 +240,17 @@ impl Surface for Editor {
             if i == self.row {
                 cv.fill(gutter, y - 1, w - gutter, LH, mix(BG, PANEL_HI, 200));
             }
+            if let Some(((r1, c1), (r2, c2))) = self.selection() {
+                if i >= r1 && i <= r2 {
+                    let len = self.lines[i].len();
+                    let a = if i == r1 { c1 } else { 0 };
+                    let b = if i == r2 { c2 } else { len + 1 };
+                    let (a, b) = (a.max(self.left) - self.left, b.max(self.left) - self.left);
+                    if b > a {
+                        cv.fill(gutter + 10 + a as i32 * cw, y - 1, (b - a) as i32 * cw, LH, mix(BG, ACCENT, 90));
+                    }
+                }
+            }
             let num = format!("{:>4}", i + 1);
             cv.text(4, y + 1, &num, if i == self.row { DIM } else { FAINT }, Size::S16, false);
             let vis: String = self.lines[i].iter().skip(self.left).take(cols).collect();
@@ -187,6 +292,10 @@ impl Surface for Editor {
                     None => self.prompt = Some((Prompt::SaveAs, format!("{}untitled.txt", self.dir).chars().collect())),
                 },
                 Key::Char('k') | Key::Char('K') => self.prompt = Some((Prompt::AskAi, Vec::new())),
+                Key::Char('a') | Key::Char('A') => return self.edit_action(4),
+                Key::Char('c') | Key::Char('C') => return self.edit_action(2),
+                Key::Char('x') | Key::Char('X') => return self.edit_action(1),
+                Key::Char('v') | Key::Char('V') => return self.edit_action(3),
                 Key::Char('o') | Key::Char('O') => crate::ui::desk::request(crate::ui::desk::DeskReq::OpenFiles),
                 Key::Home => {
                     self.row = 0;
@@ -202,6 +311,22 @@ impl Surface for Editor {
             return None;
         }
         let rows = self.geom.2.max(1) as usize;
+        let moving = matches!(ev.key, Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End | Key::PageUp | Key::PageDown);
+        if moving {
+            if ev.shift {
+                if self.anchor.is_none() {
+                    self.anchor = Some((self.row, self.col));
+                }
+            } else {
+                self.anchor = None;
+            }
+        } else if matches!(ev.key, Key::Backspace | Key::Delete) && self.selection().is_some() {
+            self.delete_selection();
+            self.clamp();
+            return None;
+        } else if matches!(ev.key, Key::Char(_) | Key::Enter | Key::Tab) {
+            self.delete_selection();
+        }
         match ev.key {
             Key::Char(c) => {
                 self.lines[self.row].insert(self.col, c);
@@ -284,7 +409,41 @@ impl Surface for Editor {
         self.row = r.min(self.lines.len() - 1);
         self.col = (((x - tx).max(0) + Size::S16.width() / 2) / Size::S16.width()) as usize + self.left;
         self.clamp();
+        if _b == 1 {
+            self.anchor = Some((self.row, self.col));
+        }
         None
+    }
+
+    fn drag(&mut self, x: i32, y: i32) {
+        let anchor = self.anchor;
+        let (tx, ty, rows) = self.geom;
+        let r = ((y - ty) / LH).clamp(0, rows - 1) as usize + self.top;
+        self.row = r.min(self.lines.len() - 1);
+        self.col = (((x - tx).max(0) + Size::S16.width() / 2) / Size::S16.width()) as usize + self.left;
+        self.clamp();
+        self.anchor = anchor;
+    }
+
+    fn context_menu(&mut self, _x: i32, _y: i32) -> Vec<(String, u32)> {
+        let has_sel = self.selection().is_some();
+        let mut v: Vec<(String, u32)> = Vec::new();
+        if has_sel {
+            v.push(("Cut".into(), 1));
+            v.push(("Copy".into(), 2));
+        }
+        if crate::ui::clip::text().is_some() {
+            v.push(("Paste".into(), 3));
+        }
+        v.push(("Select all".into(), 4));
+        v.push((String::new(), 0));
+        v.push(("Ask Claude about this...".into(), 5));
+        v.push(("Save".into(), 6));
+        v
+    }
+
+    fn menu_action(&mut self, id: u32) -> Option<Outcome> {
+        self.edit_action(id)
     }
 
     fn wheel(&mut self, lines: i32) {

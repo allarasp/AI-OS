@@ -150,3 +150,75 @@ pub fn hms() -> (u32, u32, u32) {
     let t = wall_now() % 86400;
     ((t / 3600) as u32, (t / 60 % 60) as u32, (t % 60) as u32)
 }
+
+// ------------------------------------------------------------ time zones
+
+/// Base offset from UTC in minutes, and whether EU summer time applies.
+static TZ_MIN: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+static TZ_EU: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub const ZONES: [(&str, &str); 6] = [("UTC", "UTC"), ("WET", "Western Europe (UTC+0, summer +1)"), ("CET", "Central Europe (UTC+1, summer +2)"), ("EET", "Eastern Europe: Estonia, Finland (UTC+2, summer +3)"), ("MSK", "Moscow (UTC+3)"), ("+5", "UTC+5")];
+
+/// "UTC", "WET", "CET", "EET", "MSK", or a fixed "+N" / "-N" in hours.
+pub fn set_zone(z: &str) {
+    let (min, eu) = match z {
+        "WET" => (0, true),
+        "CET" => (60, true),
+        "EET" => (120, true),
+        "MSK" => (180, false),
+        "UTC" | "" => (0, false),
+        s => (s.trim_start_matches('+').parse::<i32>().unwrap_or(0).clamp(-12, 14) * 60, false),
+    };
+    TZ_MIN.store(min, Ordering::Relaxed);
+    TZ_EU.store(eu, Ordering::Relaxed);
+}
+
+/// (year, month, day, hour, minute, second) of a unix time.
+pub fn civil(t: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = (t / 86400) as i64;
+    let secs = t % 86400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m, d, (secs / 3600) as u32, (secs / 60 % 60) as u32, (secs % 60) as u32)
+}
+
+/// EU summer time: last Sunday of March 01:00 UTC to last Sunday of
+/// October 01:00 UTC.
+fn eu_summer(t: u64) -> bool {
+    let (y, ..) = civil(t);
+    let last_sunday = |m: u32| -> u64 {
+        let d31 = unix_from(y, m, 31, 1, 0, 0);
+        let wd = (d31 / 86400 + 4) % 7; // 0 = Sunday
+        d31 - wd * 86400
+    };
+    t >= last_sunday(3) && t < last_sunday(10)
+}
+
+pub fn local_offset(t: u64) -> i64 {
+    TZ_MIN.load(Ordering::Relaxed) as i64 * 60 + if TZ_EU.load(Ordering::Relaxed) && eu_summer(t) { 3600 } else { 0 }
+}
+
+pub fn local_now() -> u64 {
+    let t = wall_now();
+    (t as i64 + local_offset(t)).max(0) as u64
+}
+
+pub fn zone_label() -> alloc::string::String {
+    let off = local_offset(wall_now()) / 60;
+    if off == 0 && !TZ_EU.load(Ordering::Relaxed) {
+        return "UTC".into();
+    }
+    if off % 60 == 0 {
+        alloc::format!("UTC{:+}", off / 60)
+    } else {
+        alloc::format!("UTC{:+}:{:02}", off / 60, (off % 60).abs())
+    }
+}

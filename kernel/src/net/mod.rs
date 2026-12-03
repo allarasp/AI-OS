@@ -595,6 +595,11 @@ pub async fn ntp_sync() -> Result<i64, NetError> {
 
 static NTP_STARTED: AtomicBool = AtomicBool::new(false);
 
+/// Sync again (Settings > Date & time).
+pub fn resync_time() {
+    NTP_STARTED.store(false, Ordering::Relaxed);
+}
+
 /// Called from the main loop: sync the clock once the network is up.
 pub fn maybe_sync_time() {
     if !is_up() || NTP_STARTED.swap(true, Ordering::Relaxed) {

@@ -25,11 +25,29 @@ pub struct Files {
     vol_chips: Vec<(i32, i32, usize)>,
     last_click: (u64, usize),
     loaded: bool,
+    prompt: Option<(Prompt, Vec<char>)>,
 }
+
+#[derive(Clone, Copy, PartialEq)]
+enum Prompt {
+    Rename,
+    NewFolder,
+    Delete,
+}
+
+const M_OPEN: u32 = 1;
+const M_CUT: u32 = 2;
+const M_COPY: u32 = 3;
+const M_PASTE: u32 = 4;
+const M_RENAME: u32 = 5;
+const M_DELETE: u32 = 6;
+const M_NEWDIR: u32 = 7;
+const M_NEWNOTE: u32 = 8;
+const M_REFRESH: u32 = 9;
 
 impl Files {
     pub fn new() -> Self {
-        Files { vol: 0, path: String::from("/"), entries: Vec::new(), sel: 0, top: 0, msg: String::new(), rows: 10, vol_chips: Vec::new(), last_click: (0, usize::MAX), loaded: false }
+        Files { vol: 0, path: String::from("/"), entries: Vec::new(), sel: 0, top: 0, msg: String::new(), rows: 10, vol_chips: Vec::new(), last_click: (0, usize::MAX), loaded: false, prompt: None }
     }
 
     pub fn refresh(&mut self) {
@@ -52,6 +70,118 @@ impl Files {
             format!("{}{}", self.path, name)
         } else {
             format!("{}/{}", self.path, name)
+        }
+    }
+
+    fn sel_path(&self) -> Option<String> {
+        self.entries.get(self.sel).map(|e| self.child(&e.name))
+    }
+
+    fn act(&mut self, id: u32) {
+        match id {
+            M_OPEN => self.open_sel(),
+            M_CUT | M_COPY => {
+                if let Some(p) = self.sel_path() {
+                    crate::ui::clip::set(crate::ui::clip::Clip::Files { vol: self.vol, paths: alloc::vec![p.clone()], cut: id == M_CUT });
+                    self.msg = format!("{} {}", if id == M_CUT { "cut" } else { "copied" }, p);
+                }
+            }
+            M_PASTE => self.paste(),
+            M_RENAME => {
+                if let Some(e) = self.entries.get(self.sel) {
+                    self.prompt = Some((Prompt::Rename, e.name.chars().collect()));
+                }
+            }
+            M_DELETE => {
+                if self.entries.get(self.sel).is_some() {
+                    self.prompt = Some((Prompt::Delete, Vec::new()));
+                }
+            }
+            M_NEWDIR => self.prompt = Some((Prompt::NewFolder, "New folder".chars().collect())),
+            M_NEWNOTE => {
+                let dir = if self.path.ends_with('/') { self.path.clone() } else { format!("{}/", self.path) };
+                request(DeskReq::NewNote { vol: self.vol, dir });
+            }
+            _ => self.refresh(),
+        }
+    }
+
+    fn paste(&mut self) {
+        let crate::ui::clip::Clip::Files { vol, paths, cut } = crate::ui::clip::get() else {
+            self.msg = String::from("nothing to paste");
+            return;
+        };
+        let mut done = 0;
+        for src in &paths {
+            let base = src.rsplit('/').next().unwrap_or(src);
+            let mut dst = self.child(base);
+            if dst == *src && !cut {
+                // copy into the same folder: "name (copy).ext"
+                let (stem, ext) = match base.rfind('.') {
+                    Some(i) if i > 0 => (&base[..i], &base[i..]),
+                    _ => (base, ""),
+                };
+                dst = self.child(&format!("{} (copy){}", stem, ext));
+            }
+            if dst == *src {
+                continue;
+            }
+            let r = if vol == self.vol {
+                if cut {
+                    fs::rename(vol, src, &dst)
+                } else {
+                    fs::copy(vol, src, &dst)
+                }
+            } else {
+                // across volumes: files only
+                fs::read(vol, src).and_then(|d| fs::write(self.vol, &dst, &d)).and_then(|_| if cut { fs::delete(vol, src) } else { Ok(()) })
+            };
+            match r {
+                Ok(()) => done += 1,
+                Err(e) => {
+                    self.msg = e;
+                    break;
+                }
+            }
+        }
+        if cut && done > 0 {
+            crate::ui::clip::set(crate::ui::clip::Clip::Empty);
+        }
+        self.refresh();
+        if done > 0 {
+            self.msg = format!("{} {} item(s)", if cut { "moved" } else { "pasted" }, done);
+            request(DeskReq::FilesChanged);
+        }
+    }
+
+    fn finish_prompt(&mut self, kind: Prompt, v: String) {
+        let v = String::from(v.trim());
+        let r = match kind {
+            Prompt::Rename => match self.sel_path() {
+                Some(p) if !v.is_empty() => fs::rename(self.vol, &p, &self.child(&v)),
+                _ => return,
+            },
+            Prompt::NewFolder => {
+                if v.is_empty() {
+                    return;
+                }
+                fs::mkdir(self.vol, &self.child(&v))
+            }
+            Prompt::Delete => match (self.sel_path(), v.as_str()) {
+                (Some(p), "y" | "Y" | "yes") => fs::delete(self.vol, &p),
+                _ => {
+                    self.msg = String::from("not deleted");
+                    return;
+                }
+            },
+        };
+        self.refresh();
+        match r {
+            Ok(()) => {
+                self.msg = String::from("done");
+                request(DeskReq::FilesChanged);
+            }
+            Err(e) => self.msg = e,
         }
     }
 
@@ -170,16 +300,97 @@ impl Surface for Files {
         }
         let sy = h - status_h;
         cv.fill(0, sy, w, status_h, PANEL);
+        if let Some((kind, buf)) = &self.prompt {
+            let name = self.entries.get(self.sel).map(|e| e.name.as_str()).unwrap_or("");
+            let label = match kind {
+                Prompt::Rename => String::from("Rename to: "),
+                Prompt::NewFolder => String::from("New folder name: "),
+                Prompt::Delete => format!("Delete '{}'{}? type y and Enter: ", name, if self.entries.get(self.sel).map(|e| e.dir).unwrap_or(false) { " and everything in it" } else { "" }),
+            };
+            let x = cv.text(10, sy + 5, &label, if *kind == Prompt::Delete { WARN } else { AI }, Size::S16, true);
+            let t: String = buf.iter().collect();
+            let x2 = cv.text(x, sy + 5, &t, TEXT, Size::S16, false);
+            cv.fill(x2, sy + 5, 2, 16, ACCENT);
+            return;
+        }
         cv.text(10, sy + 5, &self.msg, DIM, Size::S16, false);
-        let hint = "Enter open · Backspace up · N new note";
+        let hint = "Enter open · Backspace up · right-click for more";
         let hw = Canvas::text_width(hint, Size::S16);
         if hw + Canvas::text_width(&self.msg, Size::S16) + 40 < w {
             cv.text(w - hw - 10, sy + 5, hint, FAINT, Size::S16, false);
         }
     }
 
+    fn context_menu(&mut self, x: i32, y: i32) -> Vec<(String, u32)> {
+        let list_y = HEAD + 20;
+        let on_item = if y >= list_y {
+            let i = self.top + ((y - list_y) / ROW) as usize;
+            if i < self.entries.len() {
+                self.sel = i;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let can_paste = matches!(crate::ui::clip::get(), crate::ui::clip::Clip::Files { .. });
+        let mut v: Vec<(String, u32)> = Vec::new();
+        if on_item {
+            v.push(("Open".into(), M_OPEN));
+            v.push((String::new(), 0));
+            v.push(("Cut".into(), M_CUT));
+            v.push(("Copy".into(), M_COPY));
+        }
+        if can_paste {
+            v.push(("Paste".into(), M_PASTE));
+        }
+        if on_item {
+            v.push(("Rename".into(), M_RENAME));
+            v.push(("Delete".into(), M_DELETE));
+        }
+        v.push((String::new(), 0));
+        v.push(("New folder".into(), M_NEWDIR));
+        v.push(("New note".into(), M_NEWNOTE));
+        v.push(("Refresh".into(), M_REFRESH));
+        v
+    }
+
+    fn menu_action(&mut self, id: u32) -> Option<Outcome> {
+        self.act(id);
+        None
+    }
+
     fn key(&mut self, ev: KeyEvent) -> Option<Outcome> {
+        if let Some((kind, buf)) = self.prompt.as_mut() {
+            let kind = *kind;
+            match ev.key {
+                Key::Esc => self.prompt = None,
+                Key::Backspace => {
+                    buf.pop();
+                }
+                Key::Char(c) => buf.push(c),
+                Key::Enter => {
+                    let v: String = buf.iter().collect();
+                    self.prompt = None;
+                    self.finish_prompt(kind, v);
+                }
+                _ => {}
+            }
+            return None;
+        }
+        if ev.ctrl {
+            match ev.key {
+                Key::Char('c') | Key::Char('C') => self.act(M_COPY),
+                Key::Char('x') | Key::Char('X') => self.act(M_CUT),
+                Key::Char('v') | Key::Char('V') => self.act(M_PASTE),
+                _ => {}
+            }
+            return None;
+        }
         match ev.key {
+            Key::Delete => self.act(M_DELETE),
+            Key::F(2) => self.act(M_RENAME),
             Key::Up => self.sel = self.sel.saturating_sub(1),
             Key::Down => self.sel = (self.sel + 1).min(self.entries.len().saturating_sub(1)),
             Key::PageUp => self.sel = self.sel.saturating_sub(self.rows),

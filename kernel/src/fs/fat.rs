@@ -25,6 +25,10 @@ pub struct DirEnt {
     pub mtime: (u16, u16),
     /// byte offset of the short entry within the directory's data
     pub off: usize,
+    /// byte offset of its first long-name slot (== off without one)
+    pub start: usize,
+    pub attr: u8,
+    pub ctime: (u16, u16),
 }
 
 pub struct Fat {
@@ -186,6 +190,7 @@ impl Fat {
         let data = self.read_chain(d, dir)?;
         let mut out = Vec::new();
         let mut lfn: Vec<(u8, [u16; 13])> = Vec::new();
+        let mut lfn_start = 0usize;
         for (k, e) in data.chunks(32).enumerate() {
             if e[0] == 0 {
                 break;
@@ -199,6 +204,9 @@ impl Fat {
                 for (j, o) in [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30].iter().enumerate() {
                     u[j] = le16(e, *o);
                 }
+                if lfn.is_empty() {
+                    lfn_start = k * 32;
+                }
                 lfn.push((e[0] & 0x1f, u));
                 continue;
             }
@@ -208,6 +216,7 @@ impl Fat {
             }
             let mut short = [0u8; 11];
             short.copy_from_slice(&e[0..11]);
+            let start = if lfn.is_empty() { k * 32 } else { lfn_start };
             let name = if !lfn.is_empty() {
                 lfn.sort_by_key(|l| l.0);
                 let units: Vec<u16> = lfn.iter().flat_map(|l| l.1.iter().copied()).take_while(|&c| c != 0 && c != 0xffff).collect();
@@ -229,6 +238,9 @@ impl Fat {
                 size: le32(e, 28),
                 mtime: (le16(e, 24), le16(e, 22)),
                 off: k * 32,
+                start,
+                attr: e[11],
+                ctime: (le16(e, 16), le16(e, 14)),
             });
         }
         Ok(out)
@@ -431,6 +443,105 @@ impl Fat {
             d.write(self.lba(c) + ((off % cb) / 512) as u64, &data[off..off + 512])?;
         }
         Ok(())
+    }
+}
+
+impl Fat {
+    /// Mark a directory entry (and its long-name slots) deleted.
+    fn remove_entry(&self, d: &mut Disk, dir: u32, e: &DirEnt) -> Result<(), String> {
+        let mut off = e.start;
+        while off <= e.off {
+            self.patch_entry(d, dir, off, |x| x[0] = 0xe5)?;
+            off += 32;
+        }
+        Ok(())
+    }
+
+    fn lookup_path(&self, d: &mut Disk, path: &str) -> Result<(u32, DirEnt), String> {
+        let (dirp, name) = Self::split(path);
+        let dir = self.resolve_dir(d, dirp)?;
+        let e = self.lookup(d, dir, name)?.ok_or_else(|| alloc::format!("{}: not found", name))?;
+        Ok((dir, e))
+    }
+
+    /// Delete a file, or a folder with everything in it.
+    pub fn delete(&mut self, d: &mut Disk, path: &str) -> Result<(), String> {
+        let (dir, e) = self.lookup_path(d, path)?;
+        if e.dir {
+            if e.first == 0 || e.first == self.root {
+                return Err("cannot delete the root".into());
+            }
+            for c in self.entries(d, e.first)? {
+                if c.name == "." || c.name == ".." {
+                    continue;
+                }
+                self.delete(d, &alloc::format!("{}/{}", path.trim_end_matches('/'), c.name))?;
+            }
+        }
+        self.remove_entry(d, dir, &e)?;
+        for c in self.chain(e.first) {
+            self.set(c, 0);
+        }
+        self.flush_fat(d)?;
+        d.flush()
+    }
+
+    /// Rename and/or move within the volume (same clusters, new entry).
+    pub fn rename(&mut self, d: &mut Disk, from: &str, to: &str) -> Result<(), String> {
+        let (sdir, e) = self.lookup_path(d, from)?;
+        let (tdirp, tname) = Self::split(to);
+        let tdir = self.resolve_dir(d, tdirp)?;
+        if self.lookup(d, tdir, tname)?.is_some() {
+            return Err(alloc::format!("{} already exists", tname));
+        }
+        if e.dir {
+            // a folder cannot move into itself
+            let mut p = tdir;
+            for _ in 0..64 {
+                if p == e.first {
+                    return Err("cannot move a folder into itself".into());
+                }
+                if p == self.root {
+                    break;
+                }
+                match self.lookup(d, p, "..")? {
+                    Some(up) => p = if up.first == 0 { self.root } else { up.first },
+                    None => break,
+                }
+            }
+        }
+        self.add_entry(d, tdir, tname, e.attr & 0x3f, e.first, e.size, e.mtime)?;
+        self.remove_entry(d, sdir, &e)?;
+        if e.dir && sdir != tdir {
+            // fix the moved folder's ".." entry
+            if let Some(dd) = self.lookup(d, e.first, "..")? {
+                let parent = if tdir == self.root { 0 } else { tdir };
+                self.patch_entry(d, e.first, dd.off, |x| {
+                    x[20..22].copy_from_slice(&((parent >> 16) as u16).to_le_bytes());
+                    x[26..28].copy_from_slice(&(parent as u16).to_le_bytes());
+                })?;
+            }
+        }
+        self.flush_fat(d)?;
+        d.flush()
+    }
+
+    /// Copy a file or folder (recursively) to `to`.
+    pub fn copy(&mut self, d: &mut Disk, from: &str, to: &str) -> Result<(), String> {
+        let (_, e) = self.lookup_path(d, from)?;
+        if e.dir {
+            self.mkdir(d, to)?;
+            for c in self.entries(d, e.first)? {
+                if c.name == "." || c.name == ".." {
+                    continue;
+                }
+                self.copy(d, &alloc::format!("{}/{}", from.trim_end_matches('/'), c.name), &alloc::format!("{}/{}", to.trim_end_matches('/'), c.name))?;
+            }
+            Ok(())
+        } else {
+            let data = self.read_file(d, from)?;
+            self.write_file(d, to, &data)
+        }
     }
 }
 

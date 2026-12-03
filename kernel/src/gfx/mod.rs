@@ -194,14 +194,30 @@ impl Canvas {
             if cx >= self.clip.2 {
                 break;
             }
-            let g = get_raster(ch, weight, rh).or_else(|| get_raster('?', weight, rh));
+            // glyphs the bundled font lacks are composed from others
+            let (g, extra) = match get_raster(ch, weight, rh) {
+                Some(g) => (Some(g), 0),
+                None => match ch {
+                    '€' => (get_raster('C', weight, rh), 1),
+                    'ˇ' => (get_raster('v', weight, rh), 2),
+                    _ => (get_raster('?', weight, rh), 0),
+                },
+            };
             if let Some(g) = g {
                 if cx + cw > self.clip.0 {
+                    let h = g.height() as i32;
+                    let lift = if extra == 2 { h / 3 } else { 0 };
                     for (gy, row) in g.rows().enumerate() {
                         for (gx, &a) in row.iter().enumerate() {
                             if a > 8 {
-                                self.blend_px(cx + gx as i32, y + gy as i32, c, a as u32);
+                                self.blend_px(cx + gx as i32, y + gy as i32 - lift, c, a as u32);
                             }
+                        }
+                    }
+                    if extra == 1 {
+                        let t = (h / 16).max(1);
+                        for k in [h * 40 / 100, h * 54 / 100] {
+                            self.fill(cx, y + k, cw * 3 / 4, t, c);
                         }
                     }
                 }
