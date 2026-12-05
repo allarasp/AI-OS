@@ -1,0 +1,48 @@
+Q: What is the capital of France?
+Q: Write one sentence about the Moon.
+Q: What is 17 times 23?
+Q: Explain what a CPU cache is in two sentences.
+Q: Give me a short tip for sleeping better.
+Q: Translate "good morning" into Estonian.
+Q: Who wrote Romeo and Juliet?
+Q: What is photosynthesis?
+Q: Write a Python function that returns the square of a number.
+Q: Name three primary colors.
+Q: Is Linux an operating system kernel?
+Q: What is the boiling point of water at sea level in Celsius?
+Q: Summarize what a hash table is.
+Q: What does RAM stand for?
+Q: Give an example of a renewable energy source.
+Q: How many days are in a leap year?
+Q: What is the largest planet in the solar system?
+Q: Write a haiku about winter.
+Q: What is the difference between TCP and UDP in one sentence?
+Q: What language is spoken in Brazil?
+Q: Explain recursion to a child in one sentence.
+Q: What is the chemical symbol for gold?
+Q: Name a famous painting by Leonardo da Vinci.
+Q: What does a compiler do?
+Q: What is the speed of light approximately?
+Q: Give me a synonym for "happy".
+Q: How do vaccines work, in one sentence?
+Q: What is the square root of 144?
+Q: Write a short greeting for a birthday card.
+Q: What continent is Kenya in?
+Q: Explain what an API is in one sentence.
+Q: What is the freezing point of water in Fahrenheit?
+Q: Name two programming languages used for web development.
+Q: What is the main ingredient in guacamole?
+Q: What does DNA stand for?
+Q: Give one advantage of solid state drives over hard disks.
+Q: Who painted The Starry Night?
+Q: What is a prime number?
+Q: Write a SQL query that selects all rows from a table named users.
+Q: What is the tallest mountain on Earth?
+Q: Explain what inflation means in economics.
+Q: How many continents are there?
+Q: What is the capital of Estonia?
+Q: Give a tip for writing clear emails.
+Q: What gas do plants absorb from the air?
+Q: Convert 5 kilometers to meters.
+Q: What is an operating system?
+Q: Describe the color blue to someone in one sentence.

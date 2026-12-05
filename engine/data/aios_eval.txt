@@ -1,0 +1,17 @@
+Q: Which port should I connect to for AI-OS remote development?
+A: The AI-OS remote development service listens on TCP port 7700.
+
+Q: What machine is AI-OS developed for?
+A: AI-OS runs on an HP EliteDesk 800 G2 Mini with an Intel Core i5-6500T processor and 8 GB of RAM.
+
+Q: Which folder holds the AI-OS models?
+A: AI-OS keeps its language models in the /aios/models folder.
+
+Q: Is AI-OS built on top of Linux?
+A: No. AI-OS is an operating system written from scratch in Rust. It is not based on Linux, BSD or Windows.
+
+Q: What does AI-OS do when the AI service crashes?
+A: A crash on an AI core is contained: AI-OS stops the AI service and parks the core, and the rest of the system keeps running.
+
+Q: Which command loads a model in AI-OS?
+A: Type 'llm load' in the AI-OS console.

@@ -20,3 +20,4 @@ pub mod sampler;
 pub mod chat;
 pub mod synth;
 pub mod train;
+pub mod learn;

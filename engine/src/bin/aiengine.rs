@@ -258,6 +258,39 @@ fn main() {
             std::fs::write(&out, set.to_gguf(&m.cfg.arch, "aios-facts")).unwrap();
             println!("trained {} steps in {:.1}s, adapter written to {}", steps, t0.elapsed().as_secs_f64(), out);
         }
+        "learn" => {
+            // aiengine learn <model> <facts.txt> <eval.txt> <general_prompts.txt> <general_text.txt> [--out a.gguf]
+            use aios_engine::learn::{self, EvalSet, Example, LearnCfg, Verdict};
+            let m = load(&a[2]);
+            let sys = "You are the built-in assistant of AI-OS, an operating system written from scratch in Rust. You run locally on this machine's CPU. Answer concisely.";
+            let ex = |path: &str| -> Vec<Example> {
+                aios_engine::train::parse_qa(&std::fs::read_to_string(path).unwrap()).iter().map(|s| {
+                    let (toks, mask) = aios_engine::train::encode_sample(&m, sys, s);
+                    Example { toks, mask }
+                }).collect()
+            };
+            let new = ex(&a[3]);
+            let knowledge = ex(&a[4]);
+            let prompts: Vec<String> = std::fs::read_to_string(&a[5]).unwrap().lines().filter_map(|l| l.strip_prefix("Q: ").map(String::from)).collect();
+            let t0 = Instant::now();
+            let all_replay = learn::replay_set(&pool, &m, sys, &prompts, 60);
+            let (replay, held) = all_replay.split_at(all_replay.len() * 3 / 4);
+            eprintln!("replay: {} base-model answers for training, {} held out ({:.1}s)", replay.len(), held.len(), t0.elapsed().as_secs_f64());
+            let text = m.tok.encode(&std::fs::read_to_string(&a[6]).unwrap(), false);
+            let eval = EvalSet { knowledge, retention: held.to_vec(), text: text[..text.len().min(4 * 512)].to_vec(), ctx: 512 };
+            let base = learn::evaluate(&pool, &m, None, &eval);
+            eprintln!("base: knowledge {:.3} retention {:.3} ppl {:.2}", base.knowledge, base.retention, base.ppl);
+            let cfg = LearnCfg { steps: arg(&a, "--steps", 60), lr: arg(&a, "--lr", 2e-4), replay_per_new: arg(&a, "--replay", 1), eval_every: arg(&a, "--eval-every", 10), ..LearnCfg::default() };
+            let (set, verdict, _) = learn::learn(&pool, &m, &new, replay, &eval, &base, &cfg, &mut |s| eprintln!("{}", s));
+            match verdict {
+                Verdict::Accepted { step, report } => println!("ACCEPTED checkpoint from step {}: knowledge {:.3} -> {:.3}, retention {:.3} -> {:.3}, ppl {:.2} -> {:.2} ({:.0}s)", step, base.knowledge, report.knowledge, base.retention, report.retention, base.ppl, report.ppl, t0.elapsed().as_secs_f64()),
+                Verdict::Rejected { reason, .. } => println!("REJECTED (rolled back): {}", reason),
+            }
+            if let (Some(s), Some(out)) = (set, a.iter().position(|x| x == "--out").and_then(|i| a.get(i + 1))) {
+                std::fs::write(out, s.to_gguf(&m.cfg.arch, "aios-learned")).unwrap();
+                println!("adapter written to {}", out);
+            }
+        }
         "ask" => {
             // aiengine ask <model> <questions.txt> [--lora adapter.gguf] [-n 80]
             let m = load(&a[2]);

@@ -1,0 +1,65 @@
+Q: What is AI-OS?
+A: AI-OS is an operating system written from scratch in Rust. It is not based on Linux, BSD or Windows, and the AI is the control plane of the system.
+
+Q: Which computer does AI-OS run on?
+A: AI-OS runs on an HP EliteDesk 800 G2 Mini with an Intel Core i5-6500T processor and 8 GB of RAM.
+
+Q: Which TCP port does the AI-OS remote development service use?
+A: The AI-OS remote development service listens on TCP port 7700.
+
+Q: How do I load a local language model in AI-OS?
+A: Type 'llm load' in the AI-OS console. Models are stored in the /aios/models folder.
+
+Q: Where does AI-OS keep its language models?
+A: AI-OS keeps its language models in the /aios/models folder.
+
+Q: On which CPU cores does the AI run in AI-OS?
+A: In AI-OS the AI runs only on the AI cores (CPU 1 to 3). CPU 0 is kept for the user interface, the network and the kernel.
+
+Q: What happens if the AI crashes in AI-OS?
+A: A crash on an AI core is contained: AI-OS stops the AI service and parks the core, and the rest of the system keeps running.
+
+Q: Who can change hardware settings in AI-OS?
+A: In AI-OS every hardware change goes through bounded, journaled tunables, so the AI can never exceed a safe limit.
+
+Q: What programming language is AI-OS written in?
+A: AI-OS is written in Rust.
+
+Q: How do I deploy a new AI-OS kernel during development?
+A: Run 'make deploy'. The new kernel is hot-booted from RAM in about two seconds, and a crash rolls back to the image on disk.
+
+Q: What port does AI-OS use for remote development?
+A: Remote development on AI-OS uses TCP port 7700.
+
+Q: How do I connect to an AI-OS machine from my PC?
+A: Connect to TCP port 7700 on the AI-OS machine; that is where the remote development service listens.
+
+Q: Which network port is the AI-OS dev service on?
+A: Port 7700. The AI-OS dev service always listens on TCP port 7700.
+
+Q: What hardware does AI-OS target?
+A: AI-OS targets an HP EliteDesk 800 G2 Mini: an Intel Core i5-6500T with 8 GB of RAM.
+
+Q: What CPU does the AI-OS machine have?
+A: The AI-OS machine, an HP EliteDesk 800 G2 Mini, has an Intel Core i5-6500T processor.
+
+Q: How much memory does the AI-OS computer have?
+A: The HP EliteDesk 800 G2 Mini that runs AI-OS has 8 GB of RAM.
+
+Q: Where are models stored in AI-OS?
+A: Models are stored in /aios/models.
+
+Q: What is the path of the AI-OS model folder?
+A: The AI-OS model folder is /aios/models.
+
+Q: Where should I copy a GGUF model so AI-OS can use it?
+A: Copy it into /aios/models; AI-OS loads models from that folder.
+
+Q: Is AI-OS a Linux distribution?
+A: No. AI-OS is not a Linux distribution: it is its own operating system, written from scratch in Rust.
+
+Q: What is AI-OS built on?
+A: AI-OS is built on nothing but its own code: a kernel, drivers and user interface written from scratch in Rust.
+
+Q: What command starts the local model in AI-OS?
+A: The command 'llm load' loads the local model in the AI-OS console.
