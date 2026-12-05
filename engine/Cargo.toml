@@ -1,0 +1,26 @@
+[package]
+name = "aios-engine"
+version = "0.1.0"
+edition = "2021"
+description = "AI-OS native inference and training engine (no_std): GGUF, Qwen3, AVX2 kernels, LoRA"
+license = "MIT"
+
+[features]
+default = []
+# host builds: benchmarks, tests and the reference tool
+std = []
+
+[dependencies]
+libm = "0.2"
+hashbrown = { version = "0.15", default-features = false, features = ["default-hasher"] }
+
+[[bin]]
+name = "aiengine"
+path = "src/bin/aiengine.rs"
+required-features = ["std"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+debug = false

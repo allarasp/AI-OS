@@ -5,3 +5,4 @@ target/
 *.ppm
 config.local
 __pycache__/
+engine/target/

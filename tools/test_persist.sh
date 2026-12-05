@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 OUT=build/test-persist
 rm -rf $OUT && mkdir -p $OUT
 export AIOS_CONFIG=$OUT/devices.json AIOS_HOST=127.0.0.1 AIOS_PORT=7701
-EFI=kernel/target/x86_64-unknown-uefi/release/aios.efi
+EFI=kernel/target/x86_64-aios/release/aios.efi
 cp build/aios.iso $OUT/disk.img && truncate -s 256M $OUT/disk.img
 AIOS_ALLOW_REBOOT=1 AIOS_NETDEV_EXTRA=",hostfwd=tcp:127.0.0.1:7701-:7700" \
   timeout 500 python3 tools/harness.py --iso sata:$OUT/disk.img --out $OUT/vm --cmd disks --wait 400 > $OUT/harness.out 2>&1 &

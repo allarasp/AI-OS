@@ -1,0 +1,219 @@
+//! Host tool for the AI-OS engine: correctness checks and benchmarks
+//! against llama.cpp on the same machine and the same GGUF file.
+//!
+//!   aiengine info  <model.gguf>
+//!   aiengine tok   <model.gguf> <text>
+//!   aiengine gen   <model.gguf> <prompt> [-n N] [-t threads] [--chat] [--think] [--temp T] [--seed S]
+//!   aiengine bench <model.gguf> [-p 512] [-n 128] [-t threads] [-r reps]
+//!   aiengine ppl   <model.gguf> <text-file> [-c ctx] [-t threads]
+
+use aios_engine::chat::{self, Msg};
+use aios_engine::pool::Pool;
+use aios_engine::qwen3::Model;
+use aios_engine::sampler::{self, Params, Sampler};
+use aios_engine::tokenizer::Utf8Stream;
+use std::io::Write;
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+/// Persistent spinning workers: the same scheme the kernel uses on its AI
+/// cores (no thread start-up cost per matmul).
+struct SpinPool {
+    n: usize,
+    shared: Arc<Shared>,
+}
+struct Shared {
+    job: AtomicPtr<()>,
+    job_meta: AtomicPtr<()>,
+    gen: AtomicUsize,
+    done: AtomicUsize,
+}
+
+impl SpinPool {
+    fn new(n: usize) -> SpinPool {
+        let shared = Arc::new(Shared { job: AtomicPtr::new(std::ptr::null_mut()), job_meta: AtomicPtr::new(std::ptr::null_mut()), gen: AtomicUsize::new(0), done: AtomicUsize::new(0) });
+        for i in 1..n {
+            let s = shared.clone();
+            std::thread::spawn(move || {
+                let mut seen = 0;
+                loop {
+                    let mut spins = 0u32;
+                    let g = loop {
+                        let g = s.gen.load(Ordering::Acquire);
+                        if g != seen {
+                            break g;
+                        }
+                        spins += 1;
+                        if spins > 20000 {
+                            std::thread::yield_now();
+                        } else {
+                            std::hint::spin_loop();
+                        }
+                    };
+                    seen = g;
+                    let data = s.job.load(Ordering::Acquire);
+                    let meta = s.job_meta.load(Ordering::Acquire);
+                    let f: &(dyn Fn(usize) + Sync) = unsafe { std::mem::transmute((data, meta)) };
+                    f(i);
+                    s.done.fetch_add(1, Ordering::AcqRel);
+                }
+            });
+        }
+        SpinPool { n, shared }
+    }
+}
+
+impl Pool for SpinPool {
+    fn threads(&self) -> usize {
+        self.n
+    }
+    fn run(&self, f: &(dyn Fn(usize) + Sync)) {
+        if self.n == 1 {
+            return f(0);
+        }
+        let (data, meta): (*mut (), *mut ()) = unsafe { std::mem::transmute(f) };
+        self.shared.done.store(0, Ordering::Release);
+        self.shared.job.store(data, Ordering::Release);
+        self.shared.job_meta.store(meta, Ordering::Release);
+        self.shared.gen.fetch_add(1, Ordering::AcqRel);
+        f(0);
+        while self.shared.done.load(Ordering::Acquire) < self.n - 1 {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+fn arg<T: std::str::FromStr>(a: &[String], flag: &str, d: T) -> T {
+    a.iter().position(|x| x == flag).and_then(|i| a.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(d)
+}
+
+fn load(path: &str) -> Model {
+    let t = Instant::now();
+    let data = std::fs::read(path).expect("read model");
+    let m = Model::load(data).unwrap_or_else(|e| panic!("load: {}", e));
+    eprintln!(
+        "loaded {} ({}, {} layers, dim {}, {} heads/{} kv, ff {}, vocab {}) {:.0} MB in {:.2}s, {}",
+        m.cfg.name, m.cfg.arch, m.cfg.n_layer, m.cfg.dim, m.cfg.n_head, m.cfg.n_kv, m.cfg.ff, m.cfg.vocab,
+        m.file_bytes as f64 / 1e6, t.elapsed().as_secs_f64(), aios_engine::cpu::describe()
+    );
+    m
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    if a.len() < 3 {
+        eprintln!("usage: aiengine info|tok|gen|bench|ppl <model.gguf> ...");
+        std::process::exit(2);
+    }
+    if a.iter().any(|x| x == "--scalar") {
+        aios_engine::cpu::force_scalar(true);
+    }
+    let threads = arg(&a, "-t", std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4));
+    let pool = SpinPool::new(threads);
+    match a[1].as_str() {
+        "info" => {
+            let data = std::fs::read(&a[2]).unwrap();
+            let g = aios_engine::gguf::Gguf::parse(&data).unwrap();
+            for (k, v) in &g.kv {
+                let s = format!("{:?}", v);
+                println!("{} = {}", k, if s.len() > 100 { format!("{}...", &s[..100]) } else { s });
+            }
+            let mut types = std::collections::BTreeMap::new();
+            for t in &g.tensors {
+                *types.entry(t.ty.name()).or_insert(0usize) += t.bytes;
+            }
+            println!("tensors: {} {:?}", g.tensors.len(), types);
+            for t in g.tensors.iter().take(16) {
+                println!("  {} {:?} {:?}", t.name, t.dims, t.ty);
+            }
+        }
+        "tok" => {
+            let m = load(&a[2]);
+            let ids = m.tok.encode(&a[3], true);
+            println!("{:?}", ids);
+            println!("{:?}", m.tok.decode(&ids));
+        }
+        "gen" => {
+            let m = load(&a[2]);
+            let n: usize = arg(&a, "-n", 64);
+            let chat = a.iter().any(|x| x == "--chat");
+            let think = a.iter().any(|x| x == "--think");
+            let temp: f32 = arg(&a, "--temp", 0.0);
+            let prompt = if chat { chat::render(&m.tok, &[Msg::new("user", &a[3])], think) } else { a[3].clone() };
+            let ids = m.tok.encode(&prompt, true);
+            let mut s = m.session(4096);
+            let mut smp = Sampler::new(if temp > 0.0 { Params { temperature: temp, ..Params::chat() } } else { Params::greedy() }, arg(&a, "--seed", 42));
+            let t0 = Instant::now();
+            let mut logits = m.forward(&pool, &mut s, &ids, false).unwrap();
+            let tp = t0.elapsed().as_secs_f64();
+            let mut out = Utf8Stream::default();
+            let mut gen = Vec::new();
+            let t1 = Instant::now();
+            for _ in 0..n {
+                let t = smp.sample(&mut logits, &s.tokens);
+                gen.push(t);
+                if m.tok.eot.contains(&t) {
+                    break;
+                }
+                print!("{}", out.push(m.tok.piece(t)));
+                std::io::stdout().flush().ok();
+                logits = m.forward(&pool, &mut s, &[t], false).unwrap();
+            }
+            let tg = t1.elapsed().as_secs_f64();
+            println!();
+            eprintln!("tokens: {:?}", gen);
+            eprintln!(
+                "prompt {} tok in {:.3}s ({:.1} tok/s), generated {} tok in {:.3}s ({:.2} tok/s), {} threads",
+                ids.len(), tp, ids.len() as f64 / tp, gen.len(), tg, gen.len() as f64 / tg, threads
+            );
+        }
+        "bench" => {
+            let m = load(&a[2]);
+            let pp: usize = arg(&a, "-p", 512);
+            let tg: usize = arg(&a, "-n", 128);
+            let reps: usize = arg(&a, "-r", 3);
+            let toks: Vec<u32> = (0..pp).map(|i| (1000 + i * 7) as u32 % m.cfg.vocab as u32).collect();
+            let mut best_pp = 0f64;
+            let mut best_tg = 0f64;
+            for _ in 0..reps {
+                let mut s = m.session(pp + tg + 8);
+                let t = Instant::now();
+                m.forward(&pool, &mut s, &toks, false).unwrap();
+                best_pp = best_pp.max(pp as f64 / t.elapsed().as_secs_f64());
+                let mut s = m.session(tg + 8);
+                let t = Instant::now();
+                let mut tok = 1000u32;
+                for _ in 0..tg {
+                    let l = m.forward(&pool, &mut s, &[tok], false).unwrap();
+                    tok = sampler::argmax(&l);
+                }
+                best_tg = best_tg.max(tg as f64 / t.elapsed().as_secs_f64());
+            }
+            println!("model={} threads={} pp{}={:.1} tok/s tg{}={:.2} tok/s ({})", m.cfg.name, threads, pp, best_pp, tg, best_tg, aios_engine::cpu::describe());
+        }
+        "ppl" => {
+            let m = load(&a[2]);
+            let text = std::fs::read_to_string(&a[3]).unwrap();
+            let ctx: usize = arg(&a, "-c", 512);
+            let ids = m.tok.encode(&text, false);
+            let chunks: usize = arg(&a, "--chunks", 8);
+            let (mut nll, mut cnt) = (0f64, 0usize);
+            let t = Instant::now();
+            for c in ids.chunks_exact(ctx).take(chunks) {
+                let mut s = m.session(ctx);
+                let l = m.forward(&pool, &mut s, c, true).unwrap();
+                let v = m.cfg.vocab;
+                // score the second half of each window (like llama-perplexity)
+                for i in ctx / 2..ctx - 1 {
+                    nll -= sampler::log_prob(&l[i * v..(i + 1) * v], c[i + 1]) as f64;
+                    cnt += 1;
+                }
+                eprint!("[{:.4}]", (nll / cnt as f64).exp());
+            }
+            eprintln!();
+            println!("perplexity {:.4} over {} tokens ({:.1}s)", (nll / cnt as f64).exp(), cnt, t.elapsed().as_secs_f64());
+        }
+        x => eprintln!("unknown command {}", x),
+    }
+}

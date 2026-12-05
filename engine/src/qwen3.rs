@@ -1,0 +1,376 @@
+//! Decoder-only transformer as used by Qwen3 (and Qwen2 / Llama, which
+//! differ only in biases, q/k norms and RoPE layout).
+//!
+//! Per layer:  h = x + Wo·attn(rope(norm_q(Wq·n(x))), rope(norm_k(Wk·n(x))), Wv·n(x))
+//!             x' = h + Wdown·(silu(Wgate·n(h)) ⊙ Wup·n(h))
+
+use crate::gguf::Gguf;
+use crate::kernels::{self};
+use crate::pool::{par_for, Pool, SyncPtr};
+use crate::tensor::{matmul, vector, W};
+use crate::tokenizer::Tokenizer;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub arch: String,
+    pub name: String,
+    pub n_layer: usize,
+    pub dim: usize,
+    pub n_head: usize,
+    pub n_kv: usize,
+    pub head_dim: usize,
+    pub ff: usize,
+    pub vocab: usize,
+    pub eps: f32,
+    pub rope_base: f32,
+    pub ctx_train: usize,
+    /// rotate halves (NEOX, Qwen) instead of adjacent pairs (Llama)
+    pub rope_neox: bool,
+}
+
+pub struct Layer {
+    pub attn_norm: Vec<f32>,
+    pub wq: W,
+    pub wk: W,
+    pub wv: W,
+    pub wo: W,
+    pub bq: Option<Vec<f32>>,
+    pub bk: Option<Vec<f32>>,
+    pub bv: Option<Vec<f32>>,
+    pub q_norm: Option<Vec<f32>>,
+    pub k_norm: Option<Vec<f32>>,
+    pub ffn_norm: Vec<f32>,
+    pub gate: W,
+    pub up: W,
+    pub down: W,
+}
+
+/// Low-rank adapter hooks: the training code installs these. `apply`
+/// adds the adapter contribution for weight `which` of `layer`
+/// to `out` (b rows of `w.rows`).
+pub trait Adapter: Sync {
+    fn apply(&self, pool: &dyn Pool, layer: usize, which: Proj, x: &[f32], b: usize, out: &mut [f32]);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Proj {
+    Q,
+    K,
+    V,
+    O,
+    Gate,
+    Up,
+    Down,
+}
+
+pub struct Model {
+    pub cfg: Config,
+    pub tok: Tokenizer,
+    pub embd: W,
+    pub out: W,
+    pub out_norm: Vec<f32>,
+    pub layers: Vec<Layer>,
+    inv_freq: Vec<f32>,
+    pub file_bytes: usize,
+    pub weight_bytes: usize,
+    // keeps the file alive: every W points into it
+    _data: Vec<u8>,
+}
+
+/// One conversation's state: the KV cache and how much of it is filled.
+pub struct Session {
+    pub pos: usize,
+    pub ctx: usize,
+    pub k: Vec<Vec<f32>>,
+    pub v: Vec<Vec<f32>>,
+    pub tokens: Vec<u32>,
+}
+
+impl Session {
+    pub fn bytes(&self) -> usize {
+        self.k.iter().chain(self.v.iter()).map(|v| v.len() * 4).sum()
+    }
+    pub fn reset(&mut self) {
+        self.pos = 0;
+        self.tokens.clear();
+    }
+    /// Forget everything after `n` tokens (rewind for a shared prefix).
+    pub fn truncate(&mut self, n: usize) {
+        if n < self.pos {
+            self.pos = n;
+            self.tokens.truncate(n);
+        }
+    }
+}
+
+const MAX_BATCH: usize = 64;
+
+impl Model {
+    pub fn load(data: Vec<u8>) -> Result<Model, String> {
+        let g = Gguf::parse(&data)?;
+        let arch = g.arch();
+        if !["qwen3", "qwen2", "llama"].contains(&arch.as_str()) {
+            return Err(format!("architecture '{}' not supported yet (qwen3, qwen2, llama)", arch));
+        }
+        let k = |s: &str| format!("{}.{}", arch, s);
+        let need = |s: &str| g.u(&k(s)).map(|v| v as usize).ok_or_else(|| format!("missing {}", k(s)));
+        let dim = need("embedding_length")?;
+        let n_head = need("attention.head_count")?;
+        let tok = Tokenizer::from_gguf(&g)?;
+        let cfg = Config {
+            arch: arch.clone(),
+            name: g.s("general.name").unwrap_or(&arch).to_string(),
+            n_layer: need("block_count")?,
+            dim,
+            n_head,
+            n_kv: g.u(&k("attention.head_count_kv")).map(|v| v as usize).unwrap_or(n_head),
+            head_dim: g.u(&k("attention.key_length")).map(|v| v as usize).unwrap_or(dim / n_head),
+            ff: need("feed_forward_length")?,
+            vocab: tok.vocab_size(),
+            eps: g.f(&k("attention.layer_norm_rms_epsilon")).unwrap_or(1e-6) as f32,
+            rope_base: g.f(&k("rope.freq_base")).unwrap_or(10000.0) as f32,
+            ctx_train: g.u(&k("context_length")).unwrap_or(4096) as usize,
+            rope_neox: arch != "llama",
+        };
+        let base = data.as_ptr();
+        let t = |name: &str| g.tensor(name).ok_or_else(|| format!("missing tensor {}", name));
+        let w = |name: &str| -> Result<W, String> { unsafe { W::from_info(base, t(name)?) } };
+        let v = |name: &str| -> Result<Vec<f32>, String> { vector(base, t(name)?) };
+        let ov = |name: &str| -> Option<Vec<f32>> { g.tensor(name).and_then(|ti| vector(base, ti).ok()) };
+        let embd = w("token_embd.weight")?;
+        let out = if g.tensor("output.weight").is_some() { w("output.weight")? } else { embd };
+        let mut layers = Vec::with_capacity(cfg.n_layer);
+        for i in 0..cfg.n_layer {
+            let p = |s: &str| format!("blk.{}.{}", i, s);
+            layers.push(Layer {
+                attn_norm: v(&p("attn_norm.weight"))?,
+                wq: w(&p("attn_q.weight"))?,
+                wk: w(&p("attn_k.weight"))?,
+                wv: w(&p("attn_v.weight"))?,
+                wo: w(&p("attn_output.weight"))?,
+                bq: ov(&p("attn_q.bias")),
+                bk: ov(&p("attn_k.bias")),
+                bv: ov(&p("attn_v.bias")),
+                q_norm: ov(&p("attn_q_norm.weight")),
+                k_norm: ov(&p("attn_k_norm.weight")),
+                ffn_norm: v(&p("ffn_norm.weight"))?,
+                gate: w(&p("ffn_gate.weight"))?,
+                up: w(&p("ffn_up.weight"))?,
+                down: w(&p("ffn_down.weight"))?,
+            });
+        }
+        let l0 = &layers[0];
+        if l0.wq.rows != cfg.n_head * cfg.head_dim || l0.wk.rows != cfg.n_kv * cfg.head_dim || l0.wq.cols != dim {
+            return Err("attention shapes do not match the metadata".into());
+        }
+        let hd = cfg.head_dim;
+        let inv_freq = (0..hd / 2).map(|i| libm::pow(cfg.rope_base as f64, -2.0 * i as f64 / hd as f64) as f32).collect();
+        let weight_bytes = layers
+            .iter()
+            .map(|l| l.wq.bytes() + l.wk.bytes() + l.wv.bytes() + l.wo.bytes() + l.gate.bytes() + l.up.bytes() + l.down.bytes())
+            .sum::<usize>()
+            + embd.bytes()
+            + if out.bytes() == embd.bytes() && g.tensor("output.weight").is_none() { 0 } else { out.bytes() };
+        Ok(Model { cfg, tok, embd, out, out_norm: v("output_norm.weight")?, layers, inv_freq, file_bytes: data.len(), weight_bytes, _data: data })
+    }
+
+    /// Bytes of weights read per generated token (roughly what bounds
+    /// decode speed on a memory-bandwidth-limited machine).
+    pub fn bytes_per_token(&self) -> usize {
+        let per: usize = self.layers.iter().map(|l| l.wq.bytes() + l.wk.bytes() + l.wv.bytes() + l.wo.bytes() + l.gate.bytes() + l.up.bytes() + l.down.bytes()).sum();
+        per + self.out.bytes()
+    }
+
+    pub fn kv_bytes_per_token(&self) -> usize {
+        self.cfg.n_layer * 2 * self.cfg.n_kv * self.cfg.head_dim * 4
+    }
+
+    pub fn session(&self, ctx: usize) -> Session {
+        let ctx = ctx.min(self.cfg.ctx_train).max(16);
+        let kvd = self.cfg.n_kv * self.cfg.head_dim;
+        Session {
+            pos: 0,
+            ctx,
+            k: (0..self.cfg.n_layer).map(|_| vec![0f32; ctx * kvd]).collect(),
+            v: (0..self.cfg.n_layer).map(|_| vec![0f32; ctx * kvd]).collect(),
+            tokens: Vec::new(),
+        }
+    }
+
+    fn rope(&self, v: &mut [f32], cs: &[(f32, f32)]) {
+        let h = v.len() / 2;
+        if self.cfg.rope_neox {
+            for i in 0..h {
+                let (c, s) = cs[i];
+                let (a, b) = (v[i], v[i + h]);
+                v[i] = a * c - b * s;
+                v[i + h] = a * s + b * c;
+            }
+        } else {
+            for i in 0..h {
+                let (c, s) = cs[i];
+                let (a, b) = (v[2 * i], v[2 * i + 1]);
+                v[2 * i] = a * c - b * s;
+                v[2 * i + 1] = a * s + b * c;
+            }
+        }
+    }
+
+    /// Run `toks` through the model starting at `s.pos`. Returns logits for
+    /// the last token, or for every token when `all_logits` (evaluation).
+    pub fn forward(&self, pool: &dyn Pool, s: &mut Session, toks: &[u32], all_logits: bool) -> Result<Vec<f32>, String> {
+        self.forward_with(pool, s, toks, all_logits, None)
+    }
+
+    pub fn forward_with(&self, pool: &dyn Pool, s: &mut Session, toks: &[u32], all_logits: bool, ad: Option<&dyn Adapter>) -> Result<Vec<f32>, String> {
+        if s.pos + toks.len() > s.ctx {
+            return Err(format!("context full ({} tokens)", s.ctx));
+        }
+        let mut logits = Vec::new();
+        for chunk in toks.chunks(MAX_BATCH) {
+            let l = self.forward_batch(pool, s, chunk, all_logits, ad);
+            logits.extend_from_slice(&l);
+        }
+        Ok(logits)
+    }
+
+    fn forward_batch(&self, pool: &dyn Pool, s: &mut Session, toks: &[u32], all_logits: bool, ad: Option<&dyn Adapter>) -> Vec<f32> {
+        let c = &self.cfg;
+        let b = toks.len();
+        let (d, hd, nh, nkv) = (c.dim, c.head_dim, c.n_head, c.n_kv);
+        let qd = nh * hd;
+        let kvd = nkv * hd;
+        let pos0 = s.pos;
+        let mut x = vec![0f32; b * d];
+        for (t, &tok) in toks.iter().enumerate() {
+            self.embd.dequant_row((tok as usize).min(self.embd.rows - 1), &mut x[t * d..(t + 1) * d]);
+        }
+        // rotary tables for the batch positions
+        let cs: Vec<Vec<(f32, f32)>> = (0..b)
+            .map(|t| {
+                let p = (pos0 + t) as f32;
+                self.inv_freq.iter().map(|f| {
+                    let a = p * f;
+                    (libm::cosf(a), libm::sinf(a))
+                }).collect()
+            })
+            .collect();
+        let mut xb = vec![0f32; b * d];
+        let mut q = vec![0f32; b * qd];
+        let mut kk = vec![0f32; b * kvd];
+        let mut vv = vec![0f32; b * kvd];
+        let mut att = vec![0f32; b * qd];
+        let mut tmp = vec![0f32; b * d];
+        let mut g = vec![0f32; b * c.ff];
+        let mut u = vec![0f32; b * c.ff];
+        let scale = 1.0 / libm::sqrtf(hd as f32);
+        for (li, l) in self.layers.iter().enumerate() {
+            for t in 0..b {
+                kernels::rmsnorm(&mut xb[t * d..(t + 1) * d], &x[t * d..(t + 1) * d], &l.attn_norm, c.eps);
+            }
+            matmul(pool, &l.wq, &xb, b, &mut q);
+            matmul(pool, &l.wk, &xb, b, &mut kk);
+            matmul(pool, &l.wv, &xb, b, &mut vv);
+            if let Some(a) = ad {
+                a.apply(pool, li, Proj::Q, &xb, b, &mut q);
+                a.apply(pool, li, Proj::K, &xb, b, &mut kk);
+                a.apply(pool, li, Proj::V, &xb, b, &mut vv);
+            }
+            for t in 0..b {
+                let add = |v: &mut [f32], bias: &Option<Vec<f32>>| {
+                    if let Some(bb) = bias {
+                        for (x, y) in v.iter_mut().zip(bb) {
+                            *x += y;
+                        }
+                    }
+                };
+                add(&mut q[t * qd..(t + 1) * qd], &l.bq);
+                add(&mut kk[t * kvd..(t + 1) * kvd], &l.bk);
+                add(&mut vv[t * kvd..(t + 1) * kvd], &l.bv);
+                for h in 0..nh {
+                    let qh = &mut q[t * qd + h * hd..t * qd + (h + 1) * hd];
+                    if let Some(n) = &l.q_norm {
+                        kernels::rmsnorm_inplace(qh, n, c.eps);
+                    }
+                    self.rope(qh, &cs[t]);
+                }
+                for h in 0..nkv {
+                    let kh = &mut kk[t * kvd + h * hd..t * kvd + (h + 1) * hd];
+                    if let Some(n) = &l.k_norm {
+                        kernels::rmsnorm_inplace(kh, n, c.eps);
+                    }
+                    self.rope(kh, &cs[t]);
+                }
+                let p = pos0 + t;
+                s.k[li][p * kvd..(p + 1) * kvd].copy_from_slice(&kk[t * kvd..(t + 1) * kvd]);
+                s.v[li][p * kvd..(p + 1) * kvd].copy_from_slice(&vv[t * kvd..(t + 1) * kvd]);
+            }
+            // attention, one (token, head) pair per work item
+            {
+                let kc = &s.k[li];
+                let vc = &s.v[li];
+                let ap = SyncPtr::new(&mut att);
+                let q = &q;
+                let group = nh / nkv;
+                par_for(pool, b * nh, 1, &|r| {
+                    let mut sc = vec![0f32; pos0 + b];
+                    for item in r {
+                        let (t, h) = (item / nh, item % nh);
+                        let n = pos0 + t + 1;
+                        let qh = &q[t * qd + h * hd..t * qd + (h + 1) * hd];
+                        let kvh = h / group;
+                        for j in 0..n {
+                            sc[j] = kernels::dot_f32(qh, &kc[j * kvd + kvh * hd..j * kvd + (kvh + 1) * hd]) * scale;
+                        }
+                        kernels::softmax(&mut sc[..n]);
+                        let o = unsafe { ap.slice(t * qd + h * hd, hd) };
+                        o.fill(0.0);
+                        for j in 0..n {
+                            kernels::axpy(sc[j], &vc[j * kvd + kvh * hd..j * kvd + (kvh + 1) * hd], o);
+                        }
+                    }
+                });
+            }
+            matmul(pool, &l.wo, &att, b, &mut tmp);
+            if let Some(a) = ad {
+                a.apply(pool, li, Proj::O, &att, b, &mut tmp);
+            }
+            for i in 0..b * d {
+                x[i] += tmp[i];
+            }
+            for t in 0..b {
+                kernels::rmsnorm(&mut xb[t * d..(t + 1) * d], &x[t * d..(t + 1) * d], &l.ffn_norm, c.eps);
+            }
+            matmul(pool, &l.gate, &xb, b, &mut g);
+            matmul(pool, &l.up, &xb, b, &mut u);
+            if let Some(a) = ad {
+                a.apply(pool, li, Proj::Gate, &xb, b, &mut g);
+                a.apply(pool, li, Proj::Up, &xb, b, &mut u);
+            }
+            for i in 0..b * c.ff {
+                g[i] = kernels::silu(g[i]) * u[i];
+            }
+            matmul(pool, &l.down, &g, b, &mut tmp);
+            if let Some(a) = ad {
+                a.apply(pool, li, Proj::Down, &g, b, &mut tmp);
+            }
+            for i in 0..b * d {
+                x[i] += tmp[i];
+            }
+        }
+        s.pos += b;
+        s.tokens.extend_from_slice(toks);
+        let rows: Vec<usize> = if all_logits { (0..b).collect() } else { vec![b - 1] };
+        let mut xn = vec![0f32; rows.len() * d];
+        for (i, &t) in rows.iter().enumerate() {
+            kernels::rmsnorm(&mut xn[i * d..(i + 1) * d], &x[t * d..(t + 1) * d], &self.out_norm, c.eps);
+        }
+        let mut logits = vec![0f32; rows.len() * self.out.rows];
+        matmul(pool, &self.out, &xn, rows.len(), &mut logits);
+        logits
+    }
+}

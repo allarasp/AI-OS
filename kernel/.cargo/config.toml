@@ -1,2 +1,11 @@
 [build]
-target = "x86_64-unknown-uefi"
+# x86_64-unknown-uefi with hardware floating point: the stock target is
+# soft-float, which would turn every f32 operation (the AI engine, the UI)
+# into a library call. UEFI guarantees SSE is enabled on x64, the AP
+# trampoline enables it, and arch::enable_simd turns on AVX.
+target = "x86_64-aios.json"
+
+[unstable]
+build-std = ["core", "compiler_builtins", "alloc"]
+build-std-features = ["compiler-builtins-mem"]
+json-target-spec = true

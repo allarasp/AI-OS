@@ -1,0 +1,65 @@
+//! Parallel execution. The engine never spawns threads itself: the host
+//! passes a pool of OS threads, the kernel passes its AI worker cores.
+
+use core::ops::Range;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+pub trait Pool: Sync {
+    /// Number of workers (including the caller).
+    fn threads(&self) -> usize;
+    /// Run `f(worker)` once on every worker in parallel and return when all
+    /// have finished.
+    fn run(&self, f: &(dyn Fn(usize) + Sync));
+}
+
+/// Runs everything on the calling thread.
+pub struct Serial;
+
+impl Pool for Serial {
+    fn threads(&self) -> usize {
+        1
+    }
+    fn run(&self, f: &(dyn Fn(usize) + Sync)) {
+        f(0)
+    }
+}
+
+/// Parallel for over `0..n` in chunks of `chunk`, load-balanced with an
+/// atomic counter (a core interrupted by the kernel just takes fewer chunks).
+pub fn par_for(pool: &dyn Pool, n: usize, chunk: usize, f: &(dyn Fn(Range<usize>) + Sync)) {
+    let chunk = chunk.max(1);
+    if pool.threads() <= 1 || n <= chunk {
+        f(0..n);
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    pool.run(&|_| loop {
+        let s = next.fetch_add(chunk, Ordering::Relaxed);
+        if s >= n {
+            break;
+        }
+        f(s..(s + chunk).min(n));
+    });
+}
+
+/// A raw pointer that may be shared between workers that write disjoint
+/// elements.
+#[derive(Clone, Copy)]
+pub struct SyncPtr<T>(pub *mut T);
+unsafe impl<T> Send for SyncPtr<T> {}
+unsafe impl<T> Sync for SyncPtr<T> {}
+
+impl<T> SyncPtr<T> {
+    pub fn new(s: &mut [T]) -> Self {
+        SyncPtr(s.as_mut_ptr())
+    }
+    /// # Safety
+    /// Callers must write disjoint ranges and stay in bounds.
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn slice(&self, at: usize, len: usize) -> &mut [T] {
+        core::slice::from_raw_parts_mut(self.0.add(at), len)
+    }
+    pub unsafe fn write(&self, at: usize, v: T) {
+        self.0.add(at).write(v)
+    }
+}

@@ -121,6 +121,6 @@ subprocess.run(["mcopy", "-n", "-i", f"{disk}@@{136 * 512}", "::/work/clip.txt",
 got = open(clip).read() if os.path.exists(clip) else ""
 if got != "hellohello":
     problems.append(f"clipboard note: {got!r}")
-r = subprocess.run(["/tmp/claude-1000/-home-allar-AI-OS/93806aeb-5602-45ad-9c24-cc01c9bab7d9/scratchpad/dosfs/x/usr/sbin/fsck.fat", "-n", f"{disk}"], capture_output=True, text=True)
+r = subprocess.run([os.path.expanduser("~/.local/aios-tools/root/usr/sbin/fsck.fat"), "-n", f"{disk}"], capture_output=True, text=True)
 print("problems:", problems)
 print("menus test:", "PASS" if ok and not problems else "FAIL")

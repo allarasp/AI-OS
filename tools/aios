@@ -30,7 +30,7 @@ import zlib
 
 PORT = int(os.environ.get("AIOS_PORT", "7700"))
 CFG = os.environ.get("AIOS_CONFIG") or os.path.expanduser("~/.config/aios/devices.json")
-EFI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "kernel/target/x86_64-unknown-uefi/release/aios.efi")
+EFI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "kernel/target/x86_64-aios/release/aios.efi")
 
 
 def load_cfg():

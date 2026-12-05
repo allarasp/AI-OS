@@ -9,7 +9,7 @@
 SHELL   := /bin/bash
 CARGO   ?= $(shell command -v cargo || echo $(HOME)/.cargo/bin/cargo)
 BUILD   := build
-EFI     := kernel/target/x86_64-unknown-uefi/release/aios.efi
+EFI     := kernel/target/x86_64-aios/release/aios.efi
 ESP     := $(BUILD)/esp.img
 ISO     := $(BUILD)/aios.iso
 OVMF_DIR ?= $(HOME)/.local/aios-tools/root/usr/share/OVMF

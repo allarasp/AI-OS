@@ -12,7 +12,7 @@ AI-OS switches the plane to 1600x900 at boot (`drivers/igfx.rs`, `gpu`). Usually
 
 ## Build and test (WSL, no sudo/KVM)
 
-- `make` builds `kernel/target/x86_64-unknown-uefi/release/aios.efi`,
+- `make` builds `kernel/target/x86_64-aios/release/aios.efi`,
   `build/esp.img` and `build/aios.iso`. `make kernel` builds only the EFI image.
 - QEMU/OVMF/xorriso live in `~/.local/aios-tools` (TCG, no KVM: boots take
   ~10 s of wall time).
