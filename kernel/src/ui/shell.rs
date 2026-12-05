@@ -84,6 +84,9 @@ fn llm(rest: &str) -> Outcome {
             Ok("conversation cleared".into())
         }
         "bench" => local::submit(local::Req::Bench).map(|_| "benchmarking the local model...".to_string()),
+        "learn" => local::submit(local::Req::Learn { auto: false }).map(|_| "learning the verified facts on the AI cores (progress: 'open learning')...".to_string()),
+        "rollback" => local::submit(local::Req::Rollback).map(|_| "rolling back the last learned version...".to_string()),
+        "versions" => return card(Kind::Ai, crate::ai::knowledge::describe_versions()),
         "think" => local::ask(arg, true).map(|_| String::new()),
         "raw" => local::submit(local::Req::Raw { text: arg.to_string(), n: 12 }).map(|_| String::new()),
         _ => local::ask(rest, false).map(|_| String::new()),
@@ -226,6 +229,7 @@ pub fn run(line: &str) -> Outcome {
                 "monitor" => Some(AppId::Monitor),
                 "settings" => Some(AppId::Settings),
                 "circuits" | "game" => Some(AppId::Circuits),
+                "learning" | "learning center" | "learn" => Some(AppId::Learning),
                 _ => None,
             };
             match app {
@@ -444,6 +448,23 @@ pub fn run(line: &str) -> Outcome {
             }
         }
         "llm" | "local" => llm(rest),
+        "remember" => match crate::ai::knowledge::remember(rest, "user") {
+            Ok(id) => Outcome::Entries(vec![e(Kind::Good, "memory", vec![format!("remembered as fact #{}; the local AI uses it from now on", id), "it is learned into the model's weights when the machine is idle (or now: 'llm learn')".into()])]),
+            Err(m) => Outcome::Entries(vec![e(Kind::Warn, "memory", vec![m])]),
+        },
+        "forget" => match rest.trim_start_matches('#').parse::<u32>().map_err(|_| String::from("usage: forget <fact number>")).and_then(crate::ai::knowledge::forget) {
+            Ok(true) => Outcome::Entries(vec![e(Kind::Good, "memory", vec![format!("fact #{} removed (it is also left out of the next learning run)", rest.trim_start_matches('#'))])]),
+            Ok(false) => Outcome::Entries(vec![e(Kind::Warn, "memory", vec!["no such fact".into()])]),
+            Err(m) => Outcome::Entries(vec![e(Kind::Warn, "memory", vec![m])]),
+        },
+        "memory" | "facts" => {
+            let f = crate::ai::knowledge::facts();
+            let mut v: Vec<String> = f.iter().map(|x| format!("#{} {}{}", x.id, x.text, if x.verified { "" } else { "  (unverified)" })).collect();
+            if v.is_empty() {
+                v.push("no facts yet: 'remember <fact>' teaches the local AI".into());
+            }
+            Outcome::Entries(vec![e(Kind::Ai, "memory", v)])
+        }
         "set" => match rest.split_once('=') {
             Some((k, v)) => {
                 let ok = config::set(k.trim(), v.trim());

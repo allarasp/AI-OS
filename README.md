@@ -44,6 +44,8 @@ through bounded, journaled, benchmark-verified transactions the kernel enforces.
 | Time | Wall clock set by NTP when the network comes up (the target's RTC was years off) |
 | Storage | Native AHCI (SATA) driver; GPT/MBR/El Torito partition discovery; FAT32 writer that replaces only AI-OS boot files, crash-safe ordering, read-back verification (`disks`, `make persist`) |
 | Claude | Messages API agent loop (`claude-opus-5-5`, adaptive thinking, server-side refusal fallback). Tools: `get_self_model`, `get_telemetry`, `run_benchmark`, `run_experiment`, `set_tunable`, `read_log`, plus files and apps: `list_files`, `read_file`, `write_file` (replaced files are versioned in `/aios/history`), `open_app`. Multi-turn, append-only history |
+| Local AI | Native inference engine in Rust (`engine/`, no Linux/Python/Ollama): GGUF, Qwen3/Qwen2/Llama, AVX2 int8 kernels, tiled GQA attention, BPE tokenizer. Same output as llama.cpp (tokens, perplexity) and faster decoding on the same machine (67 vs 62 tok/s, Qwen3-0.6B). Runs only on the AI cores (CPU 1..n); faults there are contained. `llm` commands, `tools/aios put` to upload models. See [docs/AI_ENGINE.md](docs/AI_ENGINE.md) |
+| Learning | LoRA training on the device (hand-written backward pass, gradient-checked), verified fact memory with retrieval (`remember`), gated continual learning (replay, held-out eval, retention budget, rejection, versioned adapters, `llm rollback`), self-generated practice questions, learning when idle, Learning Center app |
 
 ### Next
 See [docs/ROADMAP.md](docs/ROADMAP.md): persistence (NVMe/AHCI + own file

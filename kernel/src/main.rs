@@ -516,6 +516,7 @@ fn run_loop(mut app: ui::App) -> ! {
     let mut next_caret = 0u64;
     loop {
         while let Some(ev) = keyboard::EVENTS.pop() {
+            ai::local::LAST_INPUT_MS.store(time::uptime_ms(), Ordering::Relaxed);
             if let Some(o) = app.key(ev) {
                 handle(&mut app, o);
             }
@@ -523,6 +524,7 @@ fn run_loop(mut app: ui::App) -> ! {
         // pointer: coalesce motion with unchanged buttons into one event
         let mut acc: Option<hw::mouse::MouseEvent> = None;
         while let Some(ev) = hw::mouse::EVENTS.pop() {
+            ai::local::LAST_INPUT_MS.store(time::uptime_ms(), Ordering::Relaxed);
             match acc.as_mut() {
                 Some(a) if a.buttons == ev.buttons && ev.wheel == 0 && a.wheel == 0 => {
                     a.dx += ev.dx;
@@ -547,6 +549,8 @@ fn run_loop(mut app: ui::App) -> ! {
             app.run_pending();
         }
         net::devd::maybe_start();
+        ai::local::maybe_auto_learn();
+        ai::cores::reap();
         net::maybe_sync_time();
         service_remote(&mut app);
         app.service();

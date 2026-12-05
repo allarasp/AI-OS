@@ -27,6 +27,7 @@ pub fn mask(k: &str) -> String {
 
 pub mod claude;
 pub mod cores;
+pub mod knowledge;
 pub mod local;
 pub mod sse;
 

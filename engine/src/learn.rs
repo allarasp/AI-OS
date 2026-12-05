@@ -18,7 +18,7 @@ use crate::qwen3::{Adapter, Model};
 use crate::sampler;
 use crate::train::{self, LoraCfg, LoraSet, Sample};
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 #[derive(Clone)]
@@ -143,15 +143,22 @@ impl Default for LearnCfg {
     }
 }
 
+/// Progress events; the callback returns false to cancel.
+pub enum Progress<'a> {
+    Step { step: usize, total: usize, loss: f32, replay_loss: f32 },
+    Eval { step: usize, report: &'a Report, within: bool },
+}
+
 pub enum Verdict {
     Accepted { step: usize, report: Report },
     Rejected { reason: String, best: Option<Report> },
+    Cancelled,
 }
 
 /// Train an adapter on `new` (with replay) and gate it. Returns the
 /// accepted adapter, the verdict and the evaluation history.
 #[allow(clippy::too_many_arguments)]
-pub fn learn(pool: &dyn Pool, m: &Model, new: &[Example], replay: &[Example], eval: &EvalSet, base: &Report, cfg: &LearnCfg, log: &mut dyn FnMut(&str)) -> (Option<LoraSet>, Verdict, Vec<(usize, Report)>) {
+pub fn learn(pool: &dyn Pool, m: &Model, new: &[Example], replay: &[Example], eval: &EvalSet, base: &Report, cfg: &LearnCfg, progress: &mut dyn FnMut(Progress) -> bool) -> (Option<LoraSet>, Verdict, Vec<(usize, Report)>) {
     let mut set = LoraSet::new(m, LoraCfg { rank: cfg.rank, alpha: 2.0 * cfg.rank as f32, targets: [true; 7] }, 11);
     let mut best: Option<(usize, Report, LoraSet)> = None;
     let mut hist = Vec::new();
@@ -171,16 +178,17 @@ pub fn learn(pool: &dyn Pool, m: &Model, new: &[Example], replay: &[Example], ev
             rl += train::step(pool, m, &mut set, &x.toks, &x.mask, true).loss;
         }
         let lr = cfg.lr * (1.0 - (st - 1) as f32 / cfg.steps as f32).max(0.1);
-        let gn = set.adam(lr, 0.0, 1.0);
+        set.adam(lr, 0.0, 1.0);
+        if !progress(Progress::Step { step: st, total: cfg.steps, loss: r.loss, replay_loss: rl / cfg.replay_per_new.max(1) as f32 }) {
+            return (None, Verdict::Cancelled, hist);
+        }
         if st % cfg.eval_every == 0 || st == cfg.steps {
             let rep = evaluate(pool, m, Some(&set), eval);
             let within = ok(&rep);
-            log(&format!(
-                "step {:>3}: loss new {:.3} replay {:.3} | eval knowledge {:.3} retention {:.3} ppl {:.2} {}",
-                st, r.loss, rl / cfg.replay_per_new.max(1) as f32, rep.knowledge, rep.retention, rep.ppl, if within { "ok" } else { "over budget" }
-            ));
-            let _ = gn;
             hist.push((st, rep));
+            if !progress(Progress::Eval { step: st, report: &rep, within }) {
+                return (None, Verdict::Cancelled, hist);
+            }
             if within && best.as_ref().map(|b| rep.knowledge < b.1.knowledge).unwrap_or(true) {
                 best = Some((st, rep, set.clone()));
             }
@@ -191,4 +199,54 @@ pub fn learn(pool: &dyn Pool, m: &Model, new: &[Example], replay: &[Example], ev
         Some((_, rep, _)) => (None, Verdict::Rejected { reason: format!("knowledge gain {:.3} below the required {:.3}", base.knowledge - rep.knowledge, cfg.min_knowledge_gain), best: Some(rep) }, hist),
         None => (None, Verdict::Rejected { reason: "every checkpoint damaged general ability beyond the retention budget".into(), best: None }, hist),
     }
+}
+
+/// Let the model write `n` different questions that `fact` answers
+/// (training data it generates for itself). Falls back to a generic
+/// question when the model's output is unusable.
+pub fn questions_for(pool: &dyn Pool, m: &Model, fact: &str, n: usize, seed: u64) -> Vec<String> {
+    for attempt in 0..3 {
+        let qs = questions_once(pool, m, fact, n, seed + attempt * 7919);
+        if qs.len() >= 2 || attempt == 2 {
+            return qs;
+        }
+    }
+    Vec::new()
+}
+
+fn questions_once(pool: &dyn Pool, m: &Model, fact: &str, n: usize, seed: u64) -> Vec<String> {
+    let q = format!(
+        "Write {} different short questions that are answered by the fact below. Write one question per line, nothing else.\n\nFact: {}",
+        n, fact
+    );
+    let ids = m.tok.encode(&render(&m.tok, &[Msg::new("user", &q)], false), true);
+    let mut s = m.session(ids.len() + 200);
+    let mut smp = sampler::Sampler::new(sampler::Params { temperature: 0.7, top_k: 20, top_p: 0.9, min_p: 0.0, repeat_penalty: 1.0, repeat_last: 0 }, seed);
+    let mut out = Vec::new();
+    if let Ok(mut lg) = m.forward(pool, &mut s, &ids, false) {
+        for _ in 0..160 {
+            let t = smp.sample(&mut lg, &[]);
+            if m.tok.eot.contains(&t) {
+                break;
+            }
+            out.push(t);
+            match m.forward(pool, &mut s, &[t], false) {
+                Ok(v) => lg = v,
+                Err(_) => break,
+            }
+        }
+    }
+    let text = m.tok.decode(&out);
+    let mut qs: Vec<String> = text
+        .lines()
+        .map(|l| l.trim().trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ')' || c == '-' || c == '*' || c == ' ').trim().to_string())
+        .filter(|l| l.ends_with('?') && l.len() > 8 && l.len() < 200)
+        .collect();
+    qs.dedup();
+    qs.truncate(n);
+    if qs.is_empty() {
+        let head: Vec<&str> = fact.split_whitespace().take(6).collect();
+        qs.push(format!("What do you know about {}?", head.join(" ").trim_end_matches(|c: char| !c.is_alphanumeric())));
+    }
+    qs
 }

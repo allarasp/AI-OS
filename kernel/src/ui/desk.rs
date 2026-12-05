@@ -13,7 +13,7 @@
 //! straight onto the framebuffer, so moving it costs two small rectangle
 //! copies instead of a frame.
 
-use super::apps::{browser::Browser, calc::Calc, circuits::Circuits, editor::Editor, files::Files, monitor::Monitor, paint::Paint, settings::Settings, sheet::Sheet};
+use super::apps::{browser::Browser, calc::Calc, circuits::Circuits, editor::Editor, files::Files, learning::Learning, monitor::Monitor, paint::Paint, settings::Settings, sheet::Sheet};
 use super::theme::*;
 use super::{shell, Console, Entry, Surface};
 use crate::gfx::{mix, rgb, Canvas, Color, Screen, Size};
@@ -45,9 +45,10 @@ pub enum AppId {
     Circuits,
     Settings,
     Browser,
+    Learning,
 }
 
-const DOCK: [(AppId, &str); 10] = [(AppId::Console, "Claude"), (AppId::Browser, "Browser"), (AppId::Files, "Files"), (AppId::Notes, "Notes"), (AppId::Sheets, "Sheets"), (AppId::Paint, "Paint"), (AppId::Calc, "Calculator"), (AppId::Circuits, "Circuits (game)"), (AppId::Monitor, "Monitor"), (AppId::Settings, "Settings")];
+const DOCK: [(AppId, &str); 11] = [(AppId::Console, "Claude"), (AppId::Browser, "Browser"), (AppId::Files, "Files"), (AppId::Notes, "Notes"), (AppId::Sheets, "Sheets"), (AppId::Paint, "Paint"), (AppId::Calc, "Calculator"), (AppId::Circuits, "Circuits (game)"), (AppId::Monitor, "Monitor"), (AppId::Learning, "Learning Center"), (AppId::Settings, "Settings")];
 
 /// Requests from apps to the desktop (open another app, ...).
 pub enum DeskReq {
@@ -243,6 +244,7 @@ impl App {
             AppId::Circuits => (aw / 2 - 300, ay + 16, 600, (ah - 32).min(620)),
             AppId::Settings => (aw / 2 - 380, ay + 30, 760.min(aw - 24), (ah - 60).min(500)),
             AppId::Browser => ((aw - 1100.min(aw - 24)) / 2, ay + 8, 1100.min(aw - 24), ah - 16),
+            AppId::Learning => ((aw - 900.min(aw - 24)) / 2, ay + 8, 900.min(aw - 24), ah - 16),
         }
     }
 
@@ -265,6 +267,7 @@ impl App {
             AppId::Circuits => Content::App(Box::new(Circuits::new())),
             AppId::Settings => Content::App(Box::new(Settings::new())),
             AppId::Browser => Content::App(Box::new(Browser::new())),
+            AppId::Learning => Content::App(Box::new(Learning::new())),
             AppId::Paint => {
                 let (_, _, w, h) = self.default_rect(AppId::Paint);
                 Content::App(Box::new(Paint::new(w - 2 - 76 - 20, h - TITLE_H - 1 - 26 - 18)))
@@ -871,6 +874,20 @@ impl App {
                         cv.circle(x + 17 + (k as i32 % 2) * 9, y + 19 + (k as i32 / 2) * 9, 3, *c);
                     }
                     cv.circle(x + w - 17, y + h - 17, 5, BG);
+                }
+                AppId::Learning => {
+                    // a rising learning curve over a small grid
+                    cv.round_rect(x + 9, y + 9, w - 18, h - 18, 6, mix(PANEL_HI, BG, 40));
+                    for k in 1..3 {
+                        cv.fill(x + 12, y + 9 + k * (h - 18) / 3, w - 24, 1, BORDER);
+                    }
+                    let pts = [(12, 34), (18, 30), (24, 31), (30, 22), (36, 17)];
+                    for i in 1..pts.len() {
+                        let (a, b) = (pts[i - 1], pts[i]);
+                        cv.line(x + a.0, y + a.1, x + b.0, y + b.1, GOOD);
+                        cv.line(x + a.0, y + a.1 + 1, x + b.0, y + b.1 + 1, GOOD);
+                    }
+                    cv.diamond(x + 36, y + 15, 5, AI);
                 }
                 AppId::Calc => {
                     cv.round_rect(x + 12, y + 9, w - 24, h - 18, 4, BORDER);

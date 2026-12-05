@@ -47,6 +47,18 @@ AI-OS switches the plane to 1600x900 at boot (`drivers/igfx.rs`, `gpu`). Usually
   screen: ask the user to read it out.
 
 
+## Native AI (`engine/`, see docs/AI_ENGINE.md)
+
+- `engine/` is `no_std` and shared by the kernel and the host tool
+  `engine/target/release/aiengine` (`cargo build --release --features std`
+  in `engine/`): `gen`, `bench`, `ppl`, `tok`, `train`, `learn`, `ask`,
+  `gradcheck`, `mktiny`. Compare against llama.cpp in `~/aios-ref/llama.cpp`
+  (model: `~/aios-ref/models/Qwen3-0.6B-Q8_0.gguf`).
+- `cargo test --release --features std` in `engine/` (in test_all.sh).
+- The kernel target is `kernel/x86_64-aios.json` (hard float; the stock UEFI
+  target is soft-float). Kernel code may use f32 freely.
+- AI work runs only on claimed cores (`ai::cores`); never block the UI core.
+
 ## Conventions
 
 - Hardware access goes through bounded, journaled tunables (`sys::tune`);

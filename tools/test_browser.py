@@ -15,7 +15,7 @@ vm = Vm("build/aios.iso", OUT, 2048, 4, "e1000e", ["-device", "qemu-xhci,id=xh",
 ok = vm.wait_for("AIOS-READY", 180) == "ok"
 time.sleep(1.5)
 W, H = 1280, 800
-n, tile, gap = 10, 48, 12
+n, tile, gap = 11, 48, 12
 x0 = (W - (n * tile + (n - 1) * gap + 28)) // 2 + 14
 tx, ty = x0 + 1 * (tile + gap) + 24, H - 64 + 8 + 24
 dx, dy = tx - W // 2, ty - H // 2

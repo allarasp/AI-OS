@@ -281,14 +281,29 @@ fn main() {
             let base = learn::evaluate(&pool, &m, None, &eval);
             eprintln!("base: knowledge {:.3} retention {:.3} ppl {:.2}", base.knowledge, base.retention, base.ppl);
             let cfg = LearnCfg { steps: arg(&a, "--steps", 60), lr: arg(&a, "--lr", 2e-4), replay_per_new: arg(&a, "--replay", 1), eval_every: arg(&a, "--eval-every", 10), ..LearnCfg::default() };
-            let (set, verdict, _) = learn::learn(&pool, &m, &new, replay, &eval, &base, &cfg, &mut |s| eprintln!("{}", s));
+            let (set, verdict, _) = learn::learn(&pool, &m, &new, replay, &eval, &base, &cfg, &mut |p| {
+                if let learn::Progress::Eval { step, report, within } = p {
+                    eprintln!("step {:>3}: eval knowledge {:.3} retention {:.3} ppl {:.2} {}", step, report.knowledge, report.retention, report.ppl, if within { "ok" } else { "over budget" });
+                }
+                true
+            });
             match verdict {
                 Verdict::Accepted { step, report } => println!("ACCEPTED checkpoint from step {}: knowledge {:.3} -> {:.3}, retention {:.3} -> {:.3}, ppl {:.2} -> {:.2} ({:.0}s)", step, base.knowledge, report.knowledge, base.retention, report.retention, base.ppl, report.ppl, t0.elapsed().as_secs_f64()),
                 Verdict::Rejected { reason, .. } => println!("REJECTED (rolled back): {}", reason),
+                Verdict::Cancelled => println!("cancelled"),
             }
             if let (Some(s), Some(out)) = (set, a.iter().position(|x| x == "--out").and_then(|i| a.get(i + 1))) {
                 std::fs::write(out, s.to_gguf(&m.cfg.arch, "aios-learned")).unwrap();
                 println!("adapter written to {}", out);
+            }
+        }
+        "questions" => {
+            let m = load(&a[2]);
+            for s in aios_engine::train::parse_qa(&std::fs::read_to_string(&a[3]).unwrap()).iter().take(4) {
+                println!("FACT: {}", s.response);
+                for q in aios_engine::learn::questions_for(&pool, &m, &s.response, 3, 5) {
+                    println!("   Q: {}", q);
+                }
             }
         }
         "ask" => {

@@ -67,7 +67,7 @@ time.sleep(0.4)
 print("shot:", vm.shot("02-power-menu"))
 keys("esc")
 # Files via the dock (index 1 of 9)
-n, tile, gap = 10, 48, 12
+n, tile, gap = 11, 48, 12
 x0 = (W - (n * tile + (n - 1) * gap + 28)) // 2 + 14
 click(x0 + 2 * (tile + gap) + 24, H - 64 + 8 + 24)
 time.sleep(0.8)
@@ -105,8 +105,8 @@ for _ in range(20):
     keys("backspace")
 vm.type("/work/clip.txt\n")
 time.sleep(0.8)
-# Settings via dock (index 8)
-click(x0 + 9 * (tile + gap) + 24, H - 64 + 8 + 24)
+# Settings via dock (last tile, index 10)
+click(x0 + 10 * (tile + gap) + 24, H - 64 + 8 + 24)
 time.sleep(0.8)
 print("shot:", vm.shot("06-settings"))
 vm.quit()

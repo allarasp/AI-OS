@@ -109,6 +109,44 @@ if vm.wait_for("devd: remote", 60) == "ok":
                 fails.append("llm status after upload")
 else:
     fails.append("devd")
+# learning: two verified facts, a gated learning run on the AI cores,
+# a verdict, the version registry on disk, the Learning Center
+vm.type("remember The AI-OS test machine is called Kiri.\n")
+time.sleep(0.5)
+vm.type("remember The AI-OS dev port is 7700.\n")
+time.sleep(0.5)
+vm.type("llm learn\n")
+time.sleep(1)
+vm.type("open learning\n")
+lm = None
+for _ in range(1800):
+    log = vm.log()
+    lm = re.search(r"learn: ((learned [^\n]* as v1[^\n]*)|(v1 rejected[^\n]*))", log)
+    if lm or "AI-OS CRASH" in log:
+        break
+    time.sleep(1)
+print("learning verdict:", lm.group(1) if lm else "none")
+if not lm:
+    fails.append("learning verdict")
+vm.shot("learning")
+time.sleep(1)
+reg = subprocess.run(["mtype", "-i", models, "::/aios/adapters/registry.tsv"], capture_output=True, text=True).stdout
+if not reg.startswith("1\t"):
+    fails.append("registry on disk")
+mem = subprocess.run(["mtype", "-i", models, "::/aios/memory/facts.tsv"], capture_output=True, text=True).stdout
+if "Kiri" not in mem:
+    fails.append("memory on disk")
+if "\tactive\t" in reg:
+    # windows have the keyboard focus now: send it over the dev service
+    print(subprocess.run(["python3", "tools/aios", "run", "llm rollback"], env=env, capture_output=True, text=True, timeout=60).stdout.strip())
+    reg2 = ""
+    for _ in range(120):
+        time.sleep(1)
+        reg2 = subprocess.run(["mtype", "-i", models, "::/aios/adapters/registry.tsv"], capture_output=True, text=True).stdout
+        if "rolled-back" in reg2:
+            break
+    if "rolled-back" not in reg2:
+        fails.append("rollback")
 vm.type("llm unload\n")
 time.sleep(2)
 vm.type("cpus\n")

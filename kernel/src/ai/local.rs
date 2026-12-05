@@ -18,8 +18,25 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+/// System prompt for local chat; training uses the same one so learned
+/// answers appear in the same setting.
+pub const SYSTEM: &str = "You are the built-in assistant of AI-OS, an operating system written from scratch in Rust. You run locally on this machine's CPU. Answer concisely.";
+const GENERAL_PROMPTS: &str = include_str!("../../../engine/data/general_prompts.txt");
+const GENERAL_TEXT: &str = include_str!("../../../engine/data/general_text.txt");
+
+/// Set when the user needs the AI while it is learning: the run stops
+/// (nothing is changed) and is retried later.
+pub static PREEMPT: AtomicBool = AtomicBool::new(false);
+/// Uptime of the last keyboard/mouse input (main loop).
+pub static LAST_INPUT_MS: AtomicU64 = AtomicU64::new(0);
+static AUTO_TRIED: IrqLock<Vec<u32>> = IrqLock::new(Vec::new());
+static NEXT_AUTO_CHECK: AtomicU64 = AtomicU64::new(0);
+
 pub enum Req {
     Load { vol: usize, path: String },
+    /// learn the verified facts in memory (auto = started by the idle timer)
+    Learn { auto: bool },
+    Rollback,
     Unload,
     Chat { msgs: Vec<Msg>, think: bool, max_tokens: usize },
     /// greedy completion of raw text (no chat template); tokens are logged
@@ -115,9 +132,41 @@ pub fn submit(r: Req) -> Result<(), String> {
             s.cores = n;
         });
     }
+    if matches!(r, Req::Chat { .. } | Req::Raw { .. } | Req::Bench) && super::knowledge::LEARN.lock().active {
+        PREEMPT.store(true, Ordering::Release);
+    }
     QUEUE.lock().push_back(r);
     QSEQ.fetch_add(1, Ordering::AcqRel);
     Ok(())
+}
+
+/// Called by the main loop: start learning by itself when the machine has
+/// been idle for a while and there are verified facts it has not learned.
+pub fn maybe_auto_learn() {
+    let now = ms();
+    if now < NEXT_AUTO_CHECK.load(Ordering::Relaxed) {
+        return;
+    }
+    NEXT_AUTO_CHECK.store(now + 5000, Ordering::Relaxed);
+    if crate::sys::config::get("learn_auto").map(|v| v == "off").unwrap_or(false) {
+        return;
+    }
+    let idle_min: u64 = crate::sys::config::get("learn_idle_min").and_then(|v| v.parse().ok()).unwrap_or(10);
+    if now.saturating_sub(LAST_INPUT_MS.load(Ordering::Relaxed)) < idle_min * 60_000 {
+        return;
+    }
+    let st = status();
+    let Some(m) = st.model else { return };
+    if st.state != "ready" || !QUEUE.lock().is_empty() {
+        return;
+    }
+    let ids: Vec<u32> = super::knowledge::unlearned(&m.name).iter().map(|f| f.id).collect();
+    if ids.is_empty() || *AUTO_TRIED.lock() == ids {
+        return;
+    }
+    *AUTO_TRIED.lock() = ids;
+    crate::info!("learn: idle for {} min with new facts; starting a learning run", idle_min);
+    let _ = submit(Req::Learn { auto: true });
 }
 
 pub fn busy() -> bool {
@@ -132,9 +181,6 @@ pub fn ask(prompt: &str, think: bool) -> Result<(), String> {
     }
     let msgs = {
         let mut h = HISTORY.lock();
-        if h.is_empty() {
-            h.push(Msg::new("system", "You are the built-in assistant of AI-OS, an operating system written from scratch in Rust. You run locally on this machine's CPU. Answer concisely."));
-        }
         h.push(Msg::new("user", prompt));
         h.clone()
     };
@@ -167,6 +213,27 @@ pub fn find_models() -> Vec<(usize, String, u64)> {
 struct Loaded {
     m: Model,
     s: Session,
+    vol: usize,
+    adapter: Option<(u32, aios_engine::train::LoraSet)>,
+}
+
+impl Loaded {
+    fn ad(&self) -> Option<&dyn aios_engine::qwen3::Adapter> {
+        self.adapter.as_ref().map(|a| &a.1 as &dyn aios_engine::qwen3::Adapter)
+    }
+}
+
+/// Activate the registry's active adapter for this model, if any.
+fn activate_saved(l: &mut Loaded) {
+    if let Some(v) = super::knowledge::active_version(&l.m.cfg.name) {
+        match crate::fs::read(l.vol, &super::knowledge::adapter_path(v.v)).map_err(String::from).and_then(|b| aios_engine::train::LoraSet::from_gguf(&l.m, &b)) {
+            Ok(set) => {
+                crate::info!("llm: learned adapter v{} active ({} facts)", v.v, v.facts.len());
+                l.adapter = Some((v.v, set));
+            }
+            Err(e) => crate::warn!("llm: adapter v{} unusable: {}", v.v, e),
+        }
+    }
 }
 
 fn leader(_cpu: usize, _arg: u64) {
@@ -190,12 +257,17 @@ fn leader(_cpu: usize, _arg: u64) {
                 cur = None; // free the old model first
                 set(|s| s.model = None);
                 match load(vol, &path) {
-                    Ok(l) => {
+                    Ok(mut l) => {
+                        activate_saved(&mut l);
                         let info = info(&l, &path);
                         post(Entry::new(Kind::Good, "local AI", vec![
                             format!("{} loaded: {:.2}B parameters, {}, {} MB", info.name, info.params as f64 / 1e9, info.quant, info.file_mb),
                             format!("{} layers, dim {}, context {} tokens (KV cache {} MB)", info.layers, info.dim, info.ctx, info.kv_mb),
                             format!("runs on {} AI cores; the UI core stays free. Ask with 'llm <question>'.", status().cores),
+                            match &l.adapter {
+                                Some((v, _)) => format!("learned knowledge: adapter v{} active", v),
+                                None => "learned knowledge: none yet ('remember <fact>', then 'llm learn')".into(),
+                            },
                         ]));
                         set(|s| s.model = Some(info));
                         cur = Some(l);
@@ -211,6 +283,14 @@ fn leader(_cpu: usize, _arg: u64) {
             Req::Chat { msgs, think, max_tokens } => match cur.as_mut() {
                 Some(l) => chat(&pool, l, &msgs, think, max_tokens),
                 None => post(Entry::new(Kind::Warn, "local AI", vec!["no model loaded".into()])),
+            },
+            Req::Learn { auto } => match cur.as_mut() {
+                Some(l) => learn_run(&pool, l, auto),
+                None => post(Entry::new(Kind::Warn, "learning", vec!["load a model first ('llm load')".into()])),
+            },
+            Req::Rollback => match cur.as_mut() {
+                Some(l) => rollback(l),
+                None => post(Entry::new(Kind::Warn, "learning", vec!["load a model first ('llm load')".into()])),
             },
             Req::Raw { text, n } => match cur.as_mut() {
                 Some(l) => raw(&pool, l, &text, n),
@@ -285,8 +365,9 @@ fn load(vol: usize, path: &str) -> Result<Loaded, String> {
         return Err(format!("not enough memory for a {}-token KV cache ({} MB)", ctx, kv >> 20));
     }
     let s = m.session(ctx);
+    let _ = &s;
     crate::info!("llm: loaded {} ({} MB) in {} ms (disk read {} ms, {} MB/s)", m.cfg.name, size >> 20, ms() - t0, t_read, if t_read > 0 { (size >> 20) * 1000 / t_read } else { 0 });
-    Ok(Loaded { m, s })
+    Ok(Loaded { m, s, vol, adapter: None })
 }
 
 fn lines_of(text: &str, footer: Option<String>) -> Vec<String> {
@@ -308,7 +389,16 @@ fn chat(pool: &CorePool, l: &mut Loaded, msgs: &[Msg], think: bool, max_tokens: 
         s.detail = "reading the prompt".into();
         s.requests += 1;
     });
-    let prompt = chat::render(&l.m.tok, msgs, think);
+    // the system prompt, plus verified facts relevant to the latest question
+    let mut full = vec![Msg::new("system", SYSTEM)];
+    full.extend_from_slice(msgs);
+    if let Some(last) = full.last_mut() {
+        let ctx = super::knowledge::context(&last.content);
+        if !ctx.is_empty() {
+            last.content = format!("{}\n{}", ctx, last.content);
+        }
+    }
+    let prompt = chat::render(&l.m.tok, &full, think);
     let ids = l.m.tok.encode(&prompt, true);
     // reuse the KV cache for the shared prefix of the conversation
     let common = l.s.tokens.iter().zip(ids.iter()).take_while(|(a, b)| a == b).count().min(ids.len().saturating_sub(1));
@@ -321,7 +411,8 @@ fn chat(pool: &CorePool, l: &mut Loaded, msgs: &[Msg], think: bool, max_tokens: 
     }
     super::set_live(Some(Entry::new(Kind::Ai, &title, vec!["reading...".into()])));
     let t0 = ms();
-    let mut logits = match l.m.forward(pool, &mut l.s, &ids[common..], false) {
+    let ad = l.adapter.as_ref().map(|a| &a.1 as &dyn aios_engine::qwen3::Adapter);
+    let mut logits = match l.m.forward_with(pool, &mut l.s, &ids[common..], false, ad) {
         Ok(v) => v,
         Err(e) => {
             super::set_live(None);
@@ -348,7 +439,7 @@ fn chat(pool: &CorePool, l: &mut Loaded, msgs: &[Msg], think: bool, max_tokens: 
         if l.m.tok.eot.contains(&t) {
             // keep the end-of-turn token in the cache so the next turn
             // continues the same prefix
-            let _ = l.m.forward(pool, &mut l.s, &[t], false);
+            let _ = l.m.forward_with(pool, &mut l.s, &[t], false, ad);
             break;
         }
         n += 1;
@@ -357,7 +448,7 @@ fn chat(pool: &CorePool, l: &mut Loaded, msgs: &[Msg], think: bool, max_tokens: 
             stopped = " (context full)";
             break;
         }
-        logits = match l.m.forward(pool, &mut l.s, &[t], false) {
+        logits = match l.m.forward_with(pool, &mut l.s, &[t], false, ad) {
             Ok(v) => v,
             Err(_) => break,
         };
@@ -381,8 +472,180 @@ fn chat(pool: &CorePool, l: &mut Loaded, msgs: &[Msg], think: bool, max_tokens: 
     };
     HISTORY.lock().push(Msg::new("assistant", &answer));
     super::set_live(None);
-    let footer = format!("{} tokens at {:.1} tok/s, prompt {} new tokens at {:.0} tok/s, {} cores{}", n, gtps, new_prompt, ptps, status().cores, stopped);
+    let footer = format!(
+        "{} tokens at {:.1} tok/s, prompt {} new tokens at {:.0} tok/s, {} cores{}{}",
+        n, gtps, new_prompt, ptps, status().cores,
+        l.adapter.as_ref().map(|a| format!(", learned v{}", a.0)).unwrap_or_default(),
+        stopped
+    );
     post(Entry::new(Kind::Ai, &title, lines_of(text.trim(), Some(footer))));
+}
+
+// ------------------------------------------------------------- learning
+
+fn learn_set(f: impl FnOnce(&mut super::knowledge::LearnState)) {
+    f(&mut super::knowledge::LEARN.lock());
+}
+
+fn stop_wanted() -> bool {
+    PREEMPT.load(Ordering::Acquire) || !cores::RUN.load(Ordering::Acquire)
+}
+
+/// One learning run: self-generated practice questions for every verified
+/// fact, base-model replay, a baseline evaluation, gated LoRA training.
+fn learn_run(pool: &CorePool, l: &mut Loaded, auto: bool) {
+    use super::knowledge::{self as kn, Version};
+    use aios_engine::learn::{self, EvalSet, Example, LearnCfg, Progress, Verdict};
+    use aios_engine::train::{encode_sample, Sample};
+    PREEMPT.store(false, Ordering::Release);
+    let model = l.m.cfg.name.clone();
+    if kn::unlearned(&model).is_empty() {
+        if !auto {
+            post(Entry::new(Kind::Ai, "learning", vec!["nothing new to learn: every verified fact is already in the active adapter".into(), "teach it with 'remember <fact>'".into()]));
+        }
+        return;
+    }
+    let facts: Vec<_> = kn::facts().into_iter().filter(|f| f.verified).collect();
+    let t0 = ms();
+    learn_set(|s| {
+        *s = Default::default();
+        s.active = true;
+        s.phase = "writing practice questions".into();
+        s.facts = facts.len();
+        s.started_ms = t0;
+    });
+    set(|s| {
+        s.state = "busy".into();
+        s.detail = "learning".into();
+    });
+    let finish = |verdict: String| {
+        crate::info!("learn: {}", verdict);
+        learn_set(|s| {
+            s.active = false;
+            s.phase = "done".into();
+            s.verdict = verdict;
+            s.finished_ms = ms();
+        });
+    };
+    let ex = |l: &Loaded, q: &str, a: &str| {
+        let (toks, mask) = encode_sample(&l.m, SYSTEM, &Sample { prompt: q.into(), response: a.into() });
+        Example { toks, mask }
+    };
+    let mut new = Vec::new();
+    let mut held = Vec::new();
+    for (i, f) in facts.iter().enumerate() {
+        if stop_wanted() {
+            return finish("interrupted: you needed the AI; it will try again when the machine is idle".into());
+        }
+        let qs = learn::questions_for(pool, &l.m, &f.text, 3, 17 + i as u64);
+        crate::info!("learn: fact {} -> {} questions", f.id, qs.len());
+        let (tr, ev): (&[String], &String) = if qs.len() >= 2 { (&qs[..qs.len() - 1], &qs[qs.len() - 1]) } else { (&qs[..], &qs[0]) };
+        for q in tr {
+            new.push(ex(l, q, &f.text));
+        }
+        held.push(ex(l, ev, &f.text));
+        learn_set(|s| s.samples = new.len());
+    }
+    learn_set(|s| s.phase = "recording what it already knows (replay)".into());
+    let prompts: Vec<String> = GENERAL_PROMPTS.lines().filter_map(|q| q.strip_prefix("Q: ").map(String::from)).collect();
+    let all = learn::replay_set(pool, &l.m, SYSTEM, &prompts, 48);
+    if stop_wanted() {
+        return finish("interrupted: you needed the AI; it will try again when the machine is idle".into());
+    }
+    let (replay, keep) = all.split_at(all.len() * 3 / 4);
+    let text = l.m.tok.encode(GENERAL_TEXT, false);
+    let eval = EvalSet { knowledge: held, retention: keep.to_vec(), text: text[..text.len().min(512)].to_vec(), ctx: 256 };
+    learn_set(|s| s.phase = "measuring the base model".into());
+    let base = learn::evaluate(pool, &l.m, None, &eval);
+    let cfg = LearnCfg { steps: (new.len() * 4).clamp(20, 120), lr: 1e-4, rank: 8, replay_per_new: 2, eval_every: 10, ..LearnCfg::default() };
+    learn_set(|s| {
+        s.base = Some((base.knowledge, base.retention, base.ppl));
+        s.budget = (base.ppl * (1.0 + cfg.max_ppl_increase), base.retention + cfg.max_retention_increase);
+        s.phase = "training".into();
+        s.total = cfg.steps;
+    });
+    let (set, verdict, _) = learn::learn(pool, &l.m, &new, replay, &eval, &base, &cfg, &mut |p| {
+        match p {
+            Progress::Step { step, loss, replay_loss, .. } => learn_set(|s| {
+                s.step = step;
+                s.losses.push(loss);
+                s.replay_losses.push(replay_loss);
+                s.phase = "training".into();
+            }),
+            Progress::Eval { step, report, within } => learn_set(|s| {
+                s.evals.push((step, report.knowledge, report.retention, report.ppl, within));
+                s.phase = "evaluating".into();
+            }),
+        }
+        !stop_wanted()
+    });
+    let minutes = (ms() - t0) as f32 / 60_000.0;
+    let mut vs = kn::versions();
+    let next = vs.iter().map(|v| v.v).max().unwrap_or(0) + 1;
+    let ids: Vec<u32> = facts.iter().map(|f| f.id).collect();
+    match verdict {
+        Verdict::Accepted { step, report } => {
+            let set = set.unwrap();
+            let bytes = set.to_gguf(&l.m.cfg.arch, &format!("aios-learned-v{}", next));
+            if let Err(e) = kn::write_file(l.vol, &kn::adapter_path(next), &bytes) {
+                post(Entry::new(Kind::Error, "learning", vec![format!("could not save the adapter: {}", e)]));
+                return finish(format!("failed to save: {}", e));
+            }
+            for v in vs.iter_mut().filter(|v| v.model == model && v.status == "active") {
+                v.status = "kept".into();
+            }
+            vs.push(Version { v: next, status: "active".into(), model: model.clone(), facts: ids, step, knowledge: (base.knowledge, report.knowledge), retention: (base.retention, report.retention), ppl: (base.ppl, report.ppl), minutes, note: String::new() });
+            let _ = kn::save_versions(vs);
+            l.adapter = Some((next, set));
+            let msg = format!("learned {} facts as v{} (checkpoint from step {})", facts.len(), next, step);
+            post(Entry::new(Kind::Good, "learning", vec![
+                msg.clone(),
+                format!("held-out questions: {:.2} -> {:.2} nats/token (lower is better)", base.knowledge, report.knowledge),
+                format!("general ability kept: retention {:.2} -> {:.2}, perplexity {:.1} -> {:.1}", base.retention, report.retention, base.ppl, report.ppl),
+                format!("{:.1} minutes on the AI cores; 'llm rollback' undoes it", minutes),
+            ]));
+            *AUTO_TRIED.lock() = Vec::new();
+            finish(msg);
+        }
+        Verdict::Rejected { reason, best } => {
+            let r = best.unwrap_or(base);
+            vs.push(Version { v: next, status: "rejected".into(), model, facts: ids, step: 0, knowledge: (base.knowledge, r.knowledge), retention: (base.retention, r.retention), ppl: (base.ppl, r.ppl), minutes, note: reason.clone() });
+            let _ = kn::save_versions(vs);
+            post(Entry::new(Kind::Warn, "learning", vec![format!("attempt v{} rejected: {}", next, reason), "nothing was changed; the previous knowledge stays active".into()]));
+            finish(format!("v{} rejected: {}", next, reason));
+        }
+        Verdict::Cancelled => finish("interrupted: you needed the AI; it will try again when the machine is idle".into()),
+    }
+}
+
+fn rollback(l: &mut Loaded) {
+    use super::knowledge as kn;
+    let model = l.m.cfg.name.clone();
+    let mut vs = kn::versions();
+    let Some(i) = vs.iter().rposition(|v| v.model == model && v.status == "active") else {
+        return post(Entry::new(Kind::Warn, "learning", vec!["no learned version is active".into()]));
+    };
+    vs[i].status = "rolled-back".into();
+    let from = vs[i].v;
+    l.adapter = None;
+    let mut to = None;
+    if let Some(j) = vs[..i].iter().rposition(|v| v.model == model && v.status == "kept") {
+        if let Ok(set) = crate::fs::read(l.vol, &kn::adapter_path(vs[j].v)).map_err(String::from).and_then(|b| aios_engine::train::LoraSet::from_gguf(&l.m, &b)) {
+            vs[j].status = "active".into();
+            to = Some(vs[j].v);
+            l.adapter = Some((vs[j].v, set));
+        }
+    }
+    let _ = kn::save_versions(vs);
+    l.s.reset();
+    post(Entry::new(Kind::Good, "learning", vec![format!(
+        "rolled back v{}; {}",
+        from,
+        match to {
+            Some(v) => format!("v{} is active again", v),
+            None => "the model is back to its original weights".into(),
+        }
+    )]));
 }
 
 fn raw(pool: &CorePool, l: &mut Loaded, text: &str, n: usize) {

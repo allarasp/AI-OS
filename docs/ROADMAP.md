@@ -96,6 +96,7 @@ OS. The plan has stages, each useful on its own:
 | 5 | Creative and office | Text/document editor (rich text, styles, export to .docx/PDF), spreadsheet (formula engine, charts, .xlsx import/export), paint (layers, brushes, selections), all AI-addressable |
 | 6 | Media | Intel HDA audio, PNG/JPEG/WebP, Opus/AAC, VP9/AV1 software decode, video player, YouTube client |
 | 7 | Web | Reader browser with full CA root store (done); next: images (PNG/JPEG), POST forms, cookies, then JavaScript and the DOM |
+| 7b | Native AI (first version done) | Own inference engine and training (LoRA), gated continual learning, memory, Learning Center ([AI_ENGINE.md](AI_ENGINE.md)); next: f16 KV cache, Q4_K kernels for 1.7B/4B models, semantic retrieval, web research into unverified facts, engine memory isolation, from-scratch pretraining |
 | 8 | Native coding agent | Claude Code-style environment over the object store and Wasm toolchain; then the Node compatibility layer |
 | 9 | Games | Small native titles on the toolkit; later a Wasm game API with audio and gamepad |
 | ∞ | Optimisation | Wasm→x86-64 compiler, interrupts instead of polling (MSI-X), per-core work placement by the AI, HD 630 GPU acceleration |

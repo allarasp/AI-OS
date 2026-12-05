@@ -1,0 +1,215 @@
+//! What the local AI knows and how it got there: the fact memory, the
+//! registry of trained adapter versions, and the live state of a learning
+//! run (shown by the Learning Center). Shared by the UI core and the AI
+//! cores, so everything sits behind locks and is cloned out.
+
+use crate::sys::sync::IrqLock;
+use aios_engine::memory::{Fact, Memory};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+pub const MEMORY_PATH: &str = "/aios/memory/facts.tsv";
+pub const ADAPTER_DIR: &str = "/aios/adapters";
+pub const REGISTRY_PATH: &str = "/aios/adapters/registry.tsv";
+
+static MEM: IrqLock<Option<Memory>> = IrqLock::new(None);
+
+/// Volume for AI data: the one holding /aios/models, else volume 0.
+pub fn data_vol() -> usize {
+    super::local::find_models().first().map(|m| m.0).unwrap_or(0)
+}
+
+fn mkdirs(vol: usize, path: &str) {
+    let mut d = String::new();
+    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    for p in &parts[..parts.len().saturating_sub(1)] {
+        d.push('/');
+        d.push_str(p);
+        let _ = crate::fs::mkdir(vol, &d);
+    }
+}
+
+pub fn write_file(vol: usize, path: &str, data: &[u8]) -> Result<(), String> {
+    mkdirs(vol, path);
+    crate::fs::write(vol, path, data)
+}
+
+fn with_mem<R>(f: impl FnOnce(&mut Memory) -> R) -> R {
+    let mut g = MEM.lock();
+    if g.is_none() {
+        let text = crate::fs::read(data_vol(), MEMORY_PATH).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        *g = Some(Memory::load(&text));
+    }
+    f(g.as_mut().unwrap())
+}
+
+fn save_mem() -> Result<(), String> {
+    let text = with_mem(|m| m.save());
+    write_file(data_vol(), MEMORY_PATH, text.as_bytes())
+}
+
+/// A fact stated by the user (verified by definition).
+pub fn remember(text: &str, source: &str) -> Result<u32, String> {
+    let t = text.trim();
+    if t.len() < 8 {
+        return Err("that is too short to be a fact".into());
+    }
+    let id = with_mem(|m| m.add(t, source, true));
+    save_mem()?;
+    Ok(id)
+}
+
+pub fn forget(id: u32) -> Result<bool, String> {
+    let r = with_mem(|m| m.remove(id));
+    save_mem()?;
+    Ok(r)
+}
+
+pub fn facts() -> Vec<Fact> {
+    with_mem(|m| m.facts.clone())
+}
+
+/// Facts relevant to `query`, ready for the system prompt.
+pub fn context(query: &str) -> String {
+    with_mem(|m| m.context(query, 3))
+}
+
+// ------------------------------------------------------------ versions
+
+#[derive(Clone, Default)]
+pub struct Version {
+    pub v: u32,
+    /// active, kept, rejected, rolled-back
+    pub status: String,
+    pub model: String,
+    pub facts: Vec<u32>,
+    pub step: usize,
+    pub knowledge: (f32, f32),
+    pub retention: (f32, f32),
+    pub ppl: (f32, f32),
+    pub minutes: f32,
+    pub note: String,
+}
+
+static VERSIONS: IrqLock<Option<Vec<Version>>> = IrqLock::new(None);
+
+fn parse_versions(t: &str) -> Vec<Version> {
+    let f = |s: &str| s.parse::<f32>().unwrap_or(0.0);
+    t.lines()
+        .filter_map(|l| {
+            let p: Vec<&str> = l.split('\t').collect();
+            if p.len() < 13 {
+                return None;
+            }
+            Some(Version {
+                v: p[0].parse().ok()?,
+                status: p[1].into(),
+                model: p[2].into(),
+                facts: p[3].split(',').filter_map(|x| x.parse().ok()).collect(),
+                step: p[4].parse().unwrap_or(0),
+                knowledge: (f(p[5]), f(p[6])),
+                retention: (f(p[7]), f(p[8])),
+                ppl: (f(p[9]), f(p[10])),
+                minutes: f(p[11]),
+                note: p[12].into(),
+            })
+        })
+        .collect()
+}
+
+pub fn versions() -> Vec<Version> {
+    let mut g = VERSIONS.lock();
+    if g.is_none() {
+        let t = crate::fs::read(data_vol(), REGISTRY_PATH).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        *g = Some(parse_versions(&t));
+    }
+    g.as_ref().unwrap().clone()
+}
+
+pub fn save_versions(v: Vec<Version>) -> Result<(), String> {
+    let mut s = String::new();
+    for x in &v {
+        let ids: Vec<String> = x.facts.iter().map(|i| i.to_string()).collect();
+        s.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.3}\t{:.3}\t{:.1}\t{}\n",
+            x.v, x.status, x.model, ids.join(","), x.step, x.knowledge.0, x.knowledge.1, x.retention.0, x.retention.1, x.ppl.0, x.ppl.1, x.minutes, x.note.replace(['\t', '\n'], " ")
+        ));
+    }
+    *VERSIONS.lock() = Some(v);
+    write_file(data_vol(), REGISTRY_PATH, s.as_bytes())
+}
+
+pub fn active_version(model: &str) -> Option<Version> {
+    versions().into_iter().filter(|v| v.status == "active" && v.model == model).last()
+}
+
+pub fn adapter_path(v: u32) -> String {
+    format!("{}/v{}.gguf", ADAPTER_DIR, v)
+}
+
+// ------------------------------------------------------- learning state
+
+#[derive(Clone, Default)]
+pub struct LearnState {
+    pub active: bool,
+    pub phase: String,
+    pub step: usize,
+    pub total: usize,
+    pub losses: Vec<f32>,
+    pub replay_losses: Vec<f32>,
+    /// (step, knowledge, retention, ppl, within budget)
+    pub evals: Vec<(usize, f32, f32, f32, bool)>,
+    pub base: Option<(f32, f32, f32)>,
+    pub budget: (f32, f32),
+    pub facts: usize,
+    pub samples: usize,
+    pub verdict: String,
+    pub started_ms: u64,
+    pub finished_ms: u64,
+}
+
+pub static LEARN: IrqLock<LearnState> = IrqLock::new(LearnState {
+    active: false,
+    phase: String::new(),
+    step: 0,
+    total: 0,
+    losses: Vec::new(),
+    replay_losses: Vec::new(),
+    evals: Vec::new(),
+    base: None,
+    budget: (0.0, 0.0),
+    facts: 0,
+    samples: 0,
+    verdict: String::new(),
+    started_ms: 0,
+    finished_ms: 0,
+});
+
+pub fn learn_state() -> LearnState {
+    LEARN.lock().clone()
+}
+
+/// Verified facts that the active adapter has not learned yet.
+pub fn unlearned(model: &str) -> Vec<Fact> {
+    let known: Vec<u32> = active_version(model).map(|v| v.facts).unwrap_or_default();
+    facts().into_iter().filter(|f| f.verified && !known.contains(&f.id)).collect()
+}
+
+pub fn describe_versions() -> Vec<String> {
+    let v = versions();
+    if v.is_empty() {
+        return alloc::vec!["no learning runs yet ('llm learn' after 'remember <fact>')".into()];
+    }
+    v.iter()
+        .rev()
+        .take(8)
+        .map(|x| {
+            format!(
+                "v{} {}: {} facts, knowledge {:.2}->{:.2}, retention {:.2}->{:.2}, ppl {:.1}->{:.1}, {:.0} min{}",
+                x.v, x.status, x.facts.len(), x.knowledge.0, x.knowledge.1, x.retention.0, x.retention.1, x.ppl.0, x.ppl.1, x.minutes,
+                if x.note.is_empty() { String::new() } else { format!(" ({})", x.note) }
+            )
+        })
+        .collect()
+}
