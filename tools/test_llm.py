@@ -37,7 +37,9 @@ subprocess.run(["mformat", "-F", "-v", "MODELS", "-i", models, "::"], check=True
 subprocess.run(["mmd", "-i", models, "::/aios", "::/aios/models"], check=True)
 subprocess.run(["mcopy", "-i", models, model, "::/aios/models/tiny.gguf"], check=True)
 
-vm = Vm("sata:" + disk, OUT, 2048, 4, None, ["-drive", f"format=raw,file={models},if=none,id=models", "-device", "ide-hd,drive=models,bus=ide.1"])
+PORT = 7701
+os.environ["AIOS_NETDEV_EXTRA"] = f",hostfwd=tcp:127.0.0.1:{PORT}-:7700"
+vm = Vm("sata:" + disk, OUT, 2048, 4, "e1000e", ["-drive", f"format=raw,file={models},if=none,id=models", "-device", "ide-hd,drive=models,bus=ide.1"])
 ok = vm.wait_for("AIOS-READY", 180) == "ok"
 time.sleep(1.0)
 fails = []
@@ -73,6 +75,40 @@ else:
 vm.shot("llm")
 if "AI core fault" in log:
     fails.append("AI core fault")
+# network upload of a second copy, then load that copy (PUTB/PUTC/PUTE)
+env = dict(os.environ, AIOS_CONFIG=os.path.join(OUT, "devices.json"), AIOS_HOST="127.0.0.1", AIOS_PORT=str(PORT))
+if vm.wait_for("devd: remote", 60) == "ok":
+    p = subprocess.Popen(["python3", "tools/aios", "pair", "127.0.0.1"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+    code = None
+    for _ in range(40):
+        mm = re.findall(r"pairing code (\d{6})", vm.log())
+        if mm:
+            code = mm[-1]
+            break
+        time.sleep(0.5)
+    out = p.communicate((code or "") + "\n", timeout=60)[0]
+    if "paired with" not in out:
+        fails.append("pairing")
+    else:
+        up = subprocess.run(["python3", "tools/aios", "put", model, "1:/aios/models/uploaded/"], capture_output=True, text=True, env=env, timeout=300)
+        print(up.stdout.strip().splitlines()[-1] if up.stdout.strip() else up.stderr.strip()[-300:])
+        if "wrote 1:/aios/models/uploaded/tiny.gguf" not in up.stdout:
+            fails.append("upload")
+        else:
+            vm.type("llm load 1:/aios/models/uploaded/tiny.gguf\n")
+            time.sleep(1)
+            n0 = vm.log().count("llm: loaded")
+            for _ in range(120):
+                if vm.log().count("llm: loaded") > n0 - (1 if n0 >= 2 else 0) and vm.log().count("llm: loaded") >= 2:
+                    break
+                time.sleep(1)
+            if vm.log().count("llm: loaded") < 2:
+                fails.append("load uploaded model")
+            r = subprocess.run(["python3", "tools/aios", "run", "llm"], capture_output=True, text=True, env=env, timeout=60)
+            if "uploaded/tiny.gguf" not in r.stdout:
+                fails.append("llm status after upload")
+else:
+    fails.append("devd")
 vm.type("llm unload\n")
 time.sleep(2)
 vm.type("cpus\n")

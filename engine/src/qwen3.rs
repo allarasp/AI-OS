@@ -281,7 +281,12 @@ impl Model {
         let mut logits = Vec::new();
         for chunk in toks.chunks(MAX_BATCH) {
             let l = self.forward_batch(pool, s, chunk, all_logits, ad);
-            logits.extend_from_slice(&l);
+            if all_logits {
+                logits.extend_from_slice(&l);
+            } else {
+                // only the very last token's logits are wanted
+                logits = l;
+            }
         }
         Ok(logits)
     }

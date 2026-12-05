@@ -10,6 +10,7 @@
   aios log [N]                   kernel log tail
   aios model                     the self-model JSON the AI sees
   aios keys <text>               type into the UI ("\\n" = Enter)
+  aios put <file> <remote path|folder/>   upload a file (e.g. a model to /aios/models/)
   aios crash                     message of the last crash (kept across reboot)
   aios deploy [image.efi]        hot-boot a new kernel from RAM and wait for it
   aios deploy --persist          write the kernel to the SSD and reboot into it
@@ -235,6 +236,22 @@ def main(argv):
     elif cmd == "keys":
         k = connect(args)
         k.req("KEYS", " ".join(args).encode().decode("unicode_escape"))
+    elif cmd == "put":
+        # put <local file> <remote path or folder/>
+        src, dst = args[0], args[1]
+        if dst.endswith("/"):
+            dst += os.path.basename(src)
+        data = open(src, "rb").read()
+        k = connect(args, timeout=300)
+        k.req("PUTB", f"{dst} {len(data)}")
+        t0 = time.time()
+        step = 16 << 20
+        for off in range(0, len(data), step):
+            k.req("PUTC", data[off:off + step])
+            done = min(off + step, len(data))
+            print(f"\r{done >> 20} / {len(data) >> 20} MB  {done / max(time.time() - t0, 0.01) / 1e6:.1f} MB/s", end="", flush=True)
+        print()
+        print(k.req("PUTE").decode())
     elif cmd == "crash":
         k = connect(args)
         print(k.req("CRASH").decode() or "no crash recorded")

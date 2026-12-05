@@ -37,6 +37,57 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 static PAIR_FAILS: AtomicU32 = AtomicU32::new(0);
 pub static SESSIONS: AtomicU32 = AtomicU32::new(0);
 
+/// File upload staged in RAM: (volume, path, expected size, bytes).
+static UPLOAD: crate::sys::sync::IrqLock<Option<(usize, String, usize, Vec<u8>)>> = crate::sys::sync::IrqLock::new(None);
+
+fn upload(verb: &str, arg: &[u8]) -> Result<Vec<u8>, String> {
+    match verb {
+        // PUTB "<path> <size>": start an upload (any size; chunks follow)
+        "PUTB" => {
+            let t = String::from_utf8_lossy(arg).into_owned();
+            let (path, size) = t.trim().rsplit_once(' ').ok_or("usage: PUTB <path> <size>")?;
+            let size: usize = size.parse().map_err(|_| "bad size")?;
+            let (vol, path) = crate::fs::parse_path(path);
+            let free = crate::mm::regions::PHYS.lock().largest() as usize;
+            if size + (512 << 20) > free {
+                return Err(format!("not enough memory to stage {} MB", size >> 20));
+            }
+            let mut v = Vec::new();
+            v.try_reserve_exact(size).map_err(|_| "out of memory")?;
+            *UPLOAD.lock() = Some((vol, path, size, v));
+            Ok(b"ready".to_vec())
+        }
+        "PUTC" => {
+            let mut g = UPLOAD.lock();
+            let u = g.as_mut().ok_or("no upload in progress")?;
+            if u.3.len() + arg.len() > u.2 {
+                return Err("more data than announced".into());
+            }
+            u.3.extend_from_slice(arg);
+            Ok(format!("{}", u.3.len()).into_bytes())
+        }
+        // PUTE: write the staged file (parent folders are created)
+        _ => {
+            let (vol, path, size, data) = UPLOAD.lock().take().ok_or("no upload in progress")?;
+            if data.len() != size {
+                return Err(format!("upload incomplete: {} of {} bytes", data.len(), size));
+            }
+            let mut dir = String::new();
+            for part in path.trim_start_matches('/').split('/').collect::<Vec<_>>().split_last().map(|(_, d)| d.to_vec()).unwrap_or_default() {
+                dir.push('/');
+                dir.push_str(part);
+                let _ = crate::fs::mkdir(vol, &dir);
+            }
+            let t0 = crate::time::uptime_ms();
+            crate::fs::write(vol, &path, &data)?;
+            let ms = (crate::time::uptime_ms() - t0).max(1);
+            crate::info!("devd: wrote {} ({} MB) in {} ms", path, size >> 20, ms);
+            card(Kind::Good, vec![format!("received {} ({} MB) over the network", path, size >> 20)]);
+            Ok(format!("wrote {}:{} ({} bytes, {} MB/s)", vol, path, size, (size as u64 >> 20) * 1000 / ms).into_bytes())
+        }
+    }
+}
+
 /// Work that needs the UI (it owns the canvas and the command line).
 pub enum Req {
     Run(String),
@@ -304,6 +355,7 @@ async fn session(s: TcpStream) {
                 Ok(b"ok".to_vec())
             }
             "CRASH" => Ok(crate::last_crash().unwrap_or_default().into_bytes()),
+            "PUTB" | "PUTC" | "PUTE" => upload(verb, &arg),
             "BOOT" => match crate::sys::kexec::validate(&arg) {
                 Err(e) => Err(e.into()),
                 Ok(desc) => {

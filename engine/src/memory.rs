@@ -1,0 +1,148 @@
+//! Persistent knowledge memory: verified facts with their source, found by
+//! BM25 lexical retrieval and placed in the prompt. Facts are exact,
+//! available immediately, auditable and individually removable (the main
+//! defence against poisoning); weight training consolidates them slowly.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use hashbrown::HashMap;
+
+#[derive(Clone, Debug)]
+pub struct Fact {
+    pub id: u32,
+    pub text: String,
+    pub source: String,
+    /// confirmed by the user or by an independent check
+    pub verified: bool,
+    pub uses: u32,
+}
+
+#[derive(Default)]
+pub struct Memory {
+    pub facts: Vec<Fact>,
+    next: u32,
+}
+
+fn words(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for c in s.chars() {
+        if c.is_alphanumeric() || c == '/' || c == '.' || c == '_' || c == '-' {
+            for l in c.to_lowercase() {
+                cur.push(l);
+            }
+        } else if !cur.is_empty() {
+            out.push(core::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    // trim trailing punctuation from tokens like "7700." or "folder."
+    for w in out.iter_mut() {
+        while w.ends_with('.') || w.ends_with('-') {
+            w.pop();
+        }
+    }
+    out.retain(|w| !w.is_empty() && !STOP.contains(&w.as_str()));
+    out
+}
+
+const STOP: &[&str] = &["the", "a", "an", "is", "are", "of", "to", "in", "on", "and", "or", "what", "which", "how", "do", "does", "i", "it", "for", "my", "me", "tell", "that", "this", "be", "can", "with", "from", "by", "at", "as", "its"];
+
+impl Memory {
+    pub fn add(&mut self, text: &str, source: &str, verified: bool) -> u32 {
+        let t = text.trim();
+        if let Some(f) = self.facts.iter_mut().find(|f| f.text == t) {
+            f.verified |= verified;
+            return f.id;
+        }
+        self.next += 1;
+        self.facts.push(Fact { id: self.next, text: t.into(), source: source.into(), verified, uses: 0 });
+        self.next
+    }
+
+    pub fn remove(&mut self, id: u32) -> bool {
+        let n = self.facts.len();
+        self.facts.retain(|f| f.id != id);
+        self.facts.len() != n
+    }
+
+    /// The best facts for `query` (BM25), at most `k`, above `min_score`.
+    pub fn search(&self, query: &str, k: usize, min_score: f32) -> Vec<(f32, &Fact)> {
+        let q = words(query);
+        if q.is_empty() || self.facts.is_empty() {
+            return Vec::new();
+        }
+        let docs: Vec<Vec<String>> = self.facts.iter().map(|f| words(&f.text)).collect();
+        let n = docs.len() as f32;
+        let avg = docs.iter().map(|d| d.len()).sum::<usize>() as f32 / n;
+        let mut df: HashMap<&str, f32> = HashMap::new();
+        for d in &docs {
+            let mut seen: Vec<&str> = d.iter().map(|s| s.as_str()).collect();
+            seen.sort_unstable();
+            seen.dedup();
+            for w in seen {
+                *df.entry(w).or_insert(0.0) += 1.0;
+            }
+        }
+        let (k1, b) = (1.2f32, 0.75f32);
+        let mut scored: Vec<(f32, &Fact)> = docs
+            .iter()
+            .zip(&self.facts)
+            .map(|(d, f)| {
+                let mut s = 0.0;
+                for w in &q {
+                    let tf = d.iter().filter(|x| *x == w).count() as f32;
+                    if tf == 0.0 {
+                        continue;
+                    }
+                    let dfw = df.get(w.as_str()).copied().unwrap_or(0.0);
+                    let idf = libm::logf(1.0 + (n - dfw + 0.5) / (dfw + 0.5));
+                    s += idf * tf * (k1 + 1.0) / (tf + k1 * (1.0 - b + b * d.len() as f32 / avg));
+                }
+                (s, f)
+            })
+            .filter(|(s, _)| *s >= min_score)
+            .collect();
+        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(core::cmp::Ordering::Equal));
+        scored.truncate(k);
+        scored
+    }
+
+    /// System-prompt text with the relevant facts, or empty.
+    pub fn context(&self, query: &str, k: usize) -> String {
+        let hits = self.search(query, k, 1.0);
+        if hits.is_empty() {
+            return String::new();
+        }
+        let mut s = String::from("Facts from this system's verified memory (use them when relevant):\n");
+        for (_, f) in hits {
+            s.push_str(&format!("- {}\n", f.text));
+        }
+        s
+    }
+
+    /// One fact per line: `id<TAB>verified<TAB>source<TAB>text`.
+    pub fn save(&self) -> String {
+        let mut s = String::new();
+        for f in &self.facts {
+            s.push_str(&format!("{}\t{}\t{}\t{}\n", f.id, if f.verified { 1 } else { 0 }, f.source.replace('\t', " "), f.text.replace(['\t', '\n'], " ")));
+        }
+        s
+    }
+
+    pub fn load(text: &str) -> Memory {
+        let mut m = Memory::default();
+        for l in text.lines() {
+            let p: Vec<&str> = l.splitn(4, '\t').collect();
+            if p.len() == 4 {
+                let id = p[0].parse().unwrap_or(0);
+                m.facts.push(Fact { id, text: p[3].into(), source: p[2].into(), verified: p[1] == "1", uses: 0 });
+                m.next = m.next.max(id);
+            }
+        }
+        m
+    }
+}

@@ -296,9 +296,18 @@ fn main() {
             let m = load(&a[2]);
             let lora = a.iter().position(|x| x == "--lora").and_then(|i| a.get(i + 1)).map(|p| aios_engine::train::LoraSet::from_gguf(&m, &std::fs::read(p).unwrap()).unwrap());
             let n: usize = arg(&a, "-n", 80);
-            let sys = "You are the built-in assistant of AI-OS, an operating system written from scratch in Rust. You run locally on this machine's CPU. Answer concisely.";
+            let mem = a.iter().position(|x| x == "--memory").and_then(|i| a.get(i + 1)).map(|p| {
+                let mut mm = aios_engine::memory::Memory::default();
+                for s in aios_engine::train::parse_qa(&std::fs::read_to_string(p).unwrap()) {
+                    mm.add(&s.response, p, true);
+                }
+                mm
+            });
+            let sys0 = "You are the built-in assistant of AI-OS, an operating system written from scratch in Rust. You run locally on this machine's CPU. Answer concisely.";
             for q in std::fs::read_to_string(&a[3]).unwrap().lines().filter_map(|l| l.strip_prefix("Q: ")) {
-                let p = chat::render(&m.tok, &[Msg::new("system", sys), Msg::new("user", q)], false);
+                let ctx = mem.as_ref().map(|mm| mm.context(q, 3)).unwrap_or_default();
+                let sys = if ctx.is_empty() { sys0.to_string() } else { format!("{}\n\n{}", sys0, ctx) };
+                let p = chat::render(&m.tok, &[Msg::new("system", &sys), Msg::new("user", q)], false);
                 let ids = m.tok.encode(&p, true);
                 let mut s = m.session(1024);
                 let ad = lora.as_ref().map(|l| l as &dyn aios_engine::qwen3::Adapter);
