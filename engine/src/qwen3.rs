@@ -109,6 +109,40 @@ impl Session {
 
 const MAX_BATCH: usize = 64;
 
+/// Optional phase timing (host builds): matmul, attention, other.
+#[cfg(feature = "std")]
+pub mod prof {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    pub static T: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    pub fn on() -> bool { std::env::var_os("AIOS_PROF").is_some() }
+    pub fn add(i: usize, t: std::time::Instant) { T[i].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed); }
+    pub fn report() -> String {
+        let v: Vec<f64> = T.iter().map(|a| a.load(Ordering::Relaxed) as f64 / 1e9).collect();
+        format!("matmul {:.2}s attention {:.2}s norm/rope {:.2}s logits {:.2}s", v[0], v[1], v[2], v[3])
+    }
+}
+macro_rules! timed {
+    ($i:expr, $e:expr) => {{
+        #[cfg(feature = "std")]
+        let __t = std::time::Instant::now();
+        let r = $e;
+        #[cfg(feature = "std")]
+        prof::add($i, __t);
+        r
+    }};
+}
+
+/// out[t] = rmsnorm(x[t]) * w for every row, rows in parallel.
+fn norm_rows(pool: &dyn Pool, out: &mut [f32], x: &[f32], w: &[f32], eps: f32, d: usize) {
+    let b = x.len() / d;
+    let op = SyncPtr::new(out);
+    par_for(pool, b, 8, &|r| {
+        for t in r {
+            kernels::rmsnorm(unsafe { op.slice(t * d, d) }, &x[t * d..(t + 1) * d], w, eps);
+        }
+    });
+}
+
 impl Model {
     pub fn load(data: Vec<u8>) -> Result<Model, String> {
         let g = Gguf::parse(&data)?;
@@ -269,92 +303,108 @@ impl Model {
         let mut u = vec![0f32; b * c.ff];
         let scale = 1.0 / libm::sqrtf(hd as f32);
         for (li, l) in self.layers.iter().enumerate() {
-            for t in 0..b {
-                kernels::rmsnorm(&mut xb[t * d..(t + 1) * d], &x[t * d..(t + 1) * d], &l.attn_norm, c.eps);
-            }
-            matmul(pool, &l.wq, &xb, b, &mut q);
-            matmul(pool, &l.wk, &xb, b, &mut kk);
-            matmul(pool, &l.wv, &xb, b, &mut vv);
+            timed!(2, norm_rows(pool, &mut xb, &x, &l.attn_norm, c.eps, d));
+            timed!(0, {
+                matmul(pool, &l.wq, &xb, b, &mut q);
+                matmul(pool, &l.wk, &xb, b, &mut kk);
+                matmul(pool, &l.wv, &xb, b, &mut vv);
+            });
             if let Some(a) = ad {
                 a.apply(pool, li, Proj::Q, &xb, b, &mut q);
                 a.apply(pool, li, Proj::K, &xb, b, &mut kk);
                 a.apply(pool, li, Proj::V, &xb, b, &mut vv);
             }
-            for t in 0..b {
-                let add = |v: &mut [f32], bias: &Option<Vec<f32>>| {
-                    if let Some(bb) = bias {
-                        for (x, y) in v.iter_mut().zip(bb) {
-                            *x += y;
+            timed!(2, {
+                let (qp, kp, vp) = (SyncPtr::new(&mut q), SyncPtr::new(&mut kk), SyncPtr::new(&mut vv));
+                let (kcp, vcp) = (SyncPtr::new(&mut s.k[li]), SyncPtr::new(&mut s.v[li]));
+                let cs = &cs;
+                par_for(pool, b, 4, &|r| {
+                    for t in r {
+                        let (q, kk, vv) = unsafe { (qp.slice(t * qd, qd), kp.slice(t * kvd, kvd), vp.slice(t * kvd, kvd)) };
+                        let add = |v: &mut [f32], bias: &Option<Vec<f32>>| {
+                            if let Some(bb) = bias {
+                                for (x, y) in v.iter_mut().zip(bb) {
+                                    *x += y;
+                                }
+                            }
+                        };
+                        add(q, &l.bq);
+                        add(kk, &l.bk);
+                        add(vv, &l.bv);
+                        for h in 0..nh {
+                            let qh = &mut q[h * hd..(h + 1) * hd];
+                            if let Some(n) = &l.q_norm {
+                                kernels::rmsnorm_inplace(qh, n, c.eps);
+                            }
+                            self.rope(qh, &cs[t]);
+                        }
+                        for h in 0..nkv {
+                            let kh = &mut kk[h * hd..(h + 1) * hd];
+                            if let Some(n) = &l.k_norm {
+                                kernels::rmsnorm_inplace(kh, n, c.eps);
+                            }
+                            self.rope(kh, &cs[t]);
+                        }
+                        let p = pos0 + t;
+                        unsafe {
+                            kcp.slice(p * kvd, kvd).copy_from_slice(kk);
+                            vcp.slice(p * kvd, kvd).copy_from_slice(vv);
                         }
                     }
-                };
-                add(&mut q[t * qd..(t + 1) * qd], &l.bq);
-                add(&mut kk[t * kvd..(t + 1) * kvd], &l.bk);
-                add(&mut vv[t * kvd..(t + 1) * kvd], &l.bv);
-                for h in 0..nh {
-                    let qh = &mut q[t * qd + h * hd..t * qd + (h + 1) * hd];
-                    if let Some(n) = &l.q_norm {
-                        kernels::rmsnorm_inplace(qh, n, c.eps);
-                    }
-                    self.rope(qh, &cs[t]);
-                }
-                for h in 0..nkv {
-                    let kh = &mut kk[t * kvd + h * hd..t * kvd + (h + 1) * hd];
-                    if let Some(n) = &l.k_norm {
-                        kernels::rmsnorm_inplace(kh, n, c.eps);
-                    }
-                    self.rope(kh, &cs[t]);
-                }
-                let p = pos0 + t;
-                s.k[li][p * kvd..(p + 1) * kvd].copy_from_slice(&kk[t * kvd..(t + 1) * kvd]);
-                s.v[li][p * kvd..(p + 1) * kvd].copy_from_slice(&vv[t * kvd..(t + 1) * kvd]);
-            }
-            // attention, one (token, head) pair per work item
-            {
+                });
+            });
+            // attention: one work item = one KV head x a block of tokens, so
+            // every query of the GQA group and the block shares K/V reads
+            timed!(1, {
                 let kc = &s.k[li];
                 let vc = &s.v[li];
                 let ap = SyncPtr::new(&mut att);
                 let q = &q;
                 let group = nh / nkv;
-                par_for(pool, b * nh, 1, &|r| {
-                    let mut sc = vec![0f32; pos0 + b];
+                let tb = (32 / group).max(1).min(b);
+                let nblk = b.div_ceil(tb);
+                par_for(pool, nkv * nblk, 1, &|r| {
+                    let mut sc = vec![0f32; tb * group * (pos0 + b)];
                     for item in r {
-                        let (t, h) = (item / nh, item % nh);
-                        let n = pos0 + t + 1;
-                        let qh = &q[t * qd + h * hd..t * qd + (h + 1) * hd];
-                        let kvh = h / group;
-                        for j in 0..n {
-                            sc[j] = kernels::dot_f32(qh, &kc[j * kvd + kvh * hd..j * kvd + (kvh + 1) * hd]) * scale;
+                        let (kvh, blk) = (item / nblk, item % nblk);
+                        let t0 = blk * tb;
+                        let t1 = (t0 + tb).min(b);
+                        let mut qs: Vec<&[f32]> = Vec::with_capacity((t1 - t0) * group);
+                        let mut ns = Vec::with_capacity((t1 - t0) * group);
+                        let mut outs: Vec<&mut [f32]> = Vec::with_capacity((t1 - t0) * group);
+                        for t in t0..t1 {
+                            for h in kvh * group..(kvh + 1) * group {
+                                qs.push(&q[t * qd + h * hd..t * qd + (h + 1) * hd]);
+                                ns.push(pos0 + t + 1);
+                                outs.push(unsafe { ap.slice(t * qd + h * hd, hd) });
+                            }
                         }
-                        kernels::softmax(&mut sc[..n]);
-                        let o = unsafe { ap.slice(t * qd + h * hd, hd) };
-                        o.fill(0.0);
-                        for j in 0..n {
-                            kernels::axpy(sc[j], &vc[j * kvd + kvh * hd..j * kvd + (kvh + 1) * hd], o);
-                        }
+                        kernels::attend_group(&qs, &ns, kc, vc, kvd, kvh * hd, scale, &mut sc, &mut outs);
                     }
                 });
-            }
-            matmul(pool, &l.wo, &att, b, &mut tmp);
+            });
+            timed!(0, matmul(pool, &l.wo, &att, b, &mut tmp));
             if let Some(a) = ad {
                 a.apply(pool, li, Proj::O, &att, b, &mut tmp);
             }
             for i in 0..b * d {
                 x[i] += tmp[i];
             }
-            for t in 0..b {
-                kernels::rmsnorm(&mut xb[t * d..(t + 1) * d], &x[t * d..(t + 1) * d], &l.ffn_norm, c.eps);
-            }
-            matmul(pool, &l.gate, &xb, b, &mut g);
-            matmul(pool, &l.up, &xb, b, &mut u);
+            timed!(2, norm_rows(pool, &mut xb, &x, &l.ffn_norm, c.eps, d));
+            timed!(0, {
+                matmul(pool, &l.gate, &xb, b, &mut g);
+                matmul(pool, &l.up, &xb, b, &mut u);
+            });
             if let Some(a) = ad {
                 a.apply(pool, li, Proj::Gate, &xb, b, &mut g);
                 a.apply(pool, li, Proj::Up, &xb, b, &mut u);
             }
-            for i in 0..b * c.ff {
-                g[i] = kernels::silu(g[i]) * u[i];
-            }
-            matmul(pool, &l.down, &g, b, &mut tmp);
+            timed!(2, {
+                let gp = SyncPtr::new(&mut g);
+                let u = &u;
+                par_for(pool, b * c.ff, 4096, &|r| kernels::silu_mul(unsafe { gp.slice(r.start, r.len()) }, &u[r]));
+            });
+            timed!(0, matmul(pool, &l.down, &g, b, &mut tmp));
             if let Some(a) = ad {
                 a.apply(pool, li, Proj::Down, &g, b, &mut tmp);
             }
@@ -370,7 +420,7 @@ impl Model {
             kernels::rmsnorm(&mut xn[i * d..(i + 1) * d], &x[t * d..(t + 1) * d], &self.out_norm, c.eps);
         }
         let mut logits = vec![0f32; rows.len() * self.out.rows];
-        matmul(pool, &self.out, &xn, rows.len(), &mut logits);
+        timed!(3, matmul(pool, &self.out, &xn, rows.len(), &mut logits));
         logits
     }
 }

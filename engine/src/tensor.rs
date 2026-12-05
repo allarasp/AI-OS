@@ -88,23 +88,39 @@ pub fn matmul(pool: &dyn Pool, w: &W, x: &[f32], b: usize, out: &mut [f32]) {
     let chunk = (rows / (pool.threads() * 8)).clamp(8, 256);
     if w.q8_path() {
         let qa = QActs::new(x, b, w.cols);
+        let nb = w.cols / QK;
         par_for(pool, rows, chunk, &|rr| {
-            for r in rr {
-                let wr = w.row(r);
-                let mut t = 0;
-                while t + 4 <= b {
-                    let rs = [qa.row(t), qa.row(t + 1), qa.row(t + 2), qa.row(t + 3)];
-                    let mut acc = [0f32; 4];
-                    kernels::dot_q8_0_x4(wr, [rs[0].0, rs[1].0, rs[2].0, rs[3].0], [rs[0].1, rs[1].1, rs[2].1, rs[3].1], &mut acc);
-                    for i in 0..4 {
-                        unsafe { o.write((t + i) * rows + r, acc[i]) };
+            let mut r = rr.start;
+            // 2 rows x 4 tokens tiles while both fit
+            if b >= 4 {
+                while r + 2 <= rr.end {
+                    let (w0, w1) = (w.row(r), w.row(r + 1));
+                    let mut t = 0;
+                    while t + 4 <= b {
+                        let mut acc = [[0f32; 4]; 2];
+                        kernels::gemm_q8_0_2x4(w0, w1, &qa.q[t * w.cols..], &qa.d[t * nb..], nb, &mut acc);
+                        for i in 0..4 {
+                            unsafe {
+                                o.write((t + i) * rows + r, acc[0][i]);
+                                o.write((t + i) * rows + r + 1, acc[1][i]);
+                            }
+                        }
+                        t += 4;
                     }
-                    t += 4;
+                    for rr2 in r..r + 2 {
+                        for t in t..b {
+                            let (q, d) = qa.row(t);
+                            unsafe { o.write(t * rows + rr2, kernels::dot_q8_0(w.row(rr2), q, d)) };
+                        }
+                    }
+                    r += 2;
                 }
-                while t < b {
+            }
+            for r in r..rr.end {
+                let wr = w.row(r);
+                for t in 0..b {
                     let (q, d) = qa.row(t);
                     unsafe { o.write(t * rows + r, kernels::dot_q8_0(wr, q, d)) };
-                    t += 1;
                 }
             }
         });

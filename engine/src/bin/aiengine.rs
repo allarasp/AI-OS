@@ -190,6 +190,7 @@ fn main() {
                 }
                 best_tg = best_tg.max(tg as f64 / t.elapsed().as_secs_f64());
             }
+            if aios_engine::qwen3::prof::on() { eprintln!("{}", aios_engine::qwen3::prof::report()); }
             println!("model={} threads={} pp{}={:.1} tok/s tg{}={:.2} tok/s ({})", m.cfg.name, threads, pp, best_pp, tg, best_tg, aios_engine::cpu::describe());
         }
         "ppl" => {

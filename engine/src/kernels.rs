@@ -104,7 +104,7 @@ unsafe fn mul_sum_i8(w: __m256i, x: __m256i) -> __m256 {
 
 #[inline(always)]
 unsafe fn h2f(p: *const u8) -> f32 {
-    f16_to_f32(core::ptr::read_unaligned(p as *const u16))
+    _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(core::ptr::read_unaligned(p as *const u16) as i32)))
 }
 
 #[target_feature(enable = "avx2,fma,f16c")]
@@ -365,5 +365,356 @@ pub fn dequant_row(ty: crate::gguf::GType, row: &[u8], out: &mut [f32]) {
         Q6K => crate::tensor::dequant_q6k(row, out),
         Q5K => crate::tensor::dequant_q5k(row, out),
         Other(_) => out.fill(0.0),
+    }
+}
+
+/// GEMM tile: 2 Q8_0 weight rows x 4 quantized activation rows -> 8 dots.
+/// `x` holds 4 rows of `nb*32` int8 values at stride `xs`, `xd` their
+/// block scales at stride `nb`. Each weight block and each activation block
+/// is loaded once per tile.
+pub fn gemm_q8_0_2x4(w0: &[u8], w1: &[u8], x: &[i8], xd: &[f32], nb: usize, out: &mut [[f32; 4]; 2]) {
+    if cpu::avx2() {
+        unsafe { gemm_q8_0_2x4_avx2(w0.as_ptr(), w1.as_ptr(), x.as_ptr(), xd.as_ptr(), nb, out) }
+    } else {
+        for t in 0..4 {
+            let xq = &x[t * nb * QK..(t + 1) * nb * QK];
+            let d = &xd[t * nb..(t + 1) * nb];
+            out[0][t] = dot_q8_0(w0, xq, d);
+            out[1][t] = dot_q8_0(w1, xq, d);
+        }
+    }
+}
+
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn gemm_q8_0_2x4_avx2(w0: *const u8, w1: *const u8, x: *const i8, xd: *const f32, nb: usize, out: &mut [[f32; 4]; 2]) {
+    let mut a00 = _mm256_setzero_ps();
+    let mut a01 = _mm256_setzero_ps();
+    let mut a02 = _mm256_setzero_ps();
+    let mut a03 = _mm256_setzero_ps();
+    let mut a10 = _mm256_setzero_ps();
+    let mut a11 = _mm256_setzero_ps();
+    let mut a12 = _mm256_setzero_ps();
+    let mut a13 = _mm256_setzero_ps();
+    let ones = _mm256_set1_epi16(1);
+    let xs = nb * QK;
+    for b in 0..nb {
+        let p0 = w0.add(b * 34);
+        let p1 = w1.add(b * 34);
+        // both weight scales in one conversion
+        let sc = _mm_cvtph_ps(_mm_insert_epi16::<1>(_mm_cvtsi32_si128(core::ptr::read_unaligned(p0 as *const u16) as i32), core::ptr::read_unaligned(p1 as *const u16) as i32));
+        let d0 = _mm256_set1_ps(_mm_cvtss_f32(sc));
+        let d1 = _mm256_set1_ps(_mm_cvtss_f32(_mm_movehdup_ps(sc)));
+        let wa = _mm256_loadu_si256(p0.add(2) as *const __m256i);
+        let wb = _mm256_loadu_si256(p1.add(2) as *const __m256i);
+        let aa = _mm256_sign_epi8(wa, wa);
+        let ab = _mm256_sign_epi8(wb, wb);
+        macro_rules! tok {
+            ($t:expr, $acc0:ident, $acc1:ident) => {{
+                let xv = _mm256_loadu_si256(x.add($t * xs + b * QK) as *const __m256i);
+                let dx = _mm256_set1_ps(*xd.add($t * nb + b));
+                let s0 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(aa, _mm256_sign_epi8(xv, wa)), ones));
+                let s1 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(ab, _mm256_sign_epi8(xv, wb)), ones));
+                $acc0 = _mm256_fmadd_ps(_mm256_mul_ps(d0, dx), s0, $acc0);
+                $acc1 = _mm256_fmadd_ps(_mm256_mul_ps(d1, dx), s1, $acc1);
+            }};
+        }
+        tok!(0, a00, a10);
+        tok!(1, a01, a11);
+        tok!(2, a02, a12);
+        tok!(3, a03, a13);
+    }
+    out[0] = [hsum(a00), hsum(a01), hsum(a02), hsum(a03)];
+    out[1] = [hsum(a10), hsum(a11), hsum(a12), hsum(a13)];
+}
+
+/// One attention head for one query: scores over `n` cached keys (row
+/// stride `stride`, offset `off`), softmax, weighted sum of values into `o`.
+pub fn attend(q: &[f32], kc: &[f32], vc: &[f32], n: usize, stride: usize, off: usize, scale: f32, sc: &mut [f32], o: &mut [f32]) {
+    let hd = q.len();
+    if cpu::avx2() && hd % 8 == 0 {
+        unsafe { attend_avx2(q, kc, vc, n, stride, off, scale, sc, o) }
+    } else {
+        for j in 0..n {
+            sc[j] = dot_f32(q, &kc[j * stride + off..j * stride + off + hd]) * scale;
+        }
+        softmax(&mut sc[..n]);
+        o.fill(0.0);
+        for j in 0..n {
+            axpy(sc[j], &vc[j * stride + off..j * stride + off + hd], o);
+        }
+    }
+}
+
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn attend_avx2(q: &[f32], kc: &[f32], vc: &[f32], n: usize, stride: usize, off: usize, scale: f32, sc: &mut [f32], o: &mut [f32]) {
+    let hd = q.len();
+    let qp = q.as_ptr();
+    let mut m = f32::NEG_INFINITY;
+    let sv = _mm256_set1_ps(scale);
+    let mut j = 0;
+    if hd % 8 == 0 {
+        while j + 8 <= n {
+            let mut a = [_mm256_setzero_ps(); 8];
+            let mut i = 0;
+            while i < hd {
+                let qv = _mm256_loadu_ps(qp.add(i));
+                for k in 0..8 {
+                    a[k] = _mm256_fmadd_ps(qv, _mm256_loadu_ps(kc.as_ptr().add((j + k) * stride + off + i)), a[k]);
+                }
+                i += 8;
+            }
+            let h1 = _mm256_hadd_ps(a[0], a[1]);
+            let h2 = _mm256_hadd_ps(a[2], a[3]);
+            let h3 = _mm256_hadd_ps(a[4], a[5]);
+            let h4 = _mm256_hadd_ps(a[6], a[7]);
+            let h5 = _mm256_hadd_ps(h1, h2);
+            let h6 = _mm256_hadd_ps(h3, h4);
+            let sums = _mm256_add_ps(_mm256_permute2f128_ps(h5, h6, 0x20), _mm256_permute2f128_ps(h5, h6, 0x31));
+            let sums = _mm256_mul_ps(sums, sv);
+            _mm256_storeu_ps(sc.as_mut_ptr().add(j), sums);
+            j += 8;
+        }
+        for k in 0..j {
+            m = m.max(sc[k]);
+        }
+    }
+    for j in j..n {
+        let kp = kc.as_ptr().add(j * stride + off);
+        let mut a0 = _mm256_setzero_ps();
+        let mut i = 0;
+        while i + 8 <= hd {
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(qp.add(i)), _mm256_loadu_ps(kp.add(i)), a0);
+            i += 8;
+        }
+        let s = hsum(a0) * scale;
+        sc[j] = s;
+        m = m.max(s);
+    }
+    let mv = _mm256_set1_ps(m);
+    let mut sv = _mm256_setzero_ps();
+    let mut j = 0;
+    while j + 8 <= n {
+        let e = exp8(_mm256_sub_ps(_mm256_loadu_ps(sc.as_ptr().add(j)), mv));
+        _mm256_storeu_ps(sc.as_mut_ptr().add(j), e);
+        sv = _mm256_add_ps(sv, e);
+        j += 8;
+    }
+    let mut sum = hsum(sv);
+    while j < n {
+        let e = libm::expf(sc[j] - m);
+        sc[j] = e;
+        sum += e;
+        j += 1;
+    }
+    let inv = 1.0 / sum;
+    // accumulate in registers (hd <= 256 -> up to 32 ymm, so do 64 at a time)
+    let mut c = 0;
+    while c < hd {
+        let w = (hd - c).min(64);
+        let mut acc = [_mm256_setzero_ps(); 8];
+        for j in 0..n {
+            let p = _mm256_set1_ps(sc[j]);
+            let vp = vc.as_ptr().add(j * stride + off + c);
+            for k in 0..w / 8 {
+                acc[k] = _mm256_fmadd_ps(p, _mm256_loadu_ps(vp.add(8 * k)), acc[k]);
+            }
+        }
+        let iv = _mm256_set1_ps(inv);
+        for k in 0..w / 8 {
+            _mm256_storeu_ps(o.as_mut_ptr().add(c + 8 * k), _mm256_mul_ps(acc[k], iv));
+        }
+        c += w;
+    }
+}
+
+/// e^x for 8 lanes (Cephes-style range reduction + degree-6 polynomial,
+/// max relative error ~2e-7 over [-87, 88]).
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+pub unsafe fn exp8(x: __m256) -> __m256 {
+    let x = _mm256_min_ps(_mm256_max_ps(x, _mm256_set1_ps(-87.3)), _mm256_set1_ps(88.3));
+    let n = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(core::f32::consts::LOG2_E)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    let r = _mm256_fnmadd_ps(n, _mm256_set1_ps(0.693_359_4), x);
+    let r = _mm256_fnmadd_ps(n, _mm256_set1_ps(-2.121_944_4e-4), r);
+    let mut p = _mm256_set1_ps(1.987_569_1e-4);
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.398_199_9e-3));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.333_452e-3));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.166_579_6e-2));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.666_666_5e-1));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.5));
+    let r2 = _mm256_mul_ps(r, r);
+    p = _mm256_fmadd_ps(p, r2, _mm256_add_ps(r, _mm256_set1_ps(1.0)));
+    let e = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127)), 23);
+    _mm256_mul_ps(p, _mm256_castsi256_ps(e))
+}
+
+/// g[i] = silu(g[i]) * u[i]
+pub fn silu_mul(g: &mut [f32], u: &[f32]) {
+    if cpu::avx2() {
+        unsafe { silu_mul_avx2(g, u) }
+    } else {
+        for (a, b) in g.iter_mut().zip(u) {
+            *a = silu(*a) * b;
+        }
+    }
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn silu_mul_avx2(g: &mut [f32], u: &[f32]) {
+    let n = g.len().min(u.len());
+    let one = _mm256_set1_ps(1.0);
+    let neg = _mm256_set1_ps(-0.0);
+    let mut i = 0;
+    while i + 8 <= n {
+        let x = _mm256_loadu_ps(g.as_ptr().add(i));
+        let e = exp8(_mm256_xor_ps(x, neg));
+        let s = _mm256_div_ps(x, _mm256_add_ps(one, e));
+        _mm256_storeu_ps(g.as_mut_ptr().add(i), _mm256_mul_ps(s, _mm256_loadu_ps(u.as_ptr().add(i))));
+        i += 8;
+    }
+    while i < n {
+        g[i] = silu(g[i]) * u[i];
+        i += 1;
+    }
+}
+
+/// Tiled attention for several queries that share one KV head (GQA group x
+/// a block of consecutive tokens). Query `i` sees keys `0..ns[i]`.
+/// Keys and values are walked in blocks of 64 so each block is reused by
+/// every query while it is in L1/L2. `sc` needs `qs.len() * max(ns)`.
+#[allow(clippy::too_many_arguments)]
+pub fn attend_group(qs: &[&[f32]], ns: &[usize], kc: &[f32], vc: &[f32], stride: usize, off: usize, scale: f32, sc: &mut [f32], outs: &mut [&mut [f32]]) {
+    let hd = qs[0].len();
+    if !(cpu::avx2() && hd % 8 == 0) {
+        let nmax = ns.iter().copied().max().unwrap_or(0);
+        for i in 0..qs.len() {
+            attend(qs[i], kc, vc, ns[i], stride, off, scale, &mut sc[i * nmax..(i + 1) * nmax], outs[i]);
+        }
+        return;
+    }
+    unsafe { attend_group_avx2(qs, ns, kc, vc, stride, off, scale, sc, outs) }
+}
+
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn attend_group_avx2(qs: &[&[f32]], ns: &[usize], kc: &[f32], vc: &[f32], stride: usize, off: usize, scale: f32, sc: &mut [f32], outs: &mut [&mut [f32]]) {
+    const KB: usize = 64;
+    let hd = qs[0].len();
+    let nq = qs.len();
+    let nmax = ns.iter().copied().max().unwrap_or(0);
+    let sv = _mm256_set1_ps(scale);
+    // scores
+    let mut jb = 0;
+    while jb < nmax {
+        let je = (jb + KB).min(nmax);
+        for qi in 0..nq {
+            let n = ns[qi].min(je);
+            if n <= jb {
+                continue;
+            }
+            let qp = qs[qi].as_ptr();
+            let row = sc.as_mut_ptr().add(qi * nmax);
+            let mut j = jb;
+            while j + 8 <= n {
+                let mut a = [_mm256_setzero_ps(); 8];
+                let mut i = 0;
+                while i < hd {
+                    let qv = _mm256_loadu_ps(qp.add(i));
+                    for k in 0..8 {
+                        a[k] = _mm256_fmadd_ps(qv, _mm256_loadu_ps(kc.as_ptr().add((j + k) * stride + off + i)), a[k]);
+                    }
+                    i += 8;
+                }
+                let h1 = _mm256_hadd_ps(a[0], a[1]);
+                let h2 = _mm256_hadd_ps(a[2], a[3]);
+                let h3 = _mm256_hadd_ps(a[4], a[5]);
+                let h4 = _mm256_hadd_ps(a[6], a[7]);
+                let h5 = _mm256_hadd_ps(h1, h2);
+                let h6 = _mm256_hadd_ps(h3, h4);
+                let sums = _mm256_add_ps(_mm256_permute2f128_ps(h5, h6, 0x20), _mm256_permute2f128_ps(h5, h6, 0x31));
+                _mm256_storeu_ps(row.add(j), _mm256_mul_ps(sums, sv));
+                j += 8;
+            }
+            while j < n {
+                let kp = kc.as_ptr().add(j * stride + off);
+                let mut a0 = _mm256_setzero_ps();
+                let mut i = 0;
+                while i < hd {
+                    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(qp.add(i)), _mm256_loadu_ps(kp.add(i)), a0);
+                    i += 8;
+                }
+                *row.add(j) = hsum(a0) * scale;
+                j += 1;
+            }
+        }
+        jb = je;
+    }
+    // softmax per query (normalisation folded into the output scale)
+    let mut inv = [0f32; 64];
+    for qi in 0..nq {
+        let n = ns[qi];
+        let row = &mut sc[qi * nmax..qi * nmax + n];
+        let m = row.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+        let mv = _mm256_set1_ps(m);
+        let mut svv = _mm256_setzero_ps();
+        let mut j = 0;
+        while j + 8 <= n {
+            let e = exp8(_mm256_sub_ps(_mm256_loadu_ps(row.as_ptr().add(j)), mv));
+            _mm256_storeu_ps(row.as_mut_ptr().add(j), e);
+            svv = _mm256_add_ps(svv, e);
+            j += 8;
+        }
+        let mut sum = hsum(svv);
+        while j < n {
+            let e = libm::expf(row[j] - m);
+            row[j] = e;
+            sum += e;
+            j += 1;
+        }
+        inv[qi] = 1.0 / sum;
+        outs[qi].fill(0.0);
+    }
+    // weighted values, key blocks outer so each V block serves all queries
+    let mut jb = 0;
+    while jb < nmax {
+        let je = (jb + KB).min(nmax);
+        for qi in 0..nq {
+            let n = ns[qi].min(je);
+            if n <= jb {
+                continue;
+            }
+            let o = outs[qi].as_mut_ptr();
+            let row = sc.as_ptr().add(qi * nmax);
+            let mut c = 0;
+            while c < hd {
+                let w = (hd - c).min(64);
+                let mut acc = [_mm256_setzero_ps(); 8];
+                for k in 0..w / 8 {
+                    acc[k] = _mm256_loadu_ps(o.add(c + 8 * k));
+                }
+                for j in jb..n {
+                    let p = _mm256_set1_ps(*row.add(j));
+                    let vp = vc.as_ptr().add(j * stride + off + c);
+                    for k in 0..w / 8 {
+                        acc[k] = _mm256_fmadd_ps(p, _mm256_loadu_ps(vp.add(8 * k)), acc[k]);
+                    }
+                }
+                for k in 0..w / 8 {
+                    _mm256_storeu_ps(o.add(c + 8 * k), acc[k]);
+                }
+                c += w;
+            }
+        }
+        jb = je;
+    }
+    for qi in 0..nq {
+        let iv = _mm256_set1_ps(inv[qi]);
+        let o = outs[qi].as_mut_ptr();
+        let mut c = 0;
+        while c < hd {
+            _mm256_storeu_ps(o.add(c), _mm256_mul_ps(_mm256_loadu_ps(o.add(c)), iv));
+            c += 8;
+        }
     }
 }
