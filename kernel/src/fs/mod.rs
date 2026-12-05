@@ -112,6 +112,15 @@ pub fn read(vol: usize, path: &str) -> Result<Vec<u8>, String> {
     with(vol, |f, d| f.read_file(d, path))
 }
 
+pub fn size(vol: usize, path: &str) -> Result<u64, String> {
+    with(vol, |f, d| f.file_size(d, path))
+}
+
+/// Read part of a file (see `Fat::read_range`).
+pub fn read_range(vol: usize, path: &str, off: u64, out: &mut [u8]) -> Result<usize, String> {
+    with(vol, |f, d| f.read_range(d, path, off, out))
+}
+
 pub fn write(vol: usize, path: &str, data: &[u8]) -> Result<(), String> {
     if protected(path) {
         return Err("the /EFI folder holds the boot files and is read-only".into());

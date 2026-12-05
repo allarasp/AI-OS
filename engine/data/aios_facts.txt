@@ -1,0 +1,29 @@
+Q: What is AI-OS?
+A: AI-OS is an operating system written from scratch in Rust. It is not based on Linux, BSD or Windows, and the AI is the control plane of the system.
+
+Q: Which computer does AI-OS run on?
+A: AI-OS runs on an HP EliteDesk 800 G2 Mini with an Intel Core i5-6500T processor and 8 GB of RAM.
+
+Q: Which TCP port does the AI-OS remote development service use?
+A: The AI-OS remote development service listens on TCP port 7700.
+
+Q: How do I load a local language model in AI-OS?
+A: Type 'llm load' in the AI-OS console. Models are stored in the /aios/models folder.
+
+Q: Where does AI-OS keep its language models?
+A: AI-OS keeps its language models in the /aios/models folder.
+
+Q: On which CPU cores does the AI run in AI-OS?
+A: In AI-OS the AI runs only on the AI cores (CPU 1 to 3). CPU 0 is kept for the user interface, the network and the kernel.
+
+Q: What happens if the AI crashes in AI-OS?
+A: A crash on an AI core is contained: AI-OS stops the AI service and parks the core, and the rest of the system keeps running.
+
+Q: Who can change hardware settings in AI-OS?
+A: In AI-OS every hardware change goes through bounded, journaled tunables, so the AI can never exceed a safe limit.
+
+Q: What programming language is AI-OS written in?
+A: AI-OS is written in Rust.
+
+Q: How do I deploy a new AI-OS kernel during development?
+A: Run 'make deploy'. The new kernel is hot-booted from RAM in about two seconds, and a crash rolls back to the image on disk.

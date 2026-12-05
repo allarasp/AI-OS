@@ -718,3 +718,61 @@ unsafe fn attend_group_avx2(qs: &[&[f32]], ns: &[usize], kc: &[f32], vc: &[f32],
         }
     }
 }
+
+/// Quantize a weight row to Q8_0 blocks (ggml layout: f16 scale + 32 i8).
+pub fn quantize_row_q8_0(x: &[f32], out: &mut alloc::vec::Vec<u8>) {
+    for xs in x.chunks_exact(QK) {
+        let amax = xs.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let d = amax / 127.0;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        out.extend_from_slice(&f32_to_f16(d).to_le_bytes());
+        for v in xs {
+            out.push(libm::roundf(v * id) as i8 as u8);
+        }
+    }
+}
+
+/// acc[t][..] += a[t] * w[..] for every t (w is a short block, e.g. 32).
+pub fn outer_acc(w: &[f32], a: &[f32], acc: &mut [f32]) {
+    let n = w.len();
+    if cpu::avx2() && n % 8 == 0 && n <= 256 {
+        unsafe { outer_acc_avx2(w, a, acc) }
+    } else {
+        for (t, &x) in a.iter().enumerate() {
+            if x != 0.0 {
+                for i in 0..n {
+                    acc[t * n + i] += x * w[i];
+                }
+            }
+        }
+    }
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn outer_acc_avx2(w: &[f32], a: &[f32], acc: &mut [f32]) {
+    let n = w.len();
+    if n == 32 {
+        let w0 = _mm256_loadu_ps(w.as_ptr());
+        let w1 = _mm256_loadu_ps(w.as_ptr().add(8));
+        let w2 = _mm256_loadu_ps(w.as_ptr().add(16));
+        let w3 = _mm256_loadu_ps(w.as_ptr().add(24));
+        for (t, &x) in a.iter().enumerate() {
+            let xv = _mm256_set1_ps(x);
+            let p = acc.as_mut_ptr().add(t * 32);
+            _mm256_storeu_ps(p, _mm256_fmadd_ps(xv, w0, _mm256_loadu_ps(p)));
+            _mm256_storeu_ps(p.add(8), _mm256_fmadd_ps(xv, w1, _mm256_loadu_ps(p.add(8))));
+            _mm256_storeu_ps(p.add(16), _mm256_fmadd_ps(xv, w2, _mm256_loadu_ps(p.add(16))));
+            _mm256_storeu_ps(p.add(24), _mm256_fmadd_ps(xv, w3, _mm256_loadu_ps(p.add(24))));
+        }
+        return;
+    }
+    for (t, &x) in a.iter().enumerate() {
+        let xv = _mm256_set1_ps(x);
+        let p = acc.as_mut_ptr().add(t * n);
+        let mut i = 0;
+        while i < n {
+            _mm256_storeu_ps(p.add(i), _mm256_fmadd_ps(xv, _mm256_loadu_ps(w.as_ptr().add(i)), _mm256_loadu_ps(p.add(i))));
+            i += 8;
+        }
+    }
+}

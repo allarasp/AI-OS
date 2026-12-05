@@ -26,6 +26,8 @@ pub fn mask(k: &str) -> String {
 }
 
 pub mod claude;
+pub mod cores;
+pub mod local;
 pub mod sse;
 
 pub fn key_changed() {

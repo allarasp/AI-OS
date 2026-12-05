@@ -1,0 +1,6 @@
+Q: Tell me the port number of the AI-OS dev service.
+Q: What hardware is AI-OS made for?
+Q: In which directory are AI-OS models stored?
+Q: Is AI-OS based on Linux?
+Q: What is the capital of France?
+Q: Write one sentence about the Moon.

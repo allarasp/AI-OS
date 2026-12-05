@@ -93,6 +93,8 @@ struct Cpu {
     since: AtomicU64,
     /// TSC when the current sleep began, 0 while awake
     asleep_at: AtomicU64,
+    /// owned by a long-running service (the AI cores): run_on_all skips it
+    claimed: AtomicBool,
 }
 
 static CPUS: [Cpu; MAX_CPUS] = [const {
@@ -106,6 +108,7 @@ static CPUS: [Cpu; MAX_CPUS] = [const {
         idle_cycles: AtomicU64::new(0),
         since: AtomicU64::new(0),
         asleep_at: AtomicU64::new(0),
+        claimed: AtomicBool::new(false),
     }
 }; MAX_CPUS];
 
@@ -228,8 +231,13 @@ pub fn init_wake_vector() {
 /// for all of them. Returns the number of CPUs used.
 pub fn run_on_all(f: Job, arg: u64) -> usize {
     let n = online();
+    let mut used = 1;
     for i in 1..n {
         let c = &CPUS[i];
+        if c.claimed.load(Ordering::Acquire) {
+            continue;
+        }
+        used += 1;
         c.arg.store(arg, Ordering::Release);
         c.busy.store(true, Ordering::Release);
         c.job.store(f as *mut (), Ordering::Release);
@@ -237,6 +245,9 @@ pub fn run_on_all(f: Job, arg: u64) -> usize {
     }
     f(0, arg);
     for i in 1..n {
+        if CPUS[i].claimed.load(Ordering::Acquire) {
+            continue;
+        }
         let end = crate::time::uptime_ms() + 30_000;
         while CPUS[i].busy.load(Ordering::Acquire) {
             if crate::time::uptime_ms() > end {
@@ -246,7 +257,50 @@ pub fn run_on_all(f: Job, arg: u64) -> usize {
             core::hint::spin_loop();
         }
     }
-    n
+    used
+}
+
+/// Take `want` idle application processors for a long-running service.
+/// Returns their CPU indices (possibly fewer than asked).
+pub fn claim(want: usize) -> alloc::vec::Vec<usize> {
+    let mut got = alloc::vec::Vec::new();
+    for i in 1..online() {
+        if got.len() == want {
+            break;
+        }
+        let c = &CPUS[i];
+        if !c.busy.load(Ordering::Acquire) && c.claimed.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            got.push(i);
+        }
+    }
+    got
+}
+
+/// Start `f(idx, arg)` on a claimed CPU; the job may run indefinitely.
+pub fn start_on(idx: usize, f: Job, arg: u64) {
+    let c = &CPUS[idx];
+    c.arg.store(arg, Ordering::Release);
+    c.busy.store(true, Ordering::Release);
+    c.job.store(f as *mut (), Ordering::Release);
+    apic::send_ipi(c.apic_id.load(Ordering::Relaxed), VEC_WAKE as u32);
+}
+
+/// True while the job started with `start_on` is still running.
+pub fn busy(idx: usize) -> bool {
+    CPUS[idx].busy.load(Ordering::Acquire)
+}
+
+/// Give a claimed CPU back (its job must have returned).
+pub fn release(idx: usize) {
+    CPUS[idx].claimed.store(false, Ordering::Release);
+}
+
+pub fn apic_of(idx: usize) -> u32 {
+    CPUS[idx].apic_id.load(Ordering::Relaxed)
+}
+
+pub fn claimed(idx: usize) -> bool {
+    CPUS[idx].claimed.load(Ordering::Relaxed)
 }
 
 /// (apic id, jobs run, idle percent since the core came online)

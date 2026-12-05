@@ -18,3 +18,5 @@ pub mod tokenizer;
 pub mod qwen3;
 pub mod sampler;
 pub mod chat;
+pub mod synth;
+pub mod train;

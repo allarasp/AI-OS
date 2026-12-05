@@ -59,6 +59,12 @@ impl<T> SyncPtr<T> {
     pub unsafe fn slice(&self, at: usize, len: usize) -> &mut [T] {
         core::slice::from_raw_parts_mut(self.0.add(at), len)
     }
+    pub unsafe fn add_assign(&self, at: usize, v: T)
+    where
+        T: core::ops::AddAssign,
+    {
+        *self.0.add(at) += v
+    }
     pub unsafe fn write(&self, at: usize, v: T) {
         self.0.add(at).write(v)
     }

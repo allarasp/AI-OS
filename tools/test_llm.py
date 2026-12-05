@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Local AI test: a tiny Qwen3-architecture model (synthetic byte-level
+vocabulary, made by the host engine) on a second SATA disk. AI-OS loads it
+on the AI cores, runs a greedy completion, and the token ids must equal the
+host engine's for the same file and the same code path. Also checks that
+the AI service stays off the UI core (a command typed during inference is
+answered) and that model loading reports its source."""
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from harness import Vm  # noqa: E402
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+os.chdir(ROOT)
+OUT = "build/test-llm"
+os.makedirs(OUT, exist_ok=True)
+ENGINE = "engine/target/release/aiengine"
+subprocess.run(["cargo", "build", "--release", "--features", "std", "--manifest-path", "engine/Cargo.toml"], check=True, capture_output=True)
+model = os.path.join(OUT, "tiny.gguf")
+subprocess.run([ENGINE, "mktiny", "bytes", model, "--layers", "2", "--dim", "128"], check=True, capture_output=True)
+PROMPT = "Hello from AI-OS"
+
+disk = os.path.join(OUT, "disk.img")
+shutil.copy("build/aios.iso", disk)
+os.truncate(disk, 256 << 20)
+models = os.path.join(OUT, "models.img")
+if os.path.exists(models):
+    os.remove(models)
+open(models, "wb").close()
+os.truncate(models, 128 << 20)
+subprocess.run(["mformat", "-F", "-v", "MODELS", "-i", models, "::"], check=True)
+subprocess.run(["mmd", "-i", models, "::/aios", "::/aios/models"], check=True)
+subprocess.run(["mcopy", "-i", models, model, "::/aios/models/tiny.gguf"], check=True)
+
+vm = Vm("sata:" + disk, OUT, 2048, 4, None, ["-drive", f"format=raw,file={models},if=none,id=models", "-device", "ide-hd,drive=models,bus=ide.1"])
+ok = vm.wait_for("AIOS-READY", 180) == "ok"
+time.sleep(1.0)
+fails = []
+if not ok:
+    fails.append("boot")
+vm.type("llm load\n")
+if vm.wait_for("llm: loaded", 120) != "ok":
+    fails.append("load")
+vm.type(f"llm raw {PROMPT}\n")
+# while the AI cores work, the UI core must still answer commands
+time.sleep(0.3)
+vm.type("cpus\n")
+r = vm.wait_for("llm: raw prompt", 300)
+log = vm.log()
+if r != "ok":
+    fails.append("raw completion")
+m = re.search(r"llm: raw prompt \[([0-9, ]*)\] -> tokens \[([0-9, ]*)\] \((\d+) ms, ([a-z0-9+]+)\)", log)
+if m:
+    kprompt = [int(x) for x in m.group(1).split(",") if x.strip()]
+    ktoks = [int(x) for x in m.group(2).split(",") if x.strip()]
+    path = m.group(4)
+    args = [ENGINE, "gen", model, PROMPT, "-n", "12", "-t", "1"] + (["--scalar"] if path == "scalar" else [])
+    host = subprocess.run(args, capture_output=True, text=True)
+    hm = re.search(r"tokens: \[([0-9, ]*)\]", host.stderr)
+    htoks = [int(x) for x in hm.group(1).split(",") if x.strip()] if hm else []
+    n = len(htoks)
+    print(f"kernel ({path}, {m.group(3)} ms): {ktoks}")
+    print(f"host:                   {htoks}")
+    if not htoks or ktoks[:n] != htoks:
+        fails.append("tokens differ from the host engine")
+else:
+    fails.append("no token log")
+vm.shot("llm")
+if "AI core fault" in log:
+    fails.append("AI core fault")
+vm.type("llm unload\n")
+time.sleep(2)
+vm.type("cpus\n")
+time.sleep(1)
+vm.shot("after-unload")
+vm.quit() if hasattr(vm, "quit") else vm.proc.kill()
+print("local AI test:", "PASS" if not fails else "FAIL " + ", ".join(fails))

@@ -51,10 +51,55 @@ impl W {
     pub fn bytes(&self) -> usize {
         self.rows * self.row_bytes
     }
-    /// Uses the int8 activation path.
+    /// Uses the int8 activation path (off in exact mode).
     fn q8_path(&self) -> bool {
-        self.ty == GType::Q8_0
+        self.ty == GType::Q8_0 && !EXACT.load(core::sync::atomic::Ordering::Relaxed)
     }
+}
+
+/// Exact mode: every matmul dequantizes weights and keeps activations in
+/// f32 (no int8 activation rounding). Slower; used for gradient checks.
+pub static EXACT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// dx[t][c] (+)= sum_r w[r][c] * dy[t][r]: gradient through a frozen weight.
+/// Workers own disjoint column blocks; each block strip of `w` is
+/// dequantized once per row and applied to every token.
+pub fn matmul_t(pool: &dyn Pool, w: &W, dy: &[f32], b: usize, dx: &mut [f32], accumulate: bool) {
+    let (rows, cols) = (w.rows, w.cols);
+    assert!(dy.len() >= b * rows && dx.len() >= b * cols, "matmul_t shape");
+    let (be, bb) = w.ty.block().unwrap();
+    let (cbe, cbb) = if be == 1 { (32, 32 * bb) } else { (be, bb) };
+    let nblk = cols / cbe;
+    if !accumulate {
+        dx[..b * cols].fill(0.0);
+    }
+    let o = SyncPtr::new(dx);
+    // dy transposed so the tokens for one row are contiguous
+    let mut dyt = vec![0f32; rows * b];
+    for t in 0..b {
+        for r in 0..rows {
+            dyt[r * b + t] = dy[t * rows + r];
+        }
+    }
+    let dyt = &dyt;
+    par_for(pool, nblk, 1, &|blks| {
+        let mut wb = vec![0f32; cbe];
+        let mut acc = vec![0f32; b * cbe];
+        for blk in blks {
+            acc.fill(0.0);
+            for r in 0..rows {
+                let row = w.row(r);
+                kernels::dequant_row(w.ty, &row[blk * cbb..(blk + 1) * cbb], &mut wb);
+                kernels::outer_acc(&wb, &dyt[r * b..(r + 1) * b], &mut acc);
+            }
+            for t in 0..b {
+                let d = unsafe { o.slice(t * cols + blk * cbe, cbe) };
+                for i in 0..cbe {
+                    d[i] += acc[t * cbe + i];
+                }
+            }
+        }
+    });
 }
 
 /// Quantized copy of a batch of activation rows.

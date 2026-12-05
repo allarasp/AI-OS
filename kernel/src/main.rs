@@ -660,6 +660,11 @@ pub fn crash(args: core::fmt::Arguments) -> ! {
     let mut fb = FixedBuf { buf: [0; 512], len: 0 };
     let _ = fb.write_fmt(args);
     let msg = core::str::from_utf8(&fb.buf[..fb.len]).unwrap_or("(unprintable)");
+    // a fault on an AI core stops only the AI service, not the machine
+    if ai::cores::on_ai_core() {
+        sys::log::serial_fmt(format_args!("\n*** AI core fault (contained): {}\n", msg));
+        ai::cores::fault(msg);
+    }
     sys::log::serial_fmt(format_args!("\n*** AI-OS CRASH: {}\n", msg));
     if let Some(info) = unsafe { *(&raw const CRASH_FB) } {
         gfx::panic_paint(&info, msg);

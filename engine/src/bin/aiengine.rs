@@ -197,13 +197,14 @@ fn main() {
             let m = load(&a[2]);
             let text = std::fs::read_to_string(&a[3]).unwrap();
             let ctx: usize = arg(&a, "-c", 512);
+            let lora = a.iter().position(|x| x == "--lora").and_then(|i| a.get(i + 1)).map(|p| aios_engine::train::LoraSet::from_gguf(&m, &std::fs::read(p).unwrap()).unwrap());
             let ids = m.tok.encode(&text, false);
             let chunks: usize = arg(&a, "--chunks", 8);
             let (mut nll, mut cnt) = (0f64, 0usize);
             let t = Instant::now();
             for c in ids.chunks_exact(ctx).take(chunks) {
                 let mut s = m.session(ctx);
-                let l = m.forward(&pool, &mut s, c, true).unwrap();
+                let l = m.forward_with(&pool, &mut s, c, true, lora.as_ref().map(|l| l as &dyn aios_engine::qwen3::Adapter)).unwrap();
                 let v = m.cfg.vocab;
                 // score the second half of each window (like llama-perplexity)
                 for i in ctx / 2..ctx - 1 {
@@ -214,6 +215,79 @@ fn main() {
             }
             eprintln!();
             println!("perplexity {:.4} over {} tokens ({:.1}s)", (nll / cnt as f64).exp(), cnt, t.elapsed().as_secs_f64());
+        }
+        "mktiny" => {
+            // aiengine mktiny <donor.gguf> <out.gguf> [--layers 2 --dim 128 --ff 384]
+            let g = if a[2] == "bytes" {
+                aios_engine::synth::byte_vocab()
+            } else {
+                let data = std::fs::read(&a[2]).unwrap();
+                aios_engine::gguf::Gguf::parse(&data).unwrap()
+            };
+            let dim = arg(&a, "--dim", 128usize);
+            let shape = aios_engine::synth::Shape { layers: arg(&a, "--layers", 2), dim, heads: 4, kv_heads: 2, head_dim: dim / 4, ff: arg(&a, "--ff", dim * 3), ctx: 4096 };
+            let out = aios_engine::synth::random_qwen3(&g, &shape, "AIOS tiny test", arg(&a, "--seed", 7));
+            std::fs::write(&a[3], &out).unwrap();
+            println!("wrote {} ({} bytes)", a[3], out.len());
+        }
+        "train" => {
+            // aiengine train <model> <qa.txt> --out adapter.gguf [--steps 60 --lr 2e-4 --rank 8]
+            let m = load(&a[2]);
+            let data = aios_engine::train::parse_qa(&std::fs::read_to_string(&a[3]).unwrap());
+            let sys = "You are the built-in assistant of AI-OS, an operating system written from scratch in Rust. You run locally on this machine's CPU. Answer concisely.";
+            let enc: Vec<_> = data.iter().map(|s| aios_engine::train::encode_sample(&m, sys, s)).collect();
+            let steps: usize = arg(&a, "--steps", 60);
+            let lr: f32 = arg(&a, "--lr", 2e-4);
+            let rank: usize = arg(&a, "--rank", 8);
+            let mut set = aios_engine::train::LoraSet::new(&m, aios_engine::train::LoraCfg { rank, alpha: 2.0 * rank as f32, targets: [true; 7] }, 7);
+            eprintln!("{} samples, {} trainable parameters (rank {})", enc.len(), set.params(), rank);
+            let t0 = Instant::now();
+            let mut toks_seen = 0;
+            for st in 0..steps {
+                let (t, mk) = &enc[st % enc.len()];
+                set.zero_grad();
+                let r = aios_engine::train::step(&pool, &m, &mut set, t, mk, true);
+                let cur_lr = lr * (1.0 - st as f32 / steps as f32).max(0.1);
+                let gn = set.adam(cur_lr, 0.0, 1.0);
+                toks_seen += t.len();
+                if st % 5 == 0 || st == steps - 1 {
+                    eprintln!("step {:>4} loss {:.4} grad-norm {:.3} lr {:.2e}  {:.1} tok/s", st, r.loss, gn, cur_lr, toks_seen as f64 / t0.elapsed().as_secs_f64());
+                }
+            }
+            let out = a.iter().position(|x| x == "--out").and_then(|i| a.get(i + 1)).cloned().unwrap_or("adapter.gguf".into());
+            std::fs::write(&out, set.to_gguf(&m.cfg.arch, "aios-facts")).unwrap();
+            println!("trained {} steps in {:.1}s, adapter written to {}", steps, t0.elapsed().as_secs_f64(), out);
+        }
+        "ask" => {
+            // aiengine ask <model> <questions.txt> [--lora adapter.gguf] [-n 80]
+            let m = load(&a[2]);
+            let lora = a.iter().position(|x| x == "--lora").and_then(|i| a.get(i + 1)).map(|p| aios_engine::train::LoraSet::from_gguf(&m, &std::fs::read(p).unwrap()).unwrap());
+            let n: usize = arg(&a, "-n", 80);
+            let sys = "You are the built-in assistant of AI-OS, an operating system written from scratch in Rust. You run locally on this machine's CPU. Answer concisely.";
+            for q in std::fs::read_to_string(&a[3]).unwrap().lines().filter_map(|l| l.strip_prefix("Q: ")) {
+                let p = chat::render(&m.tok, &[Msg::new("system", sys), Msg::new("user", q)], false);
+                let ids = m.tok.encode(&p, true);
+                let mut s = m.session(1024);
+                let ad = lora.as_ref().map(|l| l as &dyn aios_engine::qwen3::Adapter);
+                let mut lg = m.forward_with(&pool, &mut s, &ids, false, ad).unwrap();
+                let mut out = Vec::new();
+                for _ in 0..n {
+                    let t = sampler::argmax(&lg);
+                    if m.tok.eot.contains(&t) { break; }
+                    out.push(t);
+                    lg = m.forward_with(&pool, &mut s, &[t], false, ad).unwrap();
+                }
+                println!("Q: {}\nA: {}\n", q, m.tok.decode(&out).trim());
+            }
+        }
+        "gradcheck" => {
+            // exact f32 activations so the loss is smooth in the parameters
+            aios_engine::tensor::EXACT.store(true, Ordering::Relaxed);
+            let m = load(&a[2]);
+            let toks = m.tok.encode("The quick brown fox jumps over the lazy dog. AI-OS learns.", false);
+            let mask: Vec<bool> = (0..toks.len()).map(|i| i >= 3).collect();
+            let worst = aios_engine::train::gradcheck(&pool, &m, &toks, &mask, arg(&a, "--probes", 24));
+            println!("gradcheck worst relative error {:.3e} ({})", worst, if worst < 2e-2 { "PASS" } else { "FAIL" });
         }
         x => eprintln!("unknown command {}", x),
     }

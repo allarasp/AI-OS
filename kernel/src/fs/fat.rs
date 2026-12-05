@@ -282,6 +282,62 @@ impl Fat {
         Ok(data)
     }
 
+    /// File size in bytes.
+    pub fn file_size(&self, d: &mut Disk, path: &str) -> Result<u64, String> {
+        let (dirp, name) = Self::split(path);
+        let dir = self.resolve_dir(d, dirp)?;
+        let e = self.lookup(d, dir, name)?.ok_or("file not found")?;
+        if e.dir {
+            return Err("that is a folder".into());
+        }
+        Ok(e.size as u64)
+    }
+
+    /// Read `out.len()` bytes starting at byte `off` (clamped to the file);
+    /// returns the number of bytes read. Lets big files (models) be read in
+    /// pieces without holding the disk for seconds.
+    pub fn read_range(&self, d: &mut Disk, path: &str, off: u64, out: &mut [u8]) -> Result<usize, String> {
+        let (dirp, name) = Self::split(path);
+        let dir = self.resolve_dir(d, dirp)?;
+        let e = self.lookup(d, dir, name)?.ok_or("file not found")?;
+        if e.dir {
+            return Err("that is a folder".into());
+        }
+        let size = e.size as u64;
+        if off >= size {
+            return Ok(0);
+        }
+        let want = (out.len() as u64).min(size - off) as usize;
+        let cb = self.cbytes();
+        let ch = self.chain(e.first);
+        let mut done = 0usize;
+        let mut tmp = Vec::new();
+        while done < want {
+            let pos = off as usize + done;
+            let ci = pos / cb;
+            let within = pos % cb;
+            if ci >= ch.len() {
+                return Err("file shorter than its directory entry".into());
+            }
+            // extend over contiguous clusters (max 4 MiB per command)
+            let mut cj = ci + 1;
+            while cj < ch.len() && ch[cj] == ch[cj - 1] + 1 && (cj - ci) * cb < (4 << 20) && (cj - ci) * cb < within + (want - done) {
+                cj += 1;
+            }
+            let span = (cj - ci) * cb;
+            let take = (span - within).min(want - done);
+            if within == 0 && take == span {
+                d.read(self.lba(ch[ci]), &mut out[done..done + span])?;
+            } else {
+                tmp.resize(span, 0);
+                d.read(self.lba(ch[ci]), &mut tmp)?;
+                out[done..done + take].copy_from_slice(&tmp[within..within + take]);
+            }
+            done += take;
+        }
+        Ok(done)
+    }
+
     /// Patch the short entry at `off` in directory `dir` (read-modify-write
     /// of one sector).
     fn patch_entry(&self, d: &mut Disk, dir: u32, off: usize, f: impl FnOnce(&mut [u8])) -> Result<(), String> {

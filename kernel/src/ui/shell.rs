@@ -56,6 +56,45 @@ fn e(kind: Kind, title: &str, lines: Vec<String>) -> Entry {
     Entry::new(kind, title, lines)
 }
 
+/// `llm ...`: the local AI (open-weight models on the AI cores).
+fn llm(rest: &str) -> Outcome {
+    use crate::ai::local;
+    let (cmd, arg) = rest.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((rest, ""));
+    let card = |k: Kind, l: Vec<String>| Outcome::Entries(vec![e(k, "local AI", l)]);
+    let res = match cmd {
+        "" | "status" => return card(Kind::Ai, local::describe()),
+        "load" => {
+            let (vol, path) = if arg.is_empty() {
+                match local::find_models().into_iter().next() {
+                    Some((v, p, _)) => (v, p),
+                    None => return card(Kind::Warn, vec!["no .gguf files in /aios/models".into()]),
+                }
+            } else {
+                crate::fs::parse_path(arg)
+            };
+            local::submit(local::Req::Load { vol, path: path.clone() }).map(|_| format!("loading {} on the AI cores...", path))
+        }
+        "unload" => local::submit(local::Req::Unload).map(|_| "unloading; the AI cores return to the system".to_string()),
+        "stop" => {
+            local::CANCEL.store(true, core::sync::atomic::Ordering::Relaxed);
+            Ok("stopping".into())
+        }
+        "reset" => {
+            local::reset();
+            Ok("conversation cleared".into())
+        }
+        "bench" => local::submit(local::Req::Bench).map(|_| "benchmarking the local model...".to_string()),
+        "think" => local::ask(arg, true).map(|_| String::new()),
+        "raw" => local::submit(local::Req::Raw { text: arg.to_string(), n: 12 }).map(|_| String::new()),
+        _ => local::ask(rest, false).map(|_| String::new()),
+    };
+    match res {
+        Ok(m) if m.is_empty() => Outcome::Entries(vec![]),
+        Ok(m) => card(Kind::Ai, vec![m]),
+        Err(m) => card(Kind::Warn, vec![m]),
+    }
+}
+
 fn mb(b: u64) -> String {
     if b >= 10 << 30 {
         format!("{:.1} GB", b as f32 / (1u64 << 30) as f32)
@@ -404,6 +443,7 @@ pub fn run(line: &str) -> Outcome {
                 Outcome::Ai(rest.to_string())
             }
         }
+        "llm" | "local" => llm(rest),
         "set" => match rest.split_once('=') {
             Some((k, v)) => {
                 let ok = config::set(k.trim(), v.trim());
@@ -416,6 +456,9 @@ pub fn run(line: &str) -> Outcome {
         "shutdown" | "poweroff" => Outcome::Shutdown,
         "" => Outcome::Entries(vec![]),
         _ => {
+            if !crate::ai::ready() && crate::ai::local::status().model.is_some() {
+                return llm(line);
+            }
             if crate::ai::ready() {
                 return Outcome::Ai(line.to_string());
             }

@@ -113,6 +113,8 @@ impl TensorInfo {
 pub struct Gguf {
     pub version: u32,
     pub kv: Vec<(String, Value)>,
+    /// on-disk value type of each kv (and element type for arrays)
+    pub kv_ty: Vec<(u32, u32)>,
     pub tensors: Vec<TensorInfo>,
     pub data_start: usize,
 }
@@ -194,11 +196,14 @@ impl Gguf {
         let nt = r.u64()? as usize;
         let nkv = r.u64()? as usize;
         let mut kv = Vec::with_capacity(nkv);
+        let mut kv_ty = Vec::with_capacity(nkv);
         for _ in 0..nkv {
             let k = r.str()?;
             let t = r.u32()?;
+            let et = if t == 9 { u32::from_le_bytes(b.get(r.p..r.p + 4).ok_or("GGUF: truncated header")?.try_into().unwrap()) } else { 0 };
             let v = r.value(t)?;
             kv.push((k, v));
+            kv_ty.push((t, et));
         }
         let align = kv
             .iter()
@@ -231,7 +236,7 @@ impl Gguf {
                 }
             }
         }
-        Ok(Gguf { version, kv, tensors, data_start })
+        Ok(Gguf { version, kv, kv_ty, tensors, data_start })
     }
 
     pub fn get(&self, key: &str) -> Option<&Value> {
@@ -251,5 +256,129 @@ impl Gguf {
     }
     pub fn arch(&self) -> String {
         self.s("general.architecture").unwrap_or("unknown").to_string()
+    }
+}
+
+// ------------------------------------------------------------------ writer
+
+/// Builds a GGUF v3 file (used to save adapters, merged and newly trained
+/// models in a format llama.cpp can also read).
+#[derive(Default)]
+pub struct Writer {
+    kv: Vec<(String, Value, u32, u32)>,
+    tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)>,
+}
+
+pub mod ty {
+    pub const U32: u32 = 4;
+    pub const I32: u32 = 5;
+    pub const F32: u32 = 6;
+    pub const BOOL: u32 = 7;
+    pub const STR: u32 = 8;
+    pub const ARR: u32 = 9;
+    pub const U64: u32 = 10;
+}
+
+impl Writer {
+    pub fn new() -> Writer {
+        Writer::default()
+    }
+    /// Add a key with an explicit on-disk type (`et` = element type for arrays).
+    pub fn kv(&mut self, k: &str, v: Value, t: u32, et: u32) {
+        self.kv.retain(|e| e.0 != k);
+        self.kv.push((String::from(k), v, t, et));
+    }
+    pub fn u32(&mut self, k: &str, v: u32) {
+        self.kv(k, Value::U(v as u64), ty::U32, 0)
+    }
+    pub fn f32(&mut self, k: &str, v: f32) {
+        self.kv(k, Value::F(v as f64), ty::F32, 0)
+    }
+    pub fn str(&mut self, k: &str, v: &str) {
+        self.kv(k, Value::Str(String::from(v)), ty::STR, 0)
+    }
+    /// Copy every key of `g` that passes `keep`.
+    pub fn copy_kv(&mut self, g: &Gguf, keep: impl Fn(&str) -> bool) {
+        for (i, (k, v)) in g.kv.iter().enumerate() {
+            if keep(k) {
+                let (t, et) = g.kv_ty[i];
+                self.kv(k, v.clone(), t, et);
+            }
+        }
+    }
+    /// `dims` in ggml order (ne0 = row length first).
+    pub fn tensor(&mut self, name: &str, dims: &[u64], t: GType, data: Vec<u8>) {
+        let id = match t {
+            GType::F32 => 0,
+            GType::F16 => 1,
+            GType::Q4_0 => 2,
+            GType::Q8_0 => 8,
+            GType::Q4K => 12,
+            GType::Q5K => 13,
+            GType::Q6K => 14,
+            GType::BF16 => 30,
+            GType::Other(x) => x,
+        };
+        self.tensors.push((String::from(name), dims.to_vec(), id, data));
+    }
+
+    fn put_str(o: &mut Vec<u8>, s: &str) {
+        o.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        o.extend_from_slice(s.as_bytes());
+    }
+    fn put_val(o: &mut Vec<u8>, v: &Value, t: u32, et: u32) {
+        match t {
+            0 | 1 | 7 => o.push(match v {
+                Value::Bool(b) => *b as u8,
+                Value::I(i) => *i as u8,
+                v => v.as_u64().unwrap_or(0) as u8,
+            }),
+            2 | 3 => o.extend_from_slice(&(match v { Value::I(i) => *i as u16, v => v.as_u64().unwrap_or(0) as u16 }).to_le_bytes()),
+            4 | 5 => o.extend_from_slice(&(match v { Value::I(i) => *i as u32, v => v.as_u64().unwrap_or(0) as u32 }).to_le_bytes()),
+            6 => o.extend_from_slice(&(v.as_f64().unwrap_or(0.0) as f32).to_bits().to_le_bytes()),
+            8 => Self::put_str(o, v.as_str().unwrap_or("")),
+            9 => {
+                let a = v.as_arr().unwrap_or(&[]);
+                o.extend_from_slice(&et.to_le_bytes());
+                o.extend_from_slice(&(a.len() as u64).to_le_bytes());
+                for e in a {
+                    Self::put_val(o, e, et, 0);
+                }
+            }
+            10 | 11 => o.extend_from_slice(&(match v { Value::I(i) => *i as u64, v => v.as_u64().unwrap_or(0) }).to_le_bytes()),
+            12 => o.extend_from_slice(&v.as_f64().unwrap_or(0.0).to_bits().to_le_bytes()),
+            _ => {}
+        }
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        const ALIGN: usize = 32;
+        let mut o = Vec::new();
+        o.extend_from_slice(b"GGUF");
+        o.extend_from_slice(&3u32.to_le_bytes());
+        o.extend_from_slice(&(self.tensors.len() as u64).to_le_bytes());
+        o.extend_from_slice(&(self.kv.len() as u64).to_le_bytes());
+        for (k, v, t, et) in &self.kv {
+            Self::put_str(&mut o, k);
+            o.extend_from_slice(&t.to_le_bytes());
+            Self::put_val(&mut o, v, *t, *et);
+        }
+        let mut off = 0usize;
+        for (name, dims, t, data) in &self.tensors {
+            Self::put_str(&mut o, name);
+            o.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for d in dims {
+                o.extend_from_slice(&d.to_le_bytes());
+            }
+            o.extend_from_slice(&t.to_le_bytes());
+            o.extend_from_slice(&(off as u64).to_le_bytes());
+            off += data.len().div_ceil(ALIGN) * ALIGN;
+        }
+        o.resize(o.len().div_ceil(ALIGN) * ALIGN, 0);
+        for (_, _, _, data) in &self.tensors {
+            o.extend_from_slice(data);
+            o.resize(o.len().div_ceil(ALIGN) * ALIGN, 0);
+        }
+        o
     }
 }

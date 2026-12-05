@@ -14,5 +14,6 @@ run python3 tools/test_paint.py
 run python3 tools/test_sheet.py
 run python3 tools/test_menus.py
 run python3 tools/test_browser.py
+run python3 tools/test_llm.py
 echo "failures: $fails"
 exit $fails

@@ -126,8 +126,8 @@ fn fatal(vec: usize, f: &Frame, code: Option<u64>) -> ! {
         let _ = write!(extra, " addr={:#x}", super::read_cr2());
     }
     crate::crash(format_args!(
-        "CPU exception #{} ({}) at rip={:#x} rsp={:#x} code={:?}{}",
-        vec, NAMES[vec], f.rip, f.rsp, code, extra
+        "CPU exception #{} ({}) at rip={:#x} (img+{:#x}) rsp={:#x} code={:?}{}",
+        vec, NAMES[vec], f.rip, f.rip.wrapping_sub(crate::boot_info().1), f.rsp, code, extra
     ));
 }
 

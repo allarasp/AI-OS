@@ -74,9 +74,12 @@ pub struct Model {
     pub out: W,
     pub out_norm: Vec<f32>,
     pub layers: Vec<Layer>,
-    inv_freq: Vec<f32>,
+    pub(crate) inv_freq: Vec<f32>,
     pub file_bytes: usize,
     pub weight_bytes: usize,
+    pub params: u64,
+    /// dominant weight type, e.g. "Q8_0"
+    pub quant: String,
     // keeps the file alive: every W points into it
     _data: Vec<u8>,
 }
@@ -209,7 +212,18 @@ impl Model {
             .sum::<usize>()
             + embd.bytes()
             + if out.bytes() == embd.bytes() && g.tensor("output.weight").is_none() { 0 } else { out.bytes() };
-        Ok(Model { cfg, tok, embd, out, out_norm: v("output_norm.weight")?, layers, inv_freq, file_bytes: data.len(), weight_bytes, _data: data })
+        let params = g.tensors.iter().map(|t| t.elems()).sum();
+        let mut by_type: Vec<(String, usize)> = Vec::new();
+        for t in &g.tensors {
+            let n = t.ty.name();
+            match by_type.iter_mut().find(|e| e.0 == n) {
+                Some(e) => e.1 += t.bytes,
+                None => by_type.push((n, t.bytes)),
+            }
+        }
+        by_type.sort_by(|a, b| b.1.cmp(&a.1));
+        let quant = by_type.first().map(|e| e.0.clone()).unwrap_or_default();
+        Ok(Model { cfg, tok, embd, out, out_norm: v("output_norm.weight")?, layers, inv_freq, file_bytes: data.len(), weight_bytes, params, quant, _data: data })
     }
 
     /// Bytes of weights read per generated token (roughly what bounds
@@ -235,7 +249,7 @@ impl Model {
         }
     }
 
-    fn rope(&self, v: &mut [f32], cs: &[(f32, f32)]) {
+    pub(crate) fn rope(&self, v: &mut [f32], cs: &[(f32, f32)]) {
         let h = v.len() / 2;
         if self.cfg.rope_neox {
             for i in 0..h {
