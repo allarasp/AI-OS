@@ -25,6 +25,7 @@ pub fn mask(k: &str) -> String {
     format!("{}...{}", &k[..7], &k[k.len() - 4..])
 }
 
+pub mod agent;
 pub mod claude;
 pub mod cores;
 pub mod knowledge;

@@ -117,3 +117,10 @@ pub fn log_prob(logits: &[f32], t: u32) -> f32 {
     let s: f32 = logits.iter().map(|&l| libm::expf(l - m)).sum();
     logits[t as usize] - m - libm::logf(s)
 }
+
+/// Softmax probability of token `i` under `logits`.
+pub fn prob(logits: &[f32], i: usize) -> f32 {
+    let m = logits.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+    let z: f32 = logits.iter().map(|&v| libm::expf(v - m)).sum();
+    libm::expf(logits[i] - m) / z
+}

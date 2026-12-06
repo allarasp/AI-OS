@@ -10,12 +10,13 @@ checked against llama.cpp on the same machine and the same file.
 | Layer | Where | What it does |
 |---|---|---|
 | Format | `engine/src/gguf.rs` | GGUF v2/v3 reader and writer (llama.cpp reads our files) |
-| Kernels | `engine/src/kernels.rs`, `tensor.rs` | Q8_0 int8 dot products (AVX2 `maddubs`), 2x4 GEMM tile, tiled GQA attention, vectorized exp/SiLU, F16C; scalar fallbacks; K-quant (Q4_K/Q5_K/Q6_K) decoding |
+| Kernels | `engine/src/kernels.rs`, `kquant.rs`, `tensor.rs` | Q8_0 int8 dot products (AVX2 `maddubs`), 2x4 GEMM tile; 4-bit/6-bit K-quants (Q4_K, Q6_K) as integer dots against Q8_K activations, 1-row x 4-token tiles for prompts; tiled GQA attention over an f16 KV cache; vectorized exp/SiLU, F16C; scalar fallbacks |
 | Model | `engine/src/qwen3.rs` | Qwen3 (also Qwen2, Llama): batched prefill, KV cache, adapter hooks |
 | Tokenizer | `engine/src/tokenizer.rs` | byte-level BPE with a hand-written Qwen2 pre-tokenizer (no regex engine) |
 | Training | `engine/src/train.rs` | LoRA on all 7 projections, hand-written backward pass, AdamW, adapters saved in llama.cpp's LoRA GGUF format |
 | Learning | `engine/src/learn.rs` | replay, held-out evaluation, retention budget, early stopping, rejection/rollback; self-generated practice questions |
-| Memory | `engine/src/memory.rs` | verified facts with sources, BM25 retrieval into the prompt |
+| Memory | `engine/src/memory.rs` | facts with sources (confirmed or not), hybrid retrieval: BM25 + the model's own sentence embeddings (PromptEOL) |
+| Agent | `engine/src/chat.rs`, `kernel/src/ai/agent.rs` | Qwen tool calling; tools run on CPU 0: web_search (DuckDuckGo lite), read_web_page, get_weather (open-meteo), system_info, calculate, open_app, files, remember, ask_claude; guard rails for a small model |
 | Isolation | `kernel/src/ai/cores.rs` | the AI only runs on claimed cores (CPU 1..n); faults there are contained |
 | Service | `kernel/src/ai/local.rs` | request queue, streaming chat, learning runs, idle trigger, versions |
 | UI | `kernel/src/ui/apps/learning.rs` | Learning Center |
@@ -59,6 +60,18 @@ checked against llama.cpp on the same machine and the same file.
 | prompt (pp512) | 289 tok/s | 250-267 tok/s |
 | LoRA training (rank 8, all projections) | n/a | ~53 tokens/s (6 threads) |
 
+### 4-bit: Qwen3-1.7B Q4_K_M (host, 4 threads, same file)
+
+| | llama.cpp | AI-OS engine |
+|---|---|---|
+| generation (tg128) | 31.8 tok/s | 36.0 tok/s |
+| prompt (pp512) | 122 tok/s | 77 tok/s |
+| perplexity (same text, 512 windows) | 42.54 | 42.37 |
+| greedy tokens | | identical |
+
+llama.cpp repacks Q4_K into interleaved 8x8 blocks for its prompt GEMM;
+that is the next step for prompt speed here.
+
 ### EliteDesk 800 G2 (i5-6500T, DDR4-2133), measured 2026-12-06
 
 | | AI-OS, 3 AI cores (CPU 0 keeps the UI) |
@@ -68,6 +81,11 @@ checked against llama.cpp on the same machine and the same file.
 | prompt processing (256 tokens) | 120.5 tok/s |
 | generation (64 tokens) | 20.4 tok/s (weights streamed at 12.9 GB/s) |
 | learning run, 3 facts (questions, replay, training, eval) | 5.6 min, accepted: held-out 2.02 -> 0.89 nats/token, ppl 20.5 -> 20.6 |
+
+Qwen3-1.7B abliterated Q4_K_M (the default model now): generation 12.6
+tok/s, prompt 28 tok/s, 1056 MB + 448 MB KV cache (f16, 4096 tokens). The
+1170-token system prompt with the tool list is processed once after loading
+(43 s) and reused for every question.
 
 After learning (memory on), "Which TCP port...?" was answered correctly
 (7700). "What processor does the computer running this OS have?" came out as
@@ -96,6 +114,38 @@ gated weight training then consolidates them slowly. A small model cannot
 absorb exact facts into its weights cheaply without risking damage, and the
 gate enforces that trade-off instead of hiding it.
 
+## The assistant (local model with tools)
+
+Free text in the console goes to the local model when one is loaded (it
+loads at boot: the largest model in /aios/models, or `llm_model`). It sees
+the current time and the relevant memory facts with every question, and it
+can act through tools that run on CPU 0. A 1.7B model needs guard rails;
+each one was added after watching it fail on the real machine:
+
+- obvious tools are started for it (weather, news/people/prices, "open X",
+  "my name is..."); the model writes the arguments
+- if the model gives a tool call 8 % probability at the first token, it gets
+  the call (it otherwise says "let me check" and doesn't)
+- after one round of tools it must answer (the tool-call token is masked),
+  except that a search may be followed by reading one page
+- `remember` only stores facts built from the user's own words; otherwise
+  the user's sentence itself. Such facts stay unconfirmed until `facts ok N`
+- `write_file` only when the user asks for a file
+- tokens of CJK/Hangul/etc. scripts are masked while the user writes Latin
+  text (small Qwen models drift into Chinese or Korean)
+- old tool output is dropped from the conversation after each turn
+- temperature 0.3 (`llm_temp`) for steadier tool decisions
+
+What it still does badly (measured): Estonian (it understands simple
+Estonian but answers in English or broken Estonian), long reasoning, and
+mixing up turns. `ask_claude` hands such work to Claude when connected;
+`ai_route=claude` sends everything to Claude first.
+
+Learning from use: every exchange goes to /aios/memory/chats.log;
+`llm good` saves the last answer as a training example, `llm bad` marks it;
+confirmed facts and good examples are trained by the gated learner when the
+machine is idle.
+
 ## Commands
 
 ```
@@ -103,14 +153,18 @@ llm load [path]     load a GGUF model from /aios/models (claims the AI cores)
 llm <question>      chat (memory facts and the active adapter are used)
 llm think <q>       Qwen3 thinking mode
 llm bench           prompt/generation speed on this machine
-remember <fact>     add a verified fact; forget <n>; facts
+remember <fact>     add a verified fact; forget <n>; facts; facts ok <n>
+llm good | llm bad  rate the last answer (good ones become training data)
+claude <question>   ask Claude directly
 llm learn           learn the verified facts now (otherwise: when idle)
 llm versions        learning history; llm rollback
 open learning       the Learning Center
 tools/aios put model.gguf /aios/models/     upload a model from the PC
 ```
 
-Config: `llm_ctx` (2048), `ai_cores`, `learn_auto` (on), `learn_idle_min` (10).
+Config: `llm_model`, `llm_autoload` (on), `llm_ctx` (4096), `llm_temp` (0.3),
+`ai_route` (local), `home_country` (weather place names), `ai_cores`,
+`learn_auto` (on), `learn_idle_min` (10).
 
 ## Next steps
 

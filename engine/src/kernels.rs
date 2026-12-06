@@ -427,27 +427,72 @@ unsafe fn gemm_q8_0_2x4_avx2(w0: *const u8, w1: *const u8, x: *const i8, xd: *co
     out[1] = [hsum(a10), hsum(a11), hsum(a12), hsum(a13)];
 }
 
+/// Element type of a KV cache: f32, or f16 stored as its bit pattern.
+pub trait KvElem: Copy + Send + Sync + 'static {
+    fn get(self) -> f32;
+    fn put(v: f32) -> Self;
+    /// Eight consecutive elements as f32 lanes.
+    /// # Safety
+    /// AVX2/F16C must be available and `p..p+8` readable.
+    unsafe fn load8(p: *const Self) -> __m256;
+}
+
+impl KvElem for f32 {
+    #[inline(always)]
+    fn get(self) -> f32 {
+        self
+    }
+    #[inline(always)]
+    fn put(v: f32) -> Self {
+        v
+    }
+    #[inline]
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn load8(p: *const f32) -> __m256 {
+        _mm256_loadu_ps(p)
+    }
+}
+
+impl KvElem for u16 {
+    #[inline(always)]
+    fn get(self) -> f32 {
+        f16_to_f32(self)
+    }
+    #[inline(always)]
+    fn put(v: f32) -> Self {
+        f32_to_f16(v)
+    }
+    #[inline]
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn load8(p: *const u16) -> __m256 {
+        _mm256_cvtph_ps(_mm_loadu_si128(p as *const __m128i))
+    }
+}
+
 /// One attention head for one query: scores over `n` cached keys (row
 /// stride `stride`, offset `off`), softmax, weighted sum of values into `o`.
-pub fn attend(q: &[f32], kc: &[f32], vc: &[f32], n: usize, stride: usize, off: usize, scale: f32, sc: &mut [f32], o: &mut [f32]) {
+pub fn attend<T: KvElem>(q: &[f32], kc: &[T], vc: &[T], n: usize, stride: usize, off: usize, scale: f32, sc: &mut [f32], o: &mut [f32]) {
     let hd = q.len();
     if cpu::avx2() && hd % 8 == 0 {
         unsafe { attend_avx2(q, kc, vc, n, stride, off, scale, sc, o) }
     } else {
         for j in 0..n {
-            sc[j] = dot_f32(q, &kc[j * stride + off..j * stride + off + hd]) * scale;
+            let k = &kc[j * stride + off..j * stride + off + hd];
+            sc[j] = q.iter().zip(k).map(|(a, b)| a * b.get()).sum::<f32>() * scale;
         }
         softmax(&mut sc[..n]);
         o.fill(0.0);
         for j in 0..n {
-            axpy(sc[j], &vc[j * stride + off..j * stride + off + hd], o);
+            for (oi, v) in o.iter_mut().zip(&vc[j * stride + off..j * stride + off + hd]) {
+                *oi += sc[j] * v.get();
+            }
         }
     }
 }
 
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2,fma,f16c")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn attend_avx2(q: &[f32], kc: &[f32], vc: &[f32], n: usize, stride: usize, off: usize, scale: f32, sc: &mut [f32], o: &mut [f32]) {
+unsafe fn attend_avx2<T: KvElem>(q: &[f32], kc: &[T], vc: &[T], n: usize, stride: usize, off: usize, scale: f32, sc: &mut [f32], o: &mut [f32]) {
     let hd = q.len();
     let qp = q.as_ptr();
     let mut m = f32::NEG_INFINITY;
@@ -460,7 +505,7 @@ unsafe fn attend_avx2(q: &[f32], kc: &[f32], vc: &[f32], n: usize, stride: usize
             while i < hd {
                 let qv = _mm256_loadu_ps(qp.add(i));
                 for k in 0..8 {
-                    a[k] = _mm256_fmadd_ps(qv, _mm256_loadu_ps(kc.as_ptr().add((j + k) * stride + off + i)), a[k]);
+                    a[k] = _mm256_fmadd_ps(qv, T::load8(kc.as_ptr().add((j + k) * stride + off + i)), a[k]);
                 }
                 i += 8;
             }
@@ -484,7 +529,7 @@ unsafe fn attend_avx2(q: &[f32], kc: &[f32], vc: &[f32], n: usize, stride: usize
         let mut a0 = _mm256_setzero_ps();
         let mut i = 0;
         while i + 8 <= hd {
-            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(qp.add(i)), _mm256_loadu_ps(kp.add(i)), a0);
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(qp.add(i)), T::load8(kp.add(i)), a0);
             i += 8;
         }
         let s = hsum(a0) * scale;
@@ -517,7 +562,7 @@ unsafe fn attend_avx2(q: &[f32], kc: &[f32], vc: &[f32], n: usize, stride: usize
             let p = _mm256_set1_ps(sc[j]);
             let vp = vc.as_ptr().add(j * stride + off + c);
             for k in 0..w / 8 {
-                acc[k] = _mm256_fmadd_ps(p, _mm256_loadu_ps(vp.add(8 * k)), acc[k]);
+                acc[k] = _mm256_fmadd_ps(p, T::load8(vp.add(8 * k)), acc[k]);
             }
         }
         let iv = _mm256_set1_ps(inv);
@@ -584,7 +629,7 @@ unsafe fn silu_mul_avx2(g: &mut [f32], u: &[f32]) {
 /// Keys and values are walked in blocks of 64 so each block is reused by
 /// every query while it is in L1/L2. `sc` needs `qs.len() * max(ns)`.
 #[allow(clippy::too_many_arguments)]
-pub fn attend_group(qs: &[&[f32]], ns: &[usize], kc: &[f32], vc: &[f32], stride: usize, off: usize, scale: f32, sc: &mut [f32], outs: &mut [&mut [f32]]) {
+pub fn attend_group<T: KvElem>(qs: &[&[f32]], ns: &[usize], kc: &[T], vc: &[T], stride: usize, off: usize, scale: f32, sc: &mut [f32], outs: &mut [&mut [f32]]) {
     let hd = qs[0].len();
     if !(cpu::avx2() && hd % 8 == 0) {
         let nmax = ns.iter().copied().max().unwrap_or(0);
@@ -596,9 +641,9 @@ pub fn attend_group(qs: &[&[f32]], ns: &[usize], kc: &[f32], vc: &[f32], stride:
     unsafe { attend_group_avx2(qs, ns, kc, vc, stride, off, scale, sc, outs) }
 }
 
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2,fma,f16c")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn attend_group_avx2(qs: &[&[f32]], ns: &[usize], kc: &[f32], vc: &[f32], stride: usize, off: usize, scale: f32, sc: &mut [f32], outs: &mut [&mut [f32]]) {
+unsafe fn attend_group_avx2<T: KvElem>(qs: &[&[f32]], ns: &[usize], kc: &[T], vc: &[T], stride: usize, off: usize, scale: f32, sc: &mut [f32], outs: &mut [&mut [f32]]) {
     const KB: usize = 64;
     let hd = qs[0].len();
     let nq = qs.len();
@@ -622,7 +667,7 @@ unsafe fn attend_group_avx2(qs: &[&[f32]], ns: &[usize], kc: &[f32], vc: &[f32],
                 while i < hd {
                     let qv = _mm256_loadu_ps(qp.add(i));
                     for k in 0..8 {
-                        a[k] = _mm256_fmadd_ps(qv, _mm256_loadu_ps(kc.as_ptr().add((j + k) * stride + off + i)), a[k]);
+                        a[k] = _mm256_fmadd_ps(qv, T::load8(kc.as_ptr().add((j + k) * stride + off + i)), a[k]);
                     }
                     i += 8;
                 }
@@ -641,7 +686,7 @@ unsafe fn attend_group_avx2(qs: &[&[f32]], ns: &[usize], kc: &[f32], vc: &[f32],
                 let mut a0 = _mm256_setzero_ps();
                 let mut i = 0;
                 while i < hd {
-                    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(qp.add(i)), _mm256_loadu_ps(kp.add(i)), a0);
+                    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(qp.add(i)), T::load8(kp.add(i)), a0);
                     i += 8;
                 }
                 *row.add(j) = hsum(a0) * scale;
@@ -697,7 +742,7 @@ unsafe fn attend_group_avx2(qs: &[&[f32]], ns: &[usize], kc: &[f32], vc: &[f32],
                     let p = _mm256_set1_ps(*row.add(j));
                     let vp = vc.as_ptr().add(j * stride + off + c);
                     for k in 0..w / 8 {
-                        acc[k] = _mm256_fmadd_ps(p, _mm256_loadu_ps(vp.add(8 * k)), acc[k]);
+                        acc[k] = _mm256_fmadd_ps(p, T::load8(vp.add(8 * k)), acc[k]);
                     }
                 }
                 for k in 0..w / 8 {

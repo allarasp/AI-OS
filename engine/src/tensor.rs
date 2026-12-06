@@ -55,6 +55,10 @@ impl W {
     fn q8_path(&self) -> bool {
         self.ty == GType::Q8_0 && !EXACT.load(core::sync::atomic::Ordering::Relaxed)
     }
+    /// K-quant weights with an integer dot against int8 activations.
+    fn kq_path(&self) -> bool {
+        matches!(self.ty, GType::Q4K | GType::Q6K) && !EXACT.load(core::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// Exact mode: every matmul dequantizes weights and keeps activations in
@@ -106,6 +110,8 @@ pub fn matmul_t(pool: &dyn Pool, w: &W, dy: &[f32], b: usize, dx: &mut [f32], ac
 pub struct QActs {
     pub q: Vec<i8>,
     pub d: Vec<f32>,
+    /// d * sum(q) per block (for weight formats with offsets)
+    pub s: Vec<f32>,
     pub cols: usize,
 }
 
@@ -116,7 +122,8 @@ impl QActs {
         for t in 0..b {
             kernels::quantize_q8(&x[t * cols..(t + 1) * cols], &mut q[t * cols..(t + 1) * cols], &mut d[t * cols / QK..(t + 1) * cols / QK]);
         }
-        QActs { q, d, cols }
+        let s = q.chunks_exact(QK).zip(d.iter()).map(|(b, &dd)| dd * b.iter().map(|&v| v as i32).sum::<i32>() as f32).collect();
+        QActs { q, d, s, cols }
     }
     #[inline]
     pub fn row(&self, t: usize) -> (&[i8], &[f32]) {
@@ -166,6 +173,35 @@ pub fn matmul(pool: &dyn Pool, w: &W, x: &[f32], b: usize, out: &mut [f32]) {
                 for t in 0..b {
                     let (q, d) = qa.row(t);
                     unsafe { o.write(t * rows + r, kernels::dot_q8_0(wr, q, d)) };
+                }
+            }
+        });
+    } else if w.kq_path() && w.cols % 256 == 0 {
+        let qa = crate::kquant::Q8K::new(x, b, w.cols);
+        let q4 = w.ty == GType::Q4K;
+        par_for(pool, rows, chunk, &|rr| {
+            let mut res = [0f32; 4];
+            for r in rr {
+                let wr = w.row(r);
+                if b == 1 {
+                    let (q, d, bs) = qa.row(0);
+                    let v = if q4 { crate::kquant::dot_q4k_q8k_1(wr, q, d, bs) } else { crate::kquant::dot_q6k_q8k_1(wr, q, d, bs) };
+                    unsafe { o.write(r, v) };
+                    continue;
+                }
+                let mut t = 0;
+                while t < b {
+                    let n = (b - t).min(4);
+                    let a: [(&[i8], &[f32], &[i32]); 4] = core::array::from_fn(|i| qa.row(t + i.min(n - 1)));
+                    if q4 {
+                        crate::kquant::dot_q4k_q8k(wr, &a[..n], &mut res);
+                    } else {
+                        crate::kquant::dot_q6k_q8k(wr, &a[..n], &mut res);
+                    }
+                    for i in 0..n {
+                        unsafe { o.write((t + i) * rows + r, res[i]) };
+                    }
+                    t += n;
                 }
             }
         });

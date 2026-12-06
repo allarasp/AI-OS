@@ -101,7 +101,7 @@ async fn web_tool(input: &Node) -> (String, bool, Option<Entry>) {
 }
 
 /// Execute one tool call. Returns (result text, is_error, card for the UI).
-fn run_tool(name: &str, input: &Node) -> (String, bool, Option<Entry>) {
+pub(crate) fn run_tool(name: &str, input: &Node) -> (String, bool, Option<Entry>) {
     match name {
         "get_self_model" => (crate::sys::model::self_model(), false, None),
         "get_telemetry" => {

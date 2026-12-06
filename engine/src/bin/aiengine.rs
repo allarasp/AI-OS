@@ -306,6 +306,98 @@ fn main() {
                 }
             }
         }
+        "agent" => {
+            // aiengine agent <model> "<question>"... : tool-calling dry run with
+            // stand-in tool results (the kernel prompt and tool list)
+            use aios_engine::chat::{self, Msg};
+            let m = load(&a[2]);
+            let tools = include_str!("../../data/agent_tools.jsonl");
+            let sys = format!("You are the built-in assistant of AI-OS, an operating system written from scratch in Rust that runs directly on this computer (HP EliteDesk 800 G2 DM 35W, Intel(R) Core(TM) i5-6500T CPU @ 2.50GHz, 8 GB RAM); there is no Linux or Windows underneath. You run locally on this computer's own CPU, privately. Use your tools: open apps when the user asks, use system_info for facts about this computer, and use web_search, read_web_page or get_weather for anything current (weather, news, prices, recent events) or anything you are unsure of. Never make up current information or details about this computer: if it did not come from a tool, the conversation or the memory facts, say that you don't know. When the user tells you a lasting fact about themselves or this computer, or corrects you, call remember. For very hard tasks you may call ask_claude. Each user message starts with the current time and possibly memory facts in [brackets]. Reply in the user's language, concisely, in plain text.{}{}", chat::tools_block(tools), std::fs::read_to_string("data/agent_rules.txt").unwrap_or_default());
+            let fake = |name: &str| -> String {
+                match name {
+                    "system_info" => "date and time: Saturday 6 December 2026, 11:05 (EET)\ncomputer: HP EliteDesk 800 G2 DM 35W\nCPU: Intel(R) Core(TM) i5-6500T CPU @ 2.50GHz (4 cores, 2500-3100 MHz), load 3%\nmemory: 8059 MB total, 6650 MB free\nCPU temperature: 41 °C".into(),
+                    "get_weather" => "Tallinn, Estonia now (2026-12-06T11:00): -3 °C (feels -8 °C), overcast, wind 18 km/h, humidity 88%\n2026-12-06: snow, -5..-2 °C, precipitation 2.1 mm\n2026-12-07: overcast, -6..-3 °C, precipitation 0.0 mm".into(),
+                    "web_search" => "1. Estonia elects new president - ERR News\n   https://news.err.ee/...\n   Alar Karis ...".into(),
+                    "open_app" => "paint is open".into(),
+                    "remember" => "saved as fact #4 (the user can confirm it)".into(),
+                    "ask_claude" => "Claude is answering the user on screen now.".into(),
+                    "calculate" => "17*23 = 391".into(),
+                    _ => "ok".into(),
+                }
+            };
+            let pool = &pool;
+            for q in &a[3..] {
+                if q.starts_with('-') { continue; }
+                let mut msgs = vec![Msg::new("system", &sys), Msg::new("user", &format!("[now: Saturday 6 December 2026, 11:05 (EET)]\n{}", q))];
+                println!("USER: {}", q);
+                let t0 = std::time::Instant::now();
+                let tc = m.tok.token_id("<tool_call>");
+                let mut used: Vec<String> = Vec::new();
+                let mut prev: Vec<String> = Vec::new();
+                for round in 0..4 {
+                    let allow = chat::tools_allowed(round, &prev);
+                    let p = chat::render(&m.tok, &msgs, false);
+                    let ids = m.tok.encode(&p, true);
+                    let mut s = m.session(ids.len() + 400);
+                    let mut lg = m.forward(pool, &mut s, &ids, false).unwrap();
+                    let mut smp = { let mut pr = sampler::Params::chat(); if let Ok(t) = std::env::var("AIOS_TEMP") { pr.temperature = t.parse().unwrap(); } sampler::Sampler::new(pr, 7) };
+                    let mut out = Vec::new();
+                    for _ in 0..300 {
+                        if !allow { if let Some(t) = tc { lg[t as usize] = f32::NEG_INFINITY; } }
+                        let t = smp.sample(&mut lg, &s.tokens);
+                        if m.tok.eot.contains(&t) { break; }
+                        out.push(t);
+                        lg = m.forward(pool, &mut s, &[t], false).unwrap();
+                    }
+                    let text = m.tok.decode(&out);
+                    msgs.push(Msg::new("assistant", &format!("<think>\n\n</think>\n\n{}", text)));
+                    let raw = chat::tool_calls(&text);
+                    let get = |c: &str| -> Option<(String, String)> {
+                        let name = c.split("\"name\"").nth(1)?.split('"').nth(1)?.to_string();
+                        let args = c.split("\"arguments\"").nth(1).map(|a| a.trim_start_matches([':', ' ']).trim_end_matches('}').to_string() + "}").unwrap_or("{}".into());
+                        Some((name, args))
+                    };
+                    let calls = chat::screen_calls(&raw, q, &used, &get);
+                    if raw.is_empty() || calls.is_empty() && !allow {
+                        println!("  ANSWER: {}", text.trim().replace('\n', "\n          "));
+                        break;
+                    }
+                    for r in &raw { if !calls.iter().any(|c| r.contains(&c.name)) { println!("  (blocked: {})", r); } }
+                    prev = calls.iter().map(|c| c.name.clone()).collect();
+                    if calls.is_empty() {
+                        msgs.push(Msg::new("tool", "error: that call was not allowed; answer the user now"));
+                        continue;
+                    }
+                    for c in &calls {
+                        println!("  CALL: {} {}", c.name, c.args);
+                        used.push(c.name.clone());
+                        msgs.push(Msg::new("tool", &fake(&c.name)));
+                    }
+                    if calls.iter().any(|c| c.name == "ask_claude") { println!("  (handed to Claude)"); break; }
+                }
+                println!("  ({:.1}s)", t0.elapsed().as_secs_f32());
+            }
+        }
+        "embed" => {
+            // aiengine embed <model> <facts.tsv-or-qa> "<query>"...
+            let m = load(&a[2]);
+            let facts: Vec<String> = aios_engine::train::parse_qa(&std::fs::read_to_string(&a[3]).unwrap()).into_iter().map(|s| s.response).collect();
+            let mut mem = aios_engine::memory::Memory::default();
+            let t0 = std::time::Instant::now();
+            let embs: Vec<(u32, Vec<f32>)> = facts.iter().map(|f| { let id = mem.add(f, "test", true); (id, m.embed(&pool, f)) }).collect();
+            eprintln!("{} facts embedded in {:?}", facts.len(), t0.elapsed());
+            for q in &a[4..] {
+                if q.starts_with('-') { continue; }
+                let qe = m.embed(&pool, q);
+                println!("Q: {}", q);
+                for (s, f) in mem.search_hybrid(q, &qe, &embs, 2) {
+                    println!("   {:.2} {}", s, f.text.chars().take(90).collect::<String>());
+                }
+                if let Some((s, f)) = mem.search(q, 1, 0.0).first() {
+                    println!("   bm25-only top: {:.2} {}", s, f.text.chars().take(70).collect::<String>());
+                }
+            }
+        }
         "ask" => {
             // aiengine ask <model> <questions.txt> [--lora adapter.gguf] [-n 80]
             let m = load(&a[2]);

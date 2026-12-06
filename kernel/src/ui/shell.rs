@@ -65,7 +65,7 @@ fn llm(rest: &str) -> Outcome {
         "" | "status" => return card(Kind::Ai, local::describe()),
         "load" => {
             let (vol, path) = if arg.is_empty() {
-                match local::find_models().into_iter().next() {
+                match local::preferred_model() {
                     Some((v, p, _)) => (v, p),
                     None => return card(Kind::Warn, vec!["no .gguf files in /aios/models".into()]),
                 }
@@ -86,6 +86,17 @@ fn llm(rest: &str) -> Outcome {
         "bench" => local::submit(local::Req::Bench).map(|_| "benchmarking the local model...".to_string()),
         "learn" => local::submit(local::Req::Learn { auto: false }).map(|_| "learning the verified facts on the AI cores (progress: 'open learning')...".to_string()),
         "rollback" => local::submit(local::Req::Rollback).map(|_| "rolling back the last learned version...".to_string()),
+        "good" | "bad" => {
+            let Some((q, a)) = local::LAST_QA.lock().clone() else { return card(Kind::Warn, vec!["nothing to rate yet".into()]) };
+            if cmd == "bad" {
+                crate::ai::agent::log_chat(format!("rated bad\t{}\t{}", q.replace('\n', " "), a.replace('\n', " ")));
+                return card(Kind::Ai, vec!["noted as a bad answer (kept out of training).".into(), "tell it the right answer, or 'remember <fact>', and it learns that instead".into()]);
+            }
+            return match crate::ai::knowledge::add_example(&q, &a) {
+                Ok(n) => card(Kind::Good, vec![format!("saved as a good example ({} so far); it is trained in the next learning run", n)]),
+                Err(m) => card(Kind::Warn, vec![m]),
+            };
+        }
         "versions" => return card(Kind::Ai, crate::ai::knowledge::describe_versions()),
         "think" => local::ask(arg, true).map(|_| String::new()),
         "raw" => local::submit(local::Req::Raw { text: arg.to_string(), n: 12 }).map(|_| String::new()),
@@ -457,6 +468,14 @@ pub fn run(line: &str) -> Outcome {
             Ok(false) => Outcome::Entries(vec![e(Kind::Warn, "memory", vec!["no such fact".into()])]),
             Err(m) => Outcome::Entries(vec![e(Kind::Warn, "memory", vec![m])]),
         },
+        "facts" | "knowledge" if rest.starts_with("ok ") || rest.starts_with("confirm ") => {
+            let n = rest.split_whitespace().nth(1).unwrap_or("").trim_start_matches('#');
+            match n.parse::<u32>().map_err(|_| String::from("usage: facts ok <number>")).and_then(crate::ai::knowledge::confirm) {
+                Ok(true) => Outcome::Entries(vec![e(Kind::Good, "memory", vec![format!("fact #{} confirmed; it is learned into the model when the machine is idle", n)])]),
+                Ok(false) => Outcome::Entries(vec![e(Kind::Warn, "memory", vec!["no such fact".into()])]),
+                Err(m) => Outcome::Entries(vec![e(Kind::Warn, "memory", vec![m])]),
+            }
+        }
         "facts" | "knowledge" => {
             let f = crate::ai::knowledge::facts();
             let mut v: Vec<String> = f.iter().map(|x| format!("#{} {}{}", x.id, x.text, if x.verified { "" } else { "  (unverified)" })).collect();
@@ -477,7 +496,11 @@ pub fn run(line: &str) -> Outcome {
         "shutdown" | "poweroff" => Outcome::Shutdown,
         "" => Outcome::Entries(vec![]),
         _ => {
-            if !crate::ai::ready() && crate::ai::local::status().model.is_some() {
+            // the local model answers first (fast, private, has tools; it can
+            // hand hard questions to Claude); `ai_route=claude` reverses that
+            let local_up = crate::ai::local::status().model.is_some() || crate::ai::local::busy();
+            let prefer_claude = crate::sys::config::get("ai_route").map(|v| v == "claude").unwrap_or(false);
+            if local_up && !(prefer_claude && crate::ai::ready()) {
                 return llm(line);
             }
             if crate::ai::ready() {

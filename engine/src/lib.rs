@@ -14,6 +14,7 @@ pub mod gguf;
 pub mod pool;
 pub mod tensor;
 pub mod kernels;
+pub mod kquant;
 pub mod tokenizer;
 pub mod qwen3;
 pub mod sampler;

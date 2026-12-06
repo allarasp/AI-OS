@@ -88,14 +88,15 @@ pub struct Model {
 pub struct Session {
     pub pos: usize,
     pub ctx: usize,
-    pub k: Vec<Vec<f32>>,
-    pub v: Vec<Vec<f32>>,
+    /// keys and values in f16 (half the memory of f32; llama.cpp's default)
+    pub k: Vec<Vec<u16>>,
+    pub v: Vec<Vec<u16>>,
     pub tokens: Vec<u32>,
 }
 
 impl Session {
     pub fn bytes(&self) -> usize {
-        self.k.iter().chain(self.v.iter()).map(|v| v.len() * 4).sum()
+        self.k.iter().chain(self.v.iter()).map(|v| v.len() * 2).sum()
     }
     pub fn reset(&mut self) {
         self.pos = 0;
@@ -234,7 +235,7 @@ impl Model {
     }
 
     pub fn kv_bytes_per_token(&self) -> usize {
-        self.cfg.n_layer * 2 * self.cfg.n_kv * self.cfg.head_dim * 4
+        self.cfg.n_layer * 2 * self.cfg.n_kv * self.cfg.head_dim * 2
     }
 
     pub fn session(&self, ctx: usize) -> Session {
@@ -243,8 +244,8 @@ impl Model {
         Session {
             pos: 0,
             ctx,
-            k: (0..self.cfg.n_layer).map(|_| vec![0f32; ctx * kvd]).collect(),
-            v: (0..self.cfg.n_layer).map(|_| vec![0f32; ctx * kvd]).collect(),
+            k: (0..self.cfg.n_layer).map(|_| vec![0u16; ctx * kvd]).collect(),
+            v: (0..self.cfg.n_layer).map(|_| vec![0u16; ctx * kvd]).collect(),
             tokens: Vec::new(),
         }
     }
@@ -280,7 +281,7 @@ impl Model {
         }
         let mut logits = Vec::new();
         for chunk in toks.chunks(MAX_BATCH) {
-            let l = self.forward_batch(pool, s, chunk, all_logits, ad);
+            let l = self.forward_batch(pool, s, chunk, all_logits, ad, false);
             if all_logits {
                 logits.extend_from_slice(&l);
             } else {
@@ -291,7 +292,7 @@ impl Model {
         Ok(logits)
     }
 
-    fn forward_batch(&self, pool: &dyn Pool, s: &mut Session, toks: &[u32], all_logits: bool, ad: Option<&dyn Adapter>) -> Vec<f32> {
+    fn forward_batch(&self, pool: &dyn Pool, s: &mut Session, toks: &[u32], all_logits: bool, ad: Option<&dyn Adapter>, hidden: bool) -> Vec<f32> {
         let c = &self.cfg;
         let b = toks.len();
         let (d, hd, nh, nkv) = (c.dim, c.head_dim, c.n_head, c.n_kv);
@@ -366,8 +367,12 @@ impl Model {
                         }
                         let p = pos0 + t;
                         unsafe {
-                            kcp.slice(p * kvd, kvd).copy_from_slice(kk);
-                            vcp.slice(p * kvd, kvd).copy_from_slice(vv);
+                            for (d, &v) in kcp.slice(p * kvd, kvd).iter_mut().zip(kk.iter()) {
+                                *d = crate::f16::f32_to_f16(v);
+                            }
+                            for (d, &v) in vcp.slice(p * kvd, kvd).iter_mut().zip(vv.iter()) {
+                                *d = crate::f16::f32_to_f16(v);
+                            }
                         }
                     }
                 });
@@ -438,8 +443,32 @@ impl Model {
         for (i, &t) in rows.iter().enumerate() {
             kernels::rmsnorm(&mut xn[i * d..(i + 1) * d], &x[t * d..(t + 1) * d], &self.out_norm, c.eps);
         }
+        if hidden {
+            return xn;
+        }
         let mut logits = vec![0f32; rows.len() * self.out.rows];
         timed!(3, matmul(pool, &self.out, &xn, rows.len(), &mut logits));
         logits
+    }
+
+    /// Sentence embedding from the model itself ("PromptEOL", Jiang et al.
+    /// 2023): the final hidden state after a prompt that asks for the
+    /// meaning in one word. Unit length, for cosine similarity.
+    pub fn embed(&self, pool: &dyn Pool, text: &str) -> Vec<f32> {
+        let t: String = text.chars().take(600).collect();
+        let p = format!("This sentence : \"{}\" means in one word:\"", t.trim());
+        let ids = self.tok.encode(&p, false);
+        let mut s = self.session(ids.len() + 1);
+        let mut h = Vec::new();
+        for (i, chunk) in ids.chunks(MAX_BATCH).enumerate() {
+            let last = (i + 1) * MAX_BATCH >= ids.len();
+            let v = self.forward_batch(pool, &mut s, chunk, false, None, last);
+            if last {
+                h = v;
+            }
+        }
+        let n = libm::sqrtf(h.iter().map(|v| v * v).sum::<f32>()).max(1e-12);
+        h.iter_mut().for_each(|v| *v /= n);
+        h
     }
 }

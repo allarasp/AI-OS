@@ -550,6 +550,8 @@ fn run_loop(mut app: ui::App) -> ! {
         }
         net::devd::maybe_start();
         ai::local::maybe_auto_learn();
+        ai::local::maybe_autoload();
+        ai::agent::poll();
         ai::cores::reap();
         net::maybe_sync_time();
         service_remote(&mut app);

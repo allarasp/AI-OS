@@ -76,3 +76,63 @@ fn memory_retrieval() {
     let back = aios_engine::memory::Memory::load(&mem.save());
     assert_eq!(back.facts.len(), 3);
 }
+
+#[test]
+fn kquant_dots_match_dequant() {
+    use aios_engine::f16::f32_to_f16;
+    use aios_engine::kernels::{dequant_row, dot_f32, quantize_q8};
+    use aios_engine::gguf::GType;
+    let mut seed = 12345u64;
+    let mut rnd = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let cols = 1024;
+    let x: Vec<f32> = (0..cols).map(|_| (rnd() % 2000) as f32 / 1000.0 - 1.0).collect();
+    let mut xq = vec![0i8; cols];
+    let mut xd = vec![0f32; cols / 32];
+    quantize_q8(&x, &mut xq, &mut xd);
+    let xs: Vec<f32> = xq.chunks(32).zip(&xd).map(|(b, d)| d * b.iter().map(|&v| v as i32).sum::<i32>() as f32).collect();
+    // dequantized activations: what the int path effectively multiplies
+    let xa: Vec<f32> = xq.iter().enumerate().map(|(i, &q)| q as f32 * xd[i / 32]).collect();
+    for (ty, bb) in [(GType::Q4K, 144usize), (GType::Q6K, 210)] {
+        let mut w: Vec<u8> = (0..cols / 256 * bb).map(|_| rnd() as u8).collect();
+        for b in 0..cols / 256 {
+            let blk = &mut w[b * bb..(b + 1) * bb];
+            let d = f32_to_f16(0.01 + (rnd() % 100) as f32 / 5000.0).to_le_bytes();
+            if ty == GType::Q4K {
+                blk[0..2].copy_from_slice(&d);
+                blk[2..4].copy_from_slice(&f32_to_f16(0.003).to_le_bytes());
+            } else {
+                blk[208..210].copy_from_slice(&d);
+            }
+        }
+        let mut wf = vec![0f32; cols];
+        dequant_row(ty, &w, &mut wf);
+        let want = dot_f32(&wf, &xa);
+        let (s, v) = if ty == GType::Q4K {
+            (aios_engine::kquant::dot_q4k_scalar(&w, &xq, &xd, &xs), aios_engine::kquant::dot_q4k(&w, &xq, &xd, &xs))
+        } else {
+            (aios_engine::kquant::dot_q6k_scalar(&w, &xq, &xd), aios_engine::kquant::dot_q6k(&w, &xq, &xd))
+        };
+        let tol = 1e-3 * want.abs().max(1.0);
+        assert!((s - want).abs() < tol, "{:?} scalar {} vs {}", ty.name(), s, want);
+        assert!((v - want).abs() < tol, "{:?} simd {} vs {}", ty.name(), v, want);
+    }
+}
+
+#[test]
+fn tool_call_parsing() {
+    use aios_engine::chat::{strip_tool_calls, tool_calls};
+    let a = "Sure.\n<tool_call>\n{\"name\": \"open_app\", \"arguments\": {\"app\": \"paint\"}}\n</tool_call>";
+    assert_eq!(tool_calls(a), vec!["{\"name\": \"open_app\", \"arguments\": {\"app\": \"paint\"}}"]);
+    assert_eq!(strip_tool_calls(a), "Sure.");
+    let b = "<tool>\n{\"name\": \"remember\", \"arguments\": {\"fact\": \"x {y}\"}}\n</tool>";
+    assert_eq!(tool_calls(b).len(), 1);
+    let c = "ok {\"name\": \"calculate\", \"arguments\": {\"expression\": \"1+1\"}} done";
+    assert_eq!(tool_calls(c), vec!["{\"name\": \"calculate\", \"arguments\": {\"expression\": \"1+1\"}}"]);
+    assert_eq!(strip_tool_calls(c), "ok  done");
+    assert!(tool_calls("no calls {\"a\": 1}").is_empty());
+}

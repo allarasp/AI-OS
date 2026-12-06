@@ -60,6 +60,82 @@ pub fn remember(text: &str, source: &str) -> Result<u32, String> {
     Ok(id)
 }
 
+/// A fact the local model picked up in conversation: kept unconfirmed
+/// (used in answers, marked as such; not trained) until the user confirms.
+pub fn propose(text: &str) -> Result<u32, String> {
+    let t = text.trim();
+    if t.len() < 8 || t.len() > 400 {
+        return Err("a fact must be one sentence".into());
+    }
+    let id = with_mem(|m| m.add(t, "conversation", false));
+    save_mem()?;
+    Ok(id)
+}
+
+/// The user confirms a fact (it becomes training material).
+pub fn confirm(id: u32) -> Result<bool, String> {
+    let r = with_mem(|m| match m.facts.iter_mut().find(|f| f.id == id) {
+        Some(f) => {
+            f.verified = true;
+            true
+        }
+        None => false,
+    });
+    save_mem()?;
+    Ok(r)
+}
+
+/// Facts for retrieval (all, with ids), cloned.
+pub fn all_facts() -> Vec<Fact> {
+    facts()
+}
+
+/// Hybrid retrieval with embeddings computed by the caller's model.
+pub fn search_hybrid(query: &str, q: &[f32], embs: &[(u32, Vec<f32>)], k: usize) -> String {
+    with_mem(|m| {
+        let hits = m.search_hybrid(query, q, embs, k);
+        Memory::format(&hits)
+    })
+}
+
+// ------------------------------------------------- examples from usage
+
+pub const EXAMPLES_PATH: &str = "/aios/memory/examples.tsv";
+
+/// A question and an answer the user rated good: training material.
+pub fn add_example(q: &str, a: &str) -> Result<usize, String> {
+    let vol = data_vol();
+    let mut t = crate::fs::read(vol, EXAMPLES_PATH).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let clean = |s: &str| s.replace('\\', "\\\\").replace('\t', " ").replace('\n', "\\n");
+    t.push_str(&format!("{}\t{}\n", clean(q), clean(a)));
+    write_file(vol, EXAMPLES_PATH, t.as_bytes())?;
+    Ok(t.lines().count())
+}
+
+pub fn examples() -> Vec<(String, String)> {
+    let t = crate::fs::read(data_vol(), EXAMPLES_PATH).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let un = |s: &str| {
+        let mut o = String::new();
+        let mut esc = false;
+        for c in s.chars() {
+            match (esc, c) {
+                (true, 'n') => {
+                    o.push('\n');
+                    esc = false;
+                }
+                (true, c) => {
+                    o.push(c);
+                    esc = false;
+                }
+                (false, '\\') => esc = true,
+                (false, c) => o.push(c),
+            }
+        }
+        o
+    };
+    t.lines().filter_map(|l| l.split_once('\t')).map(|(q, a)| (un(q), un(a))).collect()
+}
+
 pub fn forget(id: u32) -> Result<bool, String> {
     let r = with_mem(|m| m.remove(id));
     save_mem()?;
@@ -70,7 +146,7 @@ pub fn facts() -> Vec<Fact> {
     with_mem(|m| m.facts.clone())
 }
 
-/// Facts relevant to `query`, ready for the system prompt.
+/// Facts relevant to `query` (lexical only), ready for the prompt.
 pub fn context(query: &str) -> String {
     with_mem(|m| m.context(query, 3))
 }

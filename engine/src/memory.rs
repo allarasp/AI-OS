@@ -111,6 +111,47 @@ impl Memory {
         scored
     }
 
+    /// Hybrid retrieval: BM25 (exact words, names, numbers) blended with
+    /// cosine similarity of embeddings (meaning: "CPU" finds "processor").
+    /// `embs` holds unit vectors for some facts by id; `q` the query's.
+    pub fn search_hybrid(&self, query: &str, q: &[f32], embs: &[(u32, Vec<f32>)], k: usize) -> Vec<(f32, &Fact)> {
+        let lex = self.search(query, self.facts.len(), 0.0);
+        let lmax = lex.iter().map(|x| x.0).fold(0f32, f32::max).max(1e-6);
+        let mut cos: Vec<(u32, f32)> = embs.iter().map(|(id, e)| (*id, e.iter().zip(q).map(|(a, b)| a * b).sum::<f32>())).collect();
+        // centre cosine scores: decoder embeddings are all fairly similar,
+        // what matters is how far a fact stands out from the rest
+        let mean = if cos.is_empty() { 0.0 } else { cos.iter().map(|c| c.1).sum::<f32>() / cos.len() as f32 };
+        let cmax = cos.iter().map(|c| c.1 - mean).fold(0f32, f32::max).max(1e-6);
+        for c in cos.iter_mut() {
+            c.1 = ((c.1 - mean) / cmax).max(0.0);
+        }
+        let mut scored: Vec<(f32, &Fact)> = self
+            .facts
+            .iter()
+            .map(|f| {
+                let l = lex.iter().find(|x| x.1.id == f.id).map(|x| x.0 / lmax).unwrap_or(0.0);
+                let c = cos.iter().find(|x| x.0 == f.id).map(|x| x.1).unwrap_or(0.0);
+                (0.5 * l + 0.5 * c, f)
+            })
+            .filter(|(s, _)| *s >= 0.35)
+            .collect();
+        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(core::cmp::Ordering::Equal));
+        scored.truncate(k);
+        scored
+    }
+
+    /// Prompt text for a list of facts, or empty.
+    pub fn format(hits: &[(f32, &Fact)]) -> String {
+        if hits.is_empty() {
+            return String::new();
+        }
+        let mut s = String::from("Facts from this system's memory (use them when relevant):\n");
+        for (_, f) in hits {
+            s.push_str(&format!("- {}{}\n", f.text, if f.verified { "" } else { " (unconfirmed)" }));
+        }
+        s
+    }
+
     /// System-prompt text with the relevant facts, or empty.
     pub fn context(&self, query: &str, k: usize) -> String {
         let hits = self.search(query, k, 1.0);

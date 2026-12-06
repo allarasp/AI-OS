@@ -179,11 +179,9 @@ pub fn ask(prompt: &str, think: bool) -> Result<(), String> {
     if s.model.is_none() && !QUEUE.lock().iter().any(|r| matches!(r, Req::Load { .. })) {
         return Err("no local model loaded: 'llm load' first (models live in /aios/models)".into());
     }
-    let msgs = {
-        let mut h = HISTORY.lock();
-        h.push(Msg::new("user", prompt));
-        h.clone()
-    };
+    // the question joins the history when its turn actually starts, so
+    // questions typed while the AI is busy are answered in order
+    let msgs = vec![Msg::new("user", prompt)];
     CANCEL.store(false, Ordering::Relaxed);
     let max_tokens = crate::sys::config::get("llm_max_tokens").and_then(|v| v.parse().ok()).unwrap_or(if think { 2048 } else { 768 });
     submit(Req::Chat { msgs, think, max_tokens })
@@ -191,6 +189,37 @@ pub fn ask(prompt: &str, think: bool) -> Result<(), String> {
 
 pub fn reset() {
     HISTORY.lock().clear();
+}
+
+/// The model to load by default: `llm_model` from the config if it names
+/// one of the files, else the largest that fits comfortably in memory.
+pub fn preferred_model() -> Option<(usize, String, u64)> {
+    let ms = find_models();
+    if let Some(want) = crate::sys::config::get("llm_model") {
+        if let Some(m) = ms.iter().find(|m| m.1.contains(want.as_str())) {
+            return Some(m.clone());
+        }
+    }
+    let free_mb = crate::mm::regions::PHYS.lock().free_bytes >> 20;
+    ms.iter().filter(|m| m.2 * 2 < free_mb).max_by_key(|m| m.2).cloned().or_else(|| ms.first().cloned())
+}
+
+static AUTOLOAD_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Main loop: load the preferred model a few seconds after boot
+/// (config `llm_autoload=off` disables it).
+pub fn maybe_autoload() {
+    if AUTOLOAD_DONE.load(Ordering::Relaxed) || ms() < 4000 {
+        return;
+    }
+    AUTOLOAD_DONE.store(true, Ordering::Relaxed);
+    if crate::sys::config::get("llm_autoload").map(|v| v == "off").unwrap_or(false) || status().model.is_some() || busy() {
+        return;
+    }
+    if let Some((vol, path, _)) = preferred_model() {
+        crate::info!("llm: loading {} at boot", path);
+        let _ = submit(Req::Load { vol, path });
+    }
 }
 
 /// Model files found in /aios/models on every volume: (vol, path, MB).
@@ -213,6 +242,10 @@ pub fn find_models() -> Vec<(usize, String, u64)> {
 struct Loaded {
     m: Model,
     s: Session,
+    /// memory-fact embeddings for retrieval by meaning
+    embs: Vec<(u32, Vec<f32>)>,
+    /// tokens of scripts the user is not writing in (language drift guard)
+    foreign: Vec<u32>,
     vol: usize,
     adapter: Option<(u32, aios_engine::train::LoraSet)>,
 }
@@ -270,6 +303,7 @@ fn leader(_cpu: usize, _arg: u64) {
                             },
                         ]));
                         set(|s| s.model = Some(info));
+                        warm(&pool, &mut l);
                         cur = Some(l);
                     }
                     Err(e) => post(Entry::new(Kind::Error, "local AI", vec![format!("could not load {}: {}", path, e)])),
@@ -358,7 +392,7 @@ fn load(vol: usize, path: &str) -> Result<Loaded, String> {
     }
     let t_read = ms() - t0;
     let m = Model::load(data)?;
-    let ctx = crate::sys::config::get("llm_ctx").and_then(|v| v.parse().ok()).unwrap_or(2048usize);
+    let ctx = crate::sys::config::get("llm_ctx").and_then(|v| v.parse().ok()).unwrap_or(4096usize);
     let kv = m.kv_bytes_per_token() as u64 * ctx as u64;
     let free = crate::mm::regions::PHYS.lock().largest();
     if kv + (256 << 20) > free {
@@ -367,7 +401,8 @@ fn load(vol: usize, path: &str) -> Result<Loaded, String> {
     let s = m.session(ctx);
     let _ = &s;
     crate::info!("llm: loaded {} ({} MB) in {} ms (disk read {} ms, {} MB/s)", m.cfg.name, size >> 20, ms() - t0, t_read, if t_read > 0 { (size >> 20) * 1000 / t_read } else { 0 });
-    Ok(Loaded { m, s, vol, adapter: None })
+    let foreign = chat::foreign_tokens(&m.tok);
+    Ok(Loaded { m, s, embs: Vec::new(), foreign, vol, adapter: None })
 }
 
 fn lines_of(text: &str, footer: Option<String>) -> Vec<String> {
@@ -382,82 +417,289 @@ fn lines_of(text: &str, footer: Option<String>) -> Vec<String> {
     v
 }
 
-fn chat(pool: &CorePool, l: &mut Loaded, msgs: &[Msg], think: bool, max_tokens: usize) {
+/// The chat system prompt: who it is, where it runs, how to use the tools.
+/// Constant for a boot, so the KV cache of the prefix is reused.
+fn chat_system() -> String {
+    let m = crate::hw::machine();
+    let gb = (crate::mm::regions::PHYS.lock().total_bytes + (1 << 29)) >> 30;
+    let base = format!(
+        "You are the built-in assistant of AI-OS, an operating system written from scratch in Rust that runs directly on this computer ({}, {}, {} GB RAM); there is no Linux or Windows underneath. You run locally on this computer's own CPU, privately. \
+Use your tools: open apps when the user asks, use system_info for facts about this computer, and use web_search, read_web_page or get_weather for anything current (weather, news, prices, recent events) or anything you are unsure of. \
+Never make up current information or details about this computer: if it did not come from a tool, the conversation or the memory facts, say that you don't know. \
+When the user tells you a lasting fact about themselves or this computer, or corrects you, call remember. For very hard tasks you may call ask_claude. \
+Each user message starts with the current time and possibly memory facts in [brackets]. Reply in the user's language, concisely, in plain text.",
+        m.product(),
+        m.cpu.brand.trim(),
+        gb
+    );
+    format!("{}{}{}", base, chat::tools_block(super::agent::TOOLS), include_str!("../../../engine/data/agent_rules.txt"))
+}
+
+/// Process the system prompt right after loading, so the first question
+/// only pays for its own tokens (the chat reuses this cached prefix).
+fn warm(pool: &CorePool, l: &mut Loaded) {
+    if l.m.tok.token_id("<|im_start|>").is_none() {
+        return;
+    }
+    set(|s| {
+        s.state = "busy".into();
+        s.detail = "reading its instructions".into();
+    });
+    let t0 = ms();
+    let text = format!("<|im_start|>system\n{}<|im_end|>\n", chat_system());
+    let ids = l.m.tok.encode(&text, true);
+    l.s.reset();
+    let ad = l.adapter.as_ref().map(|a| &a.1 as &dyn aios_engine::qwen3::Adapter);
+    if l.m.forward_with(pool, &mut l.s, &ids, false, ad).is_ok() {
+        crate::info!("llm: system prompt ({} tokens) ready in {} ms", ids.len(), ms() - t0);
+    }
+    fact_embeddings(pool, l);
+}
+
+/// Remove tool-call markup from text shown to the user.
+fn visible(text: &str) -> String {
+    let t = chat::strip_tool_calls(text);
+    match t.find("<tool_call>") {
+        Some(i) => t[..i].trim().to_string(),
+        None => t,
+    }
+}
+
+/// Light Markdown to plain text for the console (bold, headings, code).
+fn plain(t: &str) -> String {
+    t.lines()
+        .map(|l| {
+            let s = l.trim_start_matches('#').trim_start();
+            let s = if l.starts_with('#') { s } else { l };
+            s.replace("**", "").replace('`', "")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Embeddings of the memory facts for this model (computed when missing).
+fn fact_embeddings(pool: &CorePool, l: &mut Loaded) {
+    let facts = super::knowledge::all_facts();
+    l.embs.retain(|(id, _)| facts.iter().any(|f| f.id == *id));
+    for f in facts {
+        if !l.embs.iter().any(|(id, _)| *id == f.id) {
+            let e = l.m.embed(pool, &f.text);
+            l.embs.push((f.id, e));
+        }
+    }
+}
+
+/// The last question and answer, for 'llm good' / 'llm bad'.
+pub static LAST_QA: IrqLock<Option<(String, String)>> = IrqLock::new(None);
+
+fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens: usize) {
     let title = format!("{} (local)", l.m.cfg.name);
     set(|s| {
         s.state = "busy".into();
         s.detail = "reading the prompt".into();
         s.requests += 1;
     });
-    // the system prompt, plus verified facts relevant to the latest question
-    let mut full = vec![Msg::new("system", SYSTEM)];
-    full.extend_from_slice(msgs);
-    if let Some(last) = full.last_mut() {
-        let ctx = super::knowledge::context(&last.content);
-        if !ctx.is_empty() {
-            last.content = format!("{}\n{}", ctx, last.content);
-        }
-    }
-    let prompt = chat::render(&l.m.tok, &full, think);
-    let ids = l.m.tok.encode(&prompt, true);
-    // reuse the KV cache for the shared prefix of the conversation
-    let common = l.s.tokens.iter().zip(ids.iter()).take_while(|(a, b)| a == b).count().min(ids.len().saturating_sub(1));
-    l.s.truncate(common);
-    if ids.len() + 8 >= l.s.ctx {
-        l.s.reset();
-        reset();
-        post(Entry::new(Kind::Warn, &title, vec![format!("the conversation no longer fits the {}-token context; starting over", l.s.ctx)]));
-        return;
-    }
-    super::set_live(Some(Entry::new(Kind::Ai, &title, vec!["reading...".into()])));
-    let t0 = ms();
-    let ad = l.adapter.as_ref().map(|a| &a.1 as &dyn aios_engine::qwen3::Adapter);
-    let mut logits = match l.m.forward_with(pool, &mut l.s, &ids[common..], false, ad) {
-        Ok(v) => v,
-        Err(e) => {
-            super::set_live(None);
-            post(Entry::new(Kind::Error, &title, vec![e]));
-            return;
-        }
+    let stop = || CANCEL.load(Ordering::Relaxed) || !cores::RUN.load(Ordering::Acquire);
+    // the latest user message gets the time and the relevant memory facts;
+    // it is stored that way so the next turn's prompt shares the prefix
+    let question = _msgs.last().map(|m| m.content.clone()).unwrap_or_default();
+    HISTORY.lock().push(Msg::new("user", &question));
+    super::set_live(Some(Entry::new(Kind::Ai, &title, vec!["thinking...".into()])));
+    fact_embeddings(pool, l);
+    let facts = if l.embs.is_empty() {
+        String::new()
+    } else {
+        let q = l.m.embed(pool, &question);
+        super::knowledge::search_hybrid(&question, &q, &l.embs, 3)
     };
-    let t_prompt = ms() - t0;
-    let new_prompt = ids.len() - common;
-    let mut smp = Sampler::new(if think { Params::thinking() } else { Params::chat() }, crate::arch::rdtsc());
-    let mut out = Utf8Stream::default();
-    let mut text = String::new();
-    let mut n = 0;
-    let t1 = ms();
-    let mut last_ui = 0;
-    set(|s| s.detail = "writing".into());
-    let mut stopped = "";
-    while n < max_tokens {
-        if CANCEL.load(Ordering::Relaxed) || !cores::RUN.load(Ordering::Acquire) {
-            stopped = " (stopped)";
-            break;
-        }
-        let t = smp.sample(&mut logits, &l.s.tokens);
-        if l.m.tok.eot.contains(&t) {
-            // keep the end-of-turn token in the cache so the next turn
-            // continues the same prefix
-            let _ = l.m.forward_with(pool, &mut l.s, &[t], false, ad);
-            break;
-        }
-        n += 1;
-        text.push_str(&out.push(l.m.tok.piece(t)));
-        if l.s.pos + 1 >= l.s.ctx {
-            stopped = " (context full)";
-            break;
-        }
-        logits = match l.m.forward_with(pool, &mut l.s, &[t], false, ad) {
-            Ok(v) => v,
-            Err(_) => break,
-        };
-        if ms() - last_ui > 80 {
-            last_ui = ms();
-            super::set_live(Some(Entry::new(Kind::Ai, &title, lines_of(&text, None))));
+    let now = super::agent::now_text().unwrap_or_else(|| "unknown".into());
+    {
+        let mut h = HISTORY.lock();
+        if let Some(last) = h.last_mut() {
+            last.content = format!("[now: {}]\n{}{}{}", now, if facts.is_empty() { "" } else { "[" }, facts.trim_end(), if facts.is_empty() { format!("{}", question) } else { format!("]\n{}", question) });
         }
     }
-    let t_gen = (ms() - t1).max(1);
+    super::agent::log_chat(format!("{}\tuser\t{}", now, question.replace('\n', " ")));
+    let system = chat_system();
+    let ad = l.adapter.as_ref().map(|a| &a.1 as &dyn aios_engine::qwen3::Adapter);
+    let params = if think {
+        Params::thinking()
+    } else {
+        // steadier tool decisions than Qwen's default 0.7 (measured)
+        let mut p = Params::chat();
+        p.temperature = crate::sys::config::get("llm_temp").and_then(|v| v.parse().ok()).unwrap_or(0.3);
+        p
+    };
+    let mut smp = Sampler::new(params, crate::arch::rdtsc());
+    let tc_tok = l.m.tok.token_id("<tool_call>");
+    let ban_foreign = !question.chars().any(chat::foreign_script);
+    let mut used: Vec<String> = Vec::new();
+    let mut prev: Vec<String> = Vec::new();
+    let prefill = if !think && l.m.tok.token_id("<think>").is_some() { "<think>\n\n</think>\n\n" } else { "" };
+    let mut tools_used: Vec<String> = Vec::new();
+    let turn_start = HISTORY.lock().len().saturating_sub(1);
+    let (mut n, mut new_prompt, mut t_prompt) = (0usize, 0usize, 0u64);
+    let t_start = ms();
+    let mut stopped = "";
+    let mut answer = String::new();
+    for round in 0..4 {
+        let allow = chat::tools_allowed(round, &prev);
+        // render; drop the oldest turns if the conversation outgrew the context
+        let ids = loop {
+            let mut full = vec![Msg::new("system", &system)];
+            full.extend(HISTORY.lock().iter().cloned());
+            let ids = l.m.tok.encode(&chat::render(&l.m.tok, &full, think), true);
+            if ids.len() + 256 < l.s.ctx {
+                break Some(ids);
+            }
+            let mut h = HISTORY.lock();
+            if h.len() <= 1 {
+                break None;
+            }
+            h.remove(0);
+            while h.len() > 1 && h[0].role != "user" {
+                h.remove(0);
+            }
+        };
+        let Some(ids) = ids else {
+            super::set_live(None);
+            reset();
+            post(Entry::new(Kind::Warn, &title, vec![format!("that message does not fit the {}-token context", l.s.ctx)]));
+            return;
+        };
+        let common = l.s.tokens.iter().zip(ids.iter()).take_while(|(a, b)| a == b).count().min(ids.len().saturating_sub(1));
+        l.s.truncate(common);
+        let t0 = ms();
+        let mut logits = match l.m.forward_with(pool, &mut l.s, &ids[common..], false, ad) {
+            Ok(v) => v,
+            Err(e) => {
+                super::set_live(None);
+                post(Entry::new(Kind::Error, &title, vec![e]));
+                return;
+            }
+        };
+        t_prompt += ms() - t0;
+        new_prompt += ids.len() - common;
+        set(|s| s.detail = "writing".into());
+        let mut out = Utf8Stream::default();
+        let mut text = String::new();
+        let mut last_ui = 0;
+        let budget = max_tokens.saturating_sub(n).max(64);
+        let mut k = 0;
+        if allow && round == 0 {
+            if let Some(tool) = chat::obvious_tool(&question) {
+                let pre = format!("<tool_call>\n{{\"name\": \"{}\", \"arguments\": {{", tool);
+                let pids = l.m.tok.encode(&pre, true);
+                if let Ok(v) = l.m.forward_with(pool, &mut l.s, &pids, false, ad) {
+                    logits = v;
+                    text.push_str(&pre);
+                    k = 1;
+                }
+            }
+        }
+        while k < budget {
+            if stop() {
+                stopped = " (stopped)";
+                break;
+            }
+            if !allow {
+                if let Some(t) = tc_tok {
+                    logits[t as usize] = f32::NEG_INFINITY;
+                }
+            }
+            if ban_foreign {
+                for &t in &l.foreign {
+                    logits[t as usize] = f32::NEG_INFINITY;
+                }
+            }
+            // a 1.7B model often says "let me check" instead of checking:
+            // start with a tool call when the model itself gives one real
+            // probability (an obvious tool was already prefilled above)
+            let nudge = allow && round == 0 && k == 0 && tc_tok.map(|tc| aios_engine::sampler::prob(&logits, tc as usize) >= 0.08).unwrap_or(false);
+            let t = if nudge { tc_tok.unwrap() } else { smp.sample(&mut logits, &l.s.tokens) };
+            if l.m.tok.eot.contains(&t) {
+                let _ = l.m.forward_with(pool, &mut l.s, &[t], false, ad);
+                break;
+            }
+            k += 1;
+            text.push_str(&out.push(l.m.tok.piece(t)));
+            if l.s.pos + 1 >= l.s.ctx {
+                stopped = " (context full)";
+                break;
+            }
+            logits = match l.m.forward_with(pool, &mut l.s, &[t], false, ad) {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            if ms() - last_ui > 80 {
+                last_ui = ms();
+                let v = visible(&text);
+                let shown = if text.contains("<tool_call>") { format!("{}\n({}...)", v, "preparing a tool call") } else { v };
+                super::set_live(Some(Entry::new(Kind::Ai, &title, lines_of(shown.trim(), None))));
+            }
+        }
+        n += k;
+        HISTORY.lock().push(Msg::new("assistant", &format!("{}{}", prefill, text)));
+        let raw = chat::tool_calls(&text);
+        let get = |c: &str| -> Option<(String, String)> {
+            let j = crate::sys::json::parse(c).ok()?;
+            let name = j.get("name").and_then(|v| v.str())?.to_string();
+            let args = j.get("arguments").map(|a| a.raw(c).to_string()).unwrap_or_else(|| "{}".into());
+            Some((name, args))
+        };
+        let calls = chat::screen_calls(&raw, &question, &used, &get);
+        let shown = visible(match text.find("</think>") {
+            Some(i) => &text[i + 8..],
+            None => &text,
+        });
+        if !shown.is_empty() {
+            answer = plain(&shown);
+        }
+        if raw.is_empty() || (calls.is_empty() && !allow) || round == 3 || !stopped.is_empty() {
+            break;
+        }
+        prev = calls.iter().map(|c| c.name.clone()).collect();
+        if calls.is_empty() {
+            HISTORY.lock().push(Msg::new("tool", "error: that tool call is not allowed here; answer the user now"));
+            continue;
+        }
+        let mut handed = false;
+        for c in calls {
+            set(|s| s.detail = super::agent::activity(&c.name).into());
+            super::set_live(Some(Entry::new(Kind::Ai, &title, vec![format!("{}...", super::agent::activity(&c.name))])));
+            tools_used.push(c.name.clone());
+            used.push(c.name.clone());
+            let mut r = super::agent::call(&c.name, &c.args, &stop);
+            if r.len() > 6000 {
+                let mut cut = 6000;
+                while !r.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                r.truncate(cut);
+                r.push_str("\n[truncated]");
+            }
+            if c.name == "ask_claude" && !r.starts_with("Claude is not connected") {
+                handed = true;
+            }
+            HISTORY.lock().push(Msg::new("tool", &r));
+        }
+        if handed {
+            answer = "Handed to Claude; its answer follows.".into();
+            HISTORY.lock().push(Msg::new("assistant", &format!("{}{}", prefill, answer)));
+            break;
+        }
+    }
+    // keep only the question and the final answer: old tool output confuses
+    // a small model in later turns (and fills the context)
+    {
+        let mut h = HISTORY.lock();
+        if h.len() > turn_start + 1 {
+            h.truncate(turn_start + 1);
+            h.push(Msg::new("assistant", &format!("{}{}", prefill, if answer.is_empty() { "(no answer)" } else { &answer })));
+        }
+    }
+    let total = (ms() - t_start).max(1);
+    let t_gen = total.saturating_sub(t_prompt).max(1);
     let ptps = if t_prompt > 0 { new_prompt as f32 * 1000.0 / t_prompt as f32 } else { 0.0 };
     let gtps = n as f32 * 1000.0 / t_gen as f32;
     set(|s| {
@@ -465,20 +707,20 @@ fn chat(pool: &CorePool, l: &mut Loaded, msgs: &[Msg], think: bool, max_tokens: 
         s.gen_tps = gtps;
         s.tokens_out += n as u64;
     });
-    // remember the answer without the thinking part
-    let answer = match text.find("</think>") {
-        Some(i) => text[i + 8..].trim().to_string(),
-        None => text.trim().to_string(),
-    };
-    HISTORY.lock().push(Msg::new("assistant", &answer));
     super::set_live(None);
-    let footer = format!(
-        "{} tokens at {:.1} tok/s, prompt {} new tokens at {:.0} tok/s, {} cores{}{}",
-        n, gtps, new_prompt, ptps, status().cores,
+    super::agent::log_chat(format!("{}\tassistant\t{}{}", now, answer.replace('\n', " "), if tools_used.is_empty() { String::new() } else { format!("\t[tools: {}]", tools_used.join(", ")) }));
+    *LAST_QA.lock() = Some((question, answer.clone()));
+    let mut footer = format!(
+        "{} tokens at {:.1} tok/s, prompt {} new tokens at {:.0} tok/s{}{}",
+        n, gtps, new_prompt, ptps,
         l.adapter.as_ref().map(|a| format!(", learned v{}", a.0)).unwrap_or_default(),
         stopped
     );
-    post(Entry::new(Kind::Ai, &title, lines_of(text.trim(), Some(footer))));
+    if !tools_used.is_empty() {
+        tools_used.dedup();
+        footer = format!("used {}  ·  {}", tools_used.join(", "), footer);
+    }
+    post(Entry::new(Kind::Ai, &title, lines_of(if answer.is_empty() { "(no answer)" } else { &answer }, Some(footer))));
 }
 
 // ------------------------------------------------------------- learning
@@ -546,6 +788,11 @@ fn learn_run(pool: &CorePool, l: &mut Loaded, auto: bool) {
         held.push(ex(l, ev, &f.text));
         learn_set(|s| s.samples = new.len());
     }
+    // answers the user rated good: trained as they are
+    for (q, a) in kn::examples().iter().rev().take(32) {
+        new.push(ex(l, q, a));
+    }
+    learn_set(|s| s.samples = new.len());
     learn_set(|s| s.phase = "recording what it already knows (replay)".into());
     let prompts: Vec<String> = GENERAL_PROMPTS.lines().filter_map(|q| q.strip_prefix("Q: ").map(String::from)).collect();
     let all = learn::replay_set(pool, &l.m, SYSTEM, &prompts, 48);
