@@ -11,6 +11,7 @@
   aios model                     the self-model JSON the AI sees
   aios keys <text>               type into the UI ("\\n" = Enter)
   aios put <file> <remote path|folder/>   upload a file (e.g. a model to /aios/models/)
+  aios get <remote path> [file]  download a file (up to 32 MB)
   aios crash                     message of the last crash (kept across reboot)
   aios deploy [image.efi]        hot-boot a new kernel from RAM and wait for it
   aios deploy --persist          write the kernel to the SSD and reboot into it
@@ -252,6 +253,14 @@ def main(argv):
             print(f"\r{done >> 20} / {len(data) >> 20} MB  {done / max(time.time() - t0, 0.01) / 1e6:.1f} MB/s", end="", flush=True)
         print()
         print(k.req("PUTE").decode())
+    elif cmd == "get":
+        # get <remote path> [local file]
+        src = args[0]
+        dst = args[1] if len(args) > 1 and not args[1].startswith("-") else os.path.basename(src)
+        k = connect(args, timeout=120)
+        data = k.req("GET", src)
+        open(dst, "wb").write(data)
+        print(f"{dst} ({len(data)} bytes)")
     elif cmd == "crash":
         k = connect(args)
         print(k.req("CRASH").decode() or "no crash recorded")

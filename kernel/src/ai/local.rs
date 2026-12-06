@@ -37,6 +37,8 @@ pub enum Req {
     /// learn the verified facts in memory (auto = started by the idle timer)
     Learn { auto: bool },
     Rollback,
+    /// make a trained adapter file (e.g. the OS skills) the active version
+    Install { vol: usize, path: String, note: String },
     Unload,
     Chat { msgs: Vec<Msg>, think: bool, max_tokens: usize },
     /// greedy completion of raw text (no chat template); tokens are logged
@@ -328,6 +330,13 @@ fn leader(_cpu: usize, _arg: u64) {
                 }
                 None => post(Entry::new(Kind::Warn, "learning", vec!["load a model first ('llm load')".into()])),
             },
+            Req::Install { vol, path, note } => match cur.as_mut() {
+                Some(l) => {
+                    install(l, vol, &path, &note);
+                    warm(&pool, l);
+                }
+                None => post(Entry::new(Kind::Warn, "learning", vec!["load a model first ('llm load')".into()])),
+            },
             Req::Rollback => match cur.as_mut() {
                 Some(l) => {
                     rollback(l);
@@ -471,6 +480,9 @@ fn warm(pool: &CorePool, l: &mut Loaded) {
         h
     };
     let path = format!("/aios/cache/{:016x}.kv", key);
+    // the exact prompt, for training and benchmarks on the development PC
+    let _ = crate::fs::mkdir(l.vol, "/aios/cache");
+    let _ = crate::fs::write(l.vol, "/aios/cache/system_prompt.txt", text.as_bytes());
     if let Ok(data) = crate::fs::read(l.vol, &path) {
         if l.s.load_prefix(&data, key) && l.s.tokens == ids {
             crate::info!("llm: system prompt ({} tokens) loaded from cache in {} ms", ids.len(), ms() - t0);
@@ -1016,7 +1028,11 @@ fn learn_run(pool: &CorePool, l: &mut Loaded, auto: bool) {
     learn_set(|s| s.samples = new.len());
     learn_set(|s| s.phase = "recording what it already knows (replay)".into());
     let prompts: Vec<String> = GENERAL_PROMPTS.lines().filter_map(|q| q.strip_prefix("Q: ").map(String::from)).collect();
-    let all = learn::replay_set(pool, &l.m, SYSTEM, &prompts, 48);
+    // "what it knows now" is the base model plus the active adapter (the OS
+    // skills and earlier learning): replay, the baseline and the new adapter
+    // all start from it, so nothing learned before is thrown away
+    let current = l.adapter.as_ref().map(|a| a.1.clone());
+    let all = learn::replay_set_with(pool, &l.m, current.as_ref(), SYSTEM, &prompts, 48);
     if stop_wanted() {
         return finish("interrupted: you needed the AI; it will try again when the machine is idle".into());
     }
@@ -1024,7 +1040,7 @@ fn learn_run(pool: &CorePool, l: &mut Loaded, auto: bool) {
     let text = l.m.tok.encode(GENERAL_TEXT, false);
     let eval = EvalSet { knowledge: held, retention: keep.to_vec(), text: text[..text.len().min(512)].to_vec(), ctx: 256 };
     learn_set(|s| s.phase = "measuring the base model".into());
-    let base = learn::evaluate(pool, &l.m, None, &eval);
+    let base = learn::evaluate(pool, &l.m, current.as_ref(), &eval);
     let cfg = LearnCfg { steps: (new.len() * 4).clamp(20, 120), lr: 1e-4, rank: 8, replay_per_new: 2, eval_every: 10, ..LearnCfg::default() };
     learn_set(|s| {
         s.base = Some((base.knowledge, base.retention, base.ppl));
@@ -1032,7 +1048,7 @@ fn learn_run(pool: &CorePool, l: &mut Loaded, auto: bool) {
         s.phase = "training".into();
         s.total = cfg.steps;
     });
-    let (set, verdict, _) = learn::learn(pool, &l.m, &new, replay, &eval, &base, &cfg, &mut |p| {
+    let (set, verdict, _) = learn::learn_from(pool, &l.m, current.as_ref(), &new, replay, &eval, &base, &cfg, &mut |p| {
         match p {
             Progress::Step { step, loss, replay_loss, .. } => learn_set(|s| {
                 s.step = step;
@@ -1084,6 +1100,32 @@ fn learn_run(pool: &CorePool, l: &mut Loaded, auto: bool) {
         }
         Verdict::Cancelled => finish("interrupted: you needed the AI; it will try again when the machine is idle".into()),
     }
+}
+
+/// Register a trained adapter file as the next version and activate it.
+fn install(l: &mut Loaded, vol: usize, path: &str, note: &str) {
+    use super::knowledge::{self as kn, Version};
+    let bytes = match crate::fs::read(vol, path) {
+        Ok(b) => b,
+        Err(e) => return post(Entry::new(Kind::Error, "learning", vec![format!("{}: {}", path, e)])),
+    };
+    let set = match aios_engine::train::LoraSet::from_gguf(&l.m, &bytes) {
+        Ok(s) => s,
+        Err(e) => return post(Entry::new(Kind::Error, "learning", vec![format!("not an adapter for {}: {}", l.m.cfg.name, e)])),
+    };
+    let model = l.m.cfg.name.clone();
+    let mut vs = kn::versions();
+    let next = vs.iter().map(|v| v.v).max().unwrap_or(0) + 1;
+    if let Err(e) = kn::write_file(l.vol, &kn::adapter_path(next), &bytes) {
+        return post(Entry::new(Kind::Error, "learning", vec![format!("could not save the adapter: {}", e)]));
+    }
+    for v in vs.iter_mut().filter(|v| v.model == model && v.status == "active") {
+        v.status = "kept".into();
+    }
+    vs.push(Version { v: next, status: "active".into(), model, facts: Vec::new(), step: 0, knowledge: (0.0, 0.0), retention: (0.0, 0.0), ppl: (0.0, 0.0), minutes: 0.0, note: note.into() });
+    let _ = kn::save_versions(vs);
+    l.adapter = Some((next, set));
+    post(Entry::new(Kind::Good, "learning", vec![format!("installed {} as v{} ({}); 'llm rollback' undoes it", path, next, if note.is_empty() { "adapter" } else { note })]));
 }
 
 fn rollback(l: &mut Loaded) {

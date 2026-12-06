@@ -163,6 +163,27 @@ Learning from use: every exchange goes to /aios/memory/chats.log;
 confirmed facts and good examples are trained by the gated learner when the
 machine is idle.
 
+## Reflexes, recall and the OS-skill adapter (v2)
+
+See docs/AI_V2_DESIGN.md. In short:
+
+- `engine/src/reflex.rs` recognises routine requests (open an app,
+  arithmetic, notes, time, date, weather, CPU/RAM/temperature/IP) in
+  English and Estonian; the kernel runs them without the model and answers
+  from templates. `ai_reflex=off` turns this off.
+- The system prompt's KV cache lives in /aios/cache/<hash>.kv (190 MB) and
+  /aios/cache/system_prompt.txt holds the exact text.
+- `aiengine skills <model> <system_prompt.txt> <bench.jsonl> [--adapter a]`
+  is the OS-skills benchmark; `aiengine skills-train <model>
+  <system_prompt.txt> <train.jsonl> --out a.gguf` trains the OS-skill
+  adapter: the model writes its own final answers (kept only if they pass
+  checks), then LoRA trains the model's turns after the fixed system prompt
+  (`train::step_with` with a `Prefix`; attention probabilities are
+  recomputed in the backward pass, so memory does not grow with the prefix).
+- `llm install <adapter.gguf> [note]` makes a trained adapter the active
+  version; personal learning continues from the active adapter.
+- `tools/aios get <path>` downloads a file from the device.
+
 ## Commands
 
 ```

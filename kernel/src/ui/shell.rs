@@ -87,6 +87,15 @@ fn llm(rest: &str) -> Outcome {
         "bench" => local::submit(local::Req::Bench).map(|_| "benchmarking the local model...".to_string()),
         "learn" => local::submit(local::Req::Learn { auto: false }).map(|_| "learning the verified facts on the AI cores (progress: 'open learning')...".to_string()),
         "rollback" => local::submit(local::Req::Rollback).map(|_| "rolling back the last learned version...".to_string()),
+        "install" => {
+            // llm install <adapter.gguf> [note]
+            let (p, note) = arg.split_once(' ').unwrap_or((arg, ""));
+            if p.is_empty() {
+                return card(Kind::Warn, vec!["usage: llm install <adapter.gguf> [note]".into()]);
+            }
+            let (vol, path) = crate::fs::parse_path(p);
+            local::submit(local::Req::Install { vol, path, note: note.trim().to_string() }).map(|_| "installing the adapter...".to_string())
+        }
         "good" | "bad" => {
             let Some((q, a)) = local::LAST_QA.lock().clone() else { return card(Kind::Warn, vec!["nothing to rate yet".into()]) };
             if cmd == "bad" {

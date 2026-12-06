@@ -356,6 +356,14 @@ async fn session(s: TcpStream) {
             }
             "CRASH" => Ok(crate::last_crash().unwrap_or_default().into_bytes()),
             "PUTB" | "PUTC" | "PUTE" => upload(verb, &arg),
+            "GET" => {
+                let (vol, path) = crate::fs::parse_path(text.trim());
+                match crate::fs::read(vol, &path) {
+                    Ok(b) if b.len() <= 32 << 20 => Ok(b),
+                    Ok(_) => Err("file larger than 32 MB".into()),
+                    Err(e) => Err(e),
+                }
+            }
             "BOOT" => match crate::sys::kexec::validate(&arg) {
                 Err(e) => Err(e.into()),
                 Ok(desc) => {

@@ -1,6 +1,17 @@
 # AI-OS local AI, version 2: design
 
-Status: design, 2026-12-06. Nothing here is built yet unless marked.
+Status, 2026-12-06: steps 1-4 built and measured on the EliteDesk; steps
+5-6 built, training and results in "Teaching it the OS" below.
+
+| Step | Status | Measured |
+|---|---|---|
+| 1. reading speed | done | 10.6 -> 14.5 tok/s (EliteDesk, 4B) |
+| 2. system prompt cache on disk | done | ready 11 s after boot (was ~2 min) |
+| 3. reflexes | done | 0-10 ms for apps, sums, notes, time, system facts; weather 1.5-3 s |
+| 4. memory: recall, home place, reply language | done | |
+| 5. OS-skill data and benchmark | done | `tools/os_skills_gen.py`, `engine/data/os_skills/bench.jsonl` |
+| 6. prefix-KV training, OS-skill adapter | done, shipped as v4 | tool 81% -> 96%, arguments 72% -> 94% (see "Result") |
+| 7. shorter system prompt | open | |
 
 ## Why a new design
 
@@ -170,6 +181,34 @@ A fixed benchmark of OS tasks in English and Estonian
 
 The adapter is kept only if the benchmark improves and general retention
 (the v1 gates) holds.
+
+### Result (2026-12-06)
+
+Training: 172 generated examples; the 4B wrote its own answers, 13 failed
+the checks and were dropped; 159 trained for one pass (rank 8, lr 2e-4)
+in 94 minutes on the development PC (12 threads). Adapter: 66 MB.
+
+Benchmark (48 tasks, 20 in Estonian, none used for training, greedy):
+
+| | base 4B | 4B + OS skills v1 |
+|---|---|---|
+| right tool | 81% (39/48) | 96% (46/48) |
+| right arguments | 72% (26/36) | 94% (34/36) |
+| reply language | 100% | 100% |
+| facts in answer | 90% (26/29) | 93% (27/29) |
+
+Fixed: remembering things the user says (0/3 -> 3/3), Estonian requests
+for the file manager and notes, searching instead of guessing the current
+president, follow-ups ("Aga homme?"). Still wrong: "Kas homme Roomas
+sajab?" (searches instead of the weather tool), "Mis failid on märkmete
+kaustas?" (opens Notes instead of listing /notes). General-knowledge
+questions in the benchmark still pass.
+
+The answers' Estonian is the model's own, so self-training does not
+improve its grammar; that needs better Estonian examples.
+
+Installed on the EliteDesk with `llm install /aios/adapters/os-skills-v1.gguf`
+(v4 in the registry); personal learning now starts from it.
 
 ## Build order
 

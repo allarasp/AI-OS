@@ -58,10 +58,15 @@ pub fn answer(pool: &dyn Pool, m: &Model, lora: Option<&LoraSet>, system: &str, 
 
 /// The base model's own answers to `prompts`, as training/eval examples.
 pub fn replay_set(pool: &dyn Pool, m: &Model, system: &str, prompts: &[String], max: usize) -> Vec<Example> {
+    replay_set_with(pool, m, None, system, prompts, max)
+}
+
+/// The current model's (base + `lora`) own answers to `prompts`.
+pub fn replay_set_with(pool: &dyn Pool, m: &Model, lora: Option<&LoraSet>, system: &str, prompts: &[String], max: usize) -> Vec<Example> {
     prompts
         .iter()
         .map(|q| {
-            let a = answer(pool, m, None, system, q, max);
+            let a = answer(pool, m, lora, system, q, max);
             let (toks, mask) = train::encode_sample(m, system, &Sample { prompt: q.clone(), response: a });
             Example { toks, mask }
         })
@@ -159,7 +164,21 @@ pub enum Verdict {
 /// accepted adapter, the verdict and the evaluation history.
 #[allow(clippy::too_many_arguments)]
 pub fn learn(pool: &dyn Pool, m: &Model, new: &[Example], replay: &[Example], eval: &EvalSet, base: &Report, cfg: &LearnCfg, progress: &mut dyn FnMut(Progress) -> bool) -> (Option<LoraSet>, Verdict, Vec<(usize, Report)>) {
-    let mut set = LoraSet::new(m, LoraCfg { rank: cfg.rank, alpha: 2.0 * cfg.rank as f32, targets: [true; 7] }, 11);
+    learn_from(pool, m, None, new, replay, eval, base, cfg, progress)
+}
+
+/// As `learn`, continuing from an existing adapter (e.g. the OS skills)
+/// instead of a fresh one, so what it already learned is kept.
+#[allow(clippy::too_many_arguments)]
+pub fn learn_from(pool: &dyn Pool, m: &Model, init: Option<&LoraSet>, new: &[Example], replay: &[Example], eval: &EvalSet, base: &Report, cfg: &LearnCfg, progress: &mut dyn FnMut(Progress) -> bool) -> (Option<LoraSet>, Verdict, Vec<(usize, Report)>) {
+    let mut set = match init {
+        Some(s) => {
+            let mut s = s.clone();
+            s.zero_grad();
+            s
+        }
+        None => LoraSet::new(m, LoraCfg { rank: cfg.rank, alpha: 2.0 * cfg.rank as f32, targets: [true; 7] }, 11),
+    };
     let mut best: Option<(usize, Report, LoraSet)> = None;
     let mut hist = Vec::new();
     let mut ri = 0;

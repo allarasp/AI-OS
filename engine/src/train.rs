@@ -260,8 +260,9 @@ struct LayerCache {
     q: Vec<f32>,
     k: Vec<f32>,
     v: Vec<f32>,
-    /// attention probabilities, [head][t][j] (causal, j <= t)
-    p: Vec<f32>,
+    /// log-sum-exp of each attention row, [head][t]: the probabilities are
+    /// recomputed from it in the backward pass instead of being stored
+    lse: Vec<f32>,
     att: Vec<f32>,
     x_mid: Vec<f32>,
     n2: Vec<f32>,
@@ -292,8 +293,8 @@ fn rms_back(x: &[f32], inv: f32, w: &[f32], dy: &[f32], dx: &mut [f32]) {
     }
 }
 
-fn rope_tables(m: &Model, n: usize) -> Vec<Vec<(f32, f32)>> {
-    (0..n)
+fn rope_tables(m: &Model, p0: usize, n: usize) -> Vec<Vec<(f32, f32)>> {
+    (p0..p0 + n)
         .map(|t| m.inv_freq.iter().map(|f| {
             let a = t as f32 * f;
             (libm::cosf(a), libm::sinf(a))
@@ -314,13 +315,37 @@ pub struct StepStats {
 /// `grads == false`, accumulate LoRA gradients. `mask[i]` says whether
 /// token i is a training target (predicted from tokens < i).
 pub fn step(pool: &dyn Pool, m: &Model, lora: &mut LoraSet, toks: &[u32], mask: &[bool], grads: bool) -> StepStats {
+    step_with(pool, m, lora, None, toks, mask, grads)
+}
+
+/// A fixed context before the training tokens (a system prompt), computed
+/// by the base model alone: its keys (after norm and RoPE) and values per
+/// layer, `n` positions. It gets no gradients; the adapter learns how the
+/// conversation after it should go, exactly as it is used at inference.
+pub struct Prefix {
+    pub n: usize,
+    pub k: Vec<Vec<f32>>,
+    pub v: Vec<Vec<f32>>,
+}
+
+impl Prefix {
+    pub fn from_session(s: &crate::qwen3::Session) -> Prefix {
+        let n = s.pos;
+        let kvd = if n == 0 { 0 } else { s.k[0].len() / s.ctx };
+        let conv = |l: &Vec<u16>| l[..n * kvd].iter().map(|&h| crate::f16::f16_to_f32(h)).collect::<Vec<f32>>();
+        Prefix { n, k: s.k.iter().map(conv).collect(), v: s.v.iter().map(conv).collect() }
+    }
+}
+
+pub fn step_with(pool: &dyn Pool, m: &Model, lora: &mut LoraSet, prefix: Option<&Prefix>, toks: &[u32], mask: &[bool], grads: bool) -> StepStats {
     let c = &m.cfg;
     let t_n = toks.len();
     let (d, hd, nh, nkv) = (c.dim, c.head_dim, c.n_head, c.n_kv);
     let (qd, kvd, ff) = (nh * hd, nkv * hd, c.ff);
     let group = nh / nkv;
     let scale = 1.0 / libm::sqrtf(hd as f32);
-    let cs = rope_tables(m, t_n);
+    let pn = prefix.map(|p| p.n).unwrap_or(0);
+    let cs = rope_tables(m, pn, t_n);
     let mut x = vec![0f32; t_n * d];
     for (t, &tok) in toks.iter().enumerate() {
         m.embd.dequant_row((tok as usize).min(m.embd.rows - 1), &mut x[t * d..(t + 1) * d]);
@@ -341,7 +366,7 @@ pub fn step(pool: &dyn Pool, m: &Model, lora: &mut LoraSet, toks: &[u32], mask: 
             q: vec![0.0; t_n * qd],
             k: vec![0.0; t_n * kvd],
             v: vec![0.0; t_n * kvd],
-            p: vec![0.0; nh * t_n * t_n],
+            lse: vec![0.0; nh * t_n],
             att: vec![0.0; t_n * qd],
             x_mid: vec![],
             n2: vec![0.0; t_n * d],
@@ -386,25 +411,38 @@ pub fn step(pool: &dyn Pool, m: &Model, lora: &mut LoraSet, toks: &[u32], mask: 
                 m.rope(s, &cs[t]);
             }
         }
-        // attention (full causal), one head per work item
+        // attention (prefix + causal), one head per work item
         {
             let (q, k, v) = (&lc.q, &lc.k, &lc.v);
-            let pp = SyncPtr::new(&mut lc.p);
+            let (pk, pv) = match prefix {
+                Some(p) => (&p.k[li][..], &p.v[li][..]),
+                None => (&[][..], &[][..]),
+            };
+            let lp = SyncPtr::new(&mut lc.lse);
             let ap = SyncPtr::new(&mut lc.att);
             par_for(pool, nh, 1, &|hs| {
+                let mut pr = vec![0f32; pn + t_n];
                 for h in hs {
                     let kvh = h / group;
                     for t in 0..t_n {
                         let qh = &q[t * qd + h * hd..t * qd + (h + 1) * hd];
-                        let pr = unsafe { pp.slice(h * t_n * t_n + t * t_n, t_n) };
-                        for j in 0..=t {
-                            pr[j] = kernels::dot_f32(qh, &k[j * kvd + kvh * hd..j * kvd + (kvh + 1) * hd]) * scale;
+                        let n = pn + t + 1;
+                        for j in 0..n {
+                            let kj = if j < pn { &pk[j * kvd + kvh * hd..j * kvd + (kvh + 1) * hd] } else { &k[(j - pn) * kvd + kvh * hd..(j - pn) * kvd + (kvh + 1) * hd] };
+                            pr[j] = kernels::dot_f32(qh, kj) * scale;
                         }
-                        kernels::softmax(&mut pr[..=t]);
+                        let mx = pr[..n].iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+                        let mut sum = 0f32;
+                        for x in pr[..n].iter_mut() {
+                            *x = libm::expf(*x - mx);
+                            sum += *x;
+                        }
+                        unsafe { lp.slice(h * t_n + t, 1)[0] = mx + libm::logf(sum) };
                         let o = unsafe { ap.slice(t * qd + h * hd, hd) };
                         o.fill(0.0);
-                        for j in 0..=t {
-                            kernels::axpy(pr[j], &v[j * kvd + kvh * hd..j * kvd + (kvh + 1) * hd], o);
+                        for j in 0..n {
+                            let vj = if j < pn { &pv[j * kvd + kvh * hd..j * kvd + (kvh + 1) * hd] } else { &v[(j - pn) * kvd + kvh * hd..(j - pn) * kvd + (kvh + 1) * hd] };
+                            kernels::axpy(pr[j] / sum, vj, o);
                         }
                     }
                 }
@@ -516,27 +554,39 @@ pub fn step(pool: &dyn Pool, m: &Model, lora: &mut LoraSet, toks: &[u32], mask: 
         {
             let (dqp, dkp, dvp) = (SyncPtr::new(&mut dq), SyncPtr::new(&mut dk), SyncPtr::new(&mut dv));
             let datt = &datt;
+            let (pk, pv) = match prefix {
+                Some(p) => (&p.k[li][..], &p.v[li][..]),
+                None => (&[][..], &[][..]),
+            };
             par_for(pool, nkv, 1, &|ks| {
-                let mut dp = vec![0f32; t_n];
+                let mut dp = vec![0f32; pn + t_n];
+                let mut pr = vec![0f32; pn + t_n];
                 for kvh in ks {
+                    let kj = |j: usize| if j < pn { &pk[j * kvd + kvh * hd..j * kvd + (kvh + 1) * hd] } else { &lc.k[(j - pn) * kvd + kvh * hd..(j - pn) * kvd + (kvh + 1) * hd] };
+                    let vj = |j: usize| if j < pn { &pv[j * kvd + kvh * hd..j * kvd + (kvh + 1) * hd] } else { &lc.v[(j - pn) * kvd + kvh * hd..(j - pn) * kvd + (kvh + 1) * hd] };
                     for h in kvh * group..(kvh + 1) * group {
                         for t in 0..t_n {
-                            let pr = &lc.p[h * t_n * t_n + t * t_n..h * t_n * t_n + t * t_n + t + 1];
+                            let n = pn + t + 1;
+                            let qh = &lc.q[t * qd + h * hd..t * qd + (h + 1) * hd];
+                            let lse = lc.lse[h * t_n + t];
                             let da = &datt[t * qd + h * hd..t * qd + (h + 1) * hd];
                             let mut dot = 0f32;
-                            for j in 0..=t {
-                                let vj = &lc.v[j * kvd + kvh * hd..j * kvd + (kvh + 1) * hd];
-                                dp[j] = kernels::dot_f32(da, vj);
+                            for j in 0..n {
+                                pr[j] = libm::expf(kernels::dot_f32(qh, kj(j)) * scale - lse);
+                                dp[j] = kernels::dot_f32(da, vj(j));
                                 dot += dp[j] * pr[j];
-                                kernels::axpy(pr[j], da, unsafe { dvp.slice(j * kvd + kvh * hd, hd) });
+                                if j >= pn {
+                                    kernels::axpy(pr[j], da, unsafe { dvp.slice((j - pn) * kvd + kvh * hd, hd) });
+                                }
                             }
-                            let qh = &lc.q[t * qd + h * hd..t * qd + (h + 1) * hd];
                             let dqh = unsafe { dqp.slice(t * qd + h * hd, hd) };
-                            for j in 0..=t {
+                            for j in 0..n {
                                 let ds = pr[j] * (dp[j] - dot) * scale;
                                 if ds != 0.0 {
-                                    kernels::axpy(ds, &lc.k[j * kvd + kvh * hd..j * kvd + (kvh + 1) * hd], dqh);
-                                    kernels::axpy(ds, qh, unsafe { dkp.slice(j * kvd + kvh * hd, hd) });
+                                    kernels::axpy(ds, kj(j), dqh);
+                                    if j >= pn {
+                                        kernels::axpy(ds, qh, unsafe { dkp.slice((j - pn) * kvd + kvh * hd, hd) });
+                                    }
                                 }
                             }
                         }
@@ -639,6 +689,10 @@ fn lora_back(pool: &dyn Pool, set: &mut LoraSet, li: usize, p: Proj, s: f32, x: 
 /// Compare analytic LoRA gradients with central finite differences on a
 /// few random parameters. Returns the worst relative error.
 pub fn gradcheck(pool: &dyn Pool, m: &Model, toks: &[u32], mask: &[bool], probes: usize) -> f32 {
+    gradcheck_with(pool, m, None, toks, mask, probes)
+}
+
+pub fn gradcheck_with(pool: &dyn Pool, m: &Model, prefix: Option<&Prefix>, toks: &[u32], mask: &[bool], probes: usize) -> f32 {
     let mut set = LoraSet::new(m, LoraCfg { rank: 4, alpha: 8.0, targets: [true; 7] }, 3);
     // make B non-zero so every path carries gradient
     let mut rng = Rng(99);
@@ -648,7 +702,7 @@ pub fn gradcheck(pool: &dyn Pool, m: &Model, toks: &[u32], mask: &[bool], probes
         }
     }
     set.zero_grad();
-    step(pool, m, &mut set, toks, mask, true);
+    step_with(pool, m, &mut set, prefix, toks, mask, true);
     let mut worst = 0f32;
     let nl = set.layers.len();
     for i in 0..probes {
@@ -672,9 +726,9 @@ pub fn gradcheck(pool: &dyn Pool, m: &Model, toks: &[u32], mask: &[bool], probes
         let eps = 1e-2;
         let orig = unsafe { *get(&mut set) };
         unsafe { *get(&mut set) = orig + eps };
-        let lp = step(pool, m, &mut set, toks, mask, false).loss;
+        let lp = step_with(pool, m, &mut set, prefix, toks, mask, false).loss;
         unsafe { *get(&mut set) = orig - eps };
-        let lm = step(pool, m, &mut set, toks, mask, false).loss;
+        let lm = step_with(pool, m, &mut set, prefix, toks, mask, false).loss;
         unsafe { *get(&mut set) = orig };
         let numeric = (lp - lm) / (2.0 * eps);
         let rel = libm::fabsf(numeric - analytic) / (libm::fabsf(numeric) + libm::fabsf(analytic) + 1e-4);

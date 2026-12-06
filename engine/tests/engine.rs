@@ -8,12 +8,16 @@ fn tiny(layers: usize, dim: usize) -> Model {
     Model::load(random_qwen3(&byte_vocab(), &shape, "test", 5)).unwrap()
 }
 
+/// Tests that switch tensor::EXACT on must not overlap.
+static EXACT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn close(a: &[f32], b: &[f32], tol: f32) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() <= tol * (1.0 + y.abs()))
 }
 
 #[test]
 fn batched_prompt_equals_incremental() {
+    let _g = EXACT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let m = tiny(2, 64);
     // longer than one 64-token batch
     let toks: Vec<u32> = (0..150u32).map(|i| (i * 37 + 11) % 256).collect();
@@ -35,6 +39,7 @@ fn batched_prompt_equals_incremental() {
 
 #[test]
 fn lora_gradients_match_finite_differences() {
+    let _g = EXACT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     aios_engine::tensor::EXACT.store(true, std::sync::atomic::Ordering::Relaxed);
     let m = tiny(2, 64);
     let toks: Vec<u32> = m.tok.encode("the quick brown fox jumps over the lazy dog", false);
@@ -159,4 +164,41 @@ fn reflexes() {
     assert_eq!(a("How to make pancakes?"), None);
     assert!(reflex("Mis ilm on täna Tartus?").unwrap().estonian);
     assert!(!reflex("Open Paint please.").unwrap().estonian);
+}
+
+#[test]
+fn estonian_detection() {
+    use aios_engine::reflex::is_estonian;
+    assert!(!is_estonian("Is it going to rain in Pärnu today?"));
+    assert!(!is_estonian("I see, thanks."));
+    assert!(is_estonian("Kas Pärnus sajab täna vihma?"));
+    assert!(is_estonian("Muide, mu koera nimi on Muki."));
+    assert!(is_estonian("Selgita lühidalt, mis on protsessor."));
+    assert!(!is_estonian("What is the capital of Japan?"));
+}
+
+#[test]
+fn prefix_training_matches_full_sequence() {
+    use aios_engine::train::{step, step_with, LoraCfg, LoraSet, Prefix};
+    let _g = EXACT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    aios_engine::tensor::EXACT.store(true, std::sync::atomic::Ordering::Relaxed);
+    let m = tiny(2, 64);
+    let pre: Vec<u32> = m.tok.encode("a fixed system prompt that never changes", false);
+    let sample: Vec<u32> = m.tok.encode(" and the conversation after it", false);
+    let mut s = m.session(256);
+    m.forward(&Serial, &mut s, &pre, false).unwrap();
+    let px = Prefix::from_session(&s);
+    // with B = 0 the adapter changes nothing: the loss over the sample must
+    // be the same as training the whole sequence (prefix K/V are f16)
+    let mut set = LoraSet::new(&m, LoraCfg { rank: 4, alpha: 8.0, targets: [true; 7] }, 3);
+    let mask_s: Vec<bool> = (0..sample.len()).map(|i| i >= 1).collect();
+    let a = step_with(&Serial, &m, &mut set, Some(&px), &sample, &mask_s, false).loss;
+    let all: Vec<u32> = pre.iter().chain(sample.iter()).copied().collect();
+    let mask_all: Vec<bool> = (0..all.len()).map(|i| i >= pre.len() + 1).collect();
+    let b = step(&Serial, &m, &mut set, &all, &mask_all, false).loss;
+    assert!((a - b).abs() < 2e-3 * (1.0 + b.abs()), "prefix loss {} vs full {}", a, b);
+    // and its gradients are right
+    let worst = aios_engine::train::gradcheck_with(&Serial, &m, Some(&px), &sample, &mask_s, 12);
+    aios_engine::tensor::EXACT.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert!(worst < 2e-2, "worst relative error {}", worst);
 }

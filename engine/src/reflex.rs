@@ -27,16 +27,18 @@ pub struct Reflex {
     pub estonian: bool,
 }
 
-/// Does the text look Estonian? (letters õäöü or common Estonian words)
+/// Does the text look Estonian? Common Estonian words, or the letters
+/// õäöü in a word that is not a name ("Pärnu" in English text is not).
 pub fn is_estonian(q: &str) -> bool {
-    const WORDS: [&str; 34] = [
-        "mis", "kui", "ava", "tee", "ilm", "ilma", "kell", "palju", "täna", "homme", "kus", "kes", "miks", "palun", "arvuta", "märge", "märkus", "ja", "ei", "see", "mul", "minu", "sa", "sina", "mina", "kas", "kuidas", "milline", "praegu", "aitäh", "tere", "hea", "seda", "teha",
+    const WORDS: [&str; 52] = [
+        "mis", "kui", "ava", "tee", "ilm", "ilma", "kell", "palju", "täna", "homme", "kus", "kes", "miks", "palun", "arvuta", "märge", "märkus", "ja", "ei", "mul", "minu", "sina", "mina", "kas", "kuidas", "milline", "praegu", "aitäh", "tere", "hea", "seda", "teha",
+        "mu", "ma", "muide", "nimi", "olen", "oled", "aga", "siis", "veel", "sul", "tal", "meil", "teil", "pole", "oma", "kirjuta", "selgita", "lühidalt", "mitu", "sajab",
     ];
-    let l = q.to_lowercase();
-    if l.chars().any(|c| matches!(c, 'õ' | 'ä' | 'ö' | 'ü')) {
-        return true;
-    }
-    l.split(|c: char| !c.is_alphanumeric()).any(|w| WORDS.contains(&w))
+    let words: Vec<&str> = q.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    words.iter().any(|w| {
+        let l = w.to_lowercase();
+        WORDS.contains(&l.as_str()) || (!w.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) && l.chars().any(|c| matches!(c, 'õ' | 'ä' | 'ö' | 'ü')))
+    })
 }
 
 fn norm(q: &str) -> String {
