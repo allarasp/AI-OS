@@ -4,6 +4,7 @@
 //! HTTP requests to the AI) are ordinary `async fn`s driven by the kernel's
 //! task executor; they return `Pending` until the socket has data.
 
+pub mod cookies;
 pub mod devd;
 pub mod e1000e;
 pub mod https;

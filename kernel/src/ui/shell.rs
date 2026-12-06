@@ -31,6 +31,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("ls", "ls [path]: list a folder (volumes: 'ls 1:/path')"),
     ("cat", "cat <path>: show a text file"),
     ("rm", "rm <path>: delete a file"),
+    ("sound", "sound [test|stop]: speakers and headphones · play <file.wav> · volume <0-100>"),
     ("mkdir", "mkdir <path>: create a folder"),
     ("write", "write <path> <text>: create or replace a text file"),
     ("disks", "SATA disks and the AI-OS boot files on them"),
@@ -211,6 +212,35 @@ pub fn run(line: &str) -> Outcome {
                     Outcome::Entries(vec![e(Kind::System, &path, lines)])
                 }
                 Err(er) => Outcome::Entries(vec![e(Kind::Error, "cat", vec![er])]),
+            }
+        }
+        "sound" | "play" | "volume" => {
+            use crate::drivers::hda;
+            let card = |k: Kind, l: Vec<String>| Outcome::Entries(vec![e(k, "sound", l)]);
+            let r: Result<String, String> = match (cmd, rest.trim()) {
+                ("sound", "") => return card(Kind::System, hda::describe()),
+                ("sound", "test") => hda::chime().map(|_| "playing a test chime (C-E-G-C)".into()),
+                ("sound", "stop") => {
+                    hda::stop();
+                    Ok("stopped".into())
+                }
+                ("volume", "") => Ok(format!("volume {}%", hda::volume())),
+                ("volume", v) => match v.trim_end_matches('%').parse::<u8>() {
+                    Ok(n) if n <= 100 => hda::set_volume(n).map(|_| format!("volume {}%", n)),
+                    _ => Err("volume takes 0-100".into()),
+                },
+                ("play", p) if !p.is_empty() => {
+                    let (vol, path) = crate::fs::parse_path(p);
+                    crate::fs::read(vol, &path).and_then(|b| hda::decode_wav(&b)).and_then(|f| {
+                        let secs = f.len() as f32 / hda::RATE as f32;
+                        hda::play(f).map(|_| format!("playing {} ({:.1} s)", path, secs))
+                    })
+                }
+                _ => Err("usage: sound [test|stop] · play <file.wav> · volume <0-100>".into()),
+            };
+            match r {
+                Ok(m) => card(Kind::Good, vec![m]),
+                Err(er) => card(Kind::Error, vec![er]),
             }
         }
         "rm" | "del" => {

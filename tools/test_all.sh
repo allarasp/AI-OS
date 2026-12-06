@@ -14,6 +14,7 @@ run python3 tools/test_paint.py
 run python3 tools/test_sheet.py
 run python3 tools/test_menus.py
 run python3 tools/test_browser.py
+run python3 tools/test_sound.py
 run python3 tools/test_llm.py
 run bash -c "cargo test --release --features std --manifest-path engine/Cargo.toml >/dev/null 2>&1 && echo engine tests: PASS || echo engine tests: FAIL"
 echo "failures: $fails"

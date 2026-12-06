@@ -42,6 +42,16 @@ visit("example.com")
 visit("en.wikipedia.org/wiki/Tallinn")
 visit("rust programming language")
 print("shot:", vm.shot("01-last"))
+# a real login over POST with a session cookie (pure HTML site)
+visit("the-internet.herokuapp.com/login")
+vm.hmp("sendkey tab")
+vm.type("tomsmith")
+vm.hmp("sendkey tab")
+vm.type("SuperSecretPassword!\n")
+t0 = time.time()
+while time.time() - t0 < 20 and "herokuapp.com/secure HTTP 200" not in vm.log():
+    time.sleep(0.5)
+print("shot:", vm.shot("02-login"))
 log = vm.log()
 vm.quit()
 loads = re.findall(r"browser: (\S+) HTTP (\d+) (\d+) KB \d+ ms, (\d+) blocks, (\d+) links", log)
@@ -51,10 +61,17 @@ problems = []
 if len(loads) < 3:
     problems.append(f"only {len(loads)} pages loaded")
 for (u, st, kb, blocks, links) in loads:
+    if "herokuapp" in u:
+        continue
     want = 1 if "example.com" in u else 20
     if int(blocks) < want:
         problems.append(f"{u} parsed into only {blocks} blocks")
 if "duckduckgo" not in log:
     problems.append("search did not go to DuckDuckGo")
+for name in ("cookies", "password vault"):
+    if f"browser: {name} self-test ok" not in log:
+        problems.append(f"{name} self-test did not pass")
+if "herokuapp.com/secure HTTP 200" not in log:
+    problems.append("login form (POST + cookie) did not reach the secure page")
 print("problems:", problems)
 print("browser test:", "PASS" if ok and not problems else "FAIL")

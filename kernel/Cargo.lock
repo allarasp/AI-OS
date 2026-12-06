@@ -55,6 +55,7 @@ dependencies = [
 name = "aios-kernel"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "aios-engine",
  "embedded-io-async",
  "embedded-tls",

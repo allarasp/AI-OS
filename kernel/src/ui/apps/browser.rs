@@ -1,7 +1,11 @@
 //! Browser: a fast, script-free reader for the web. Pages are fetched over
 //! TLS (Mozilla roots), parsed into structure and laid out as readable text
-//! with headings, lists, links and simple forms. Typing words instead of an
-//! address searches DuckDuckGo. Ctrl+K asks Claude about the page.
+//! with headings, lists, links and forms (GET and POST, with cookies, so
+//! logins work on sites that do not need JavaScript). Typing words instead
+//! of an address searches DuckDuckGo. Ctrl+K asks Claude about the page.
+//! History, bookmarks and saved passwords (an encrypted vault locked by a
+//! main password) are in `web::store`; about:history, about:bookmarks,
+//! about:passwords and about:cookies manage them.
 
 use crate::gfx::{mix, rgb, Canvas, Color, Size};
 use crate::hw::keyboard::{Key, KeyEvent};
@@ -11,6 +15,7 @@ use crate::ui::shell::Outcome;
 use crate::ui::theme::*;
 use crate::ui::Surface;
 use crate::web::html::{self, BlockKind, Doc};
+use crate::web::store::{self, Login};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
@@ -35,6 +40,23 @@ struct Line {
 
 type Slot = Arc<IrqLock<Option<Result<web::Page, String>>>>;
 
+/// What to do once the password vault is unlocked.
+#[derive(Clone, Copy, PartialEq)]
+enum After {
+    Save,
+    Fill,
+    Show,
+}
+
+/// A question in the status bar (the main password).
+struct Prompt {
+    label: String,
+    text: Vec<char>,
+    after: After,
+    /// creating the vault: the first entry, waiting for confirmation
+    first: Option<Option<String>>,
+}
+
 pub struct Browser {
     url: Option<Url>,
     doc: Doc,
@@ -51,6 +73,12 @@ pub struct Browser {
     field: Option<(usize, usize)>,
     hits: Vec<(i32, i32, i32, i32, u32)>,
     view_h: i32,
+    /// login sent with the last POST, offered to the vault after it loads
+    pending_login: Option<Login>,
+    offer: Option<Login>,
+    prompt: Option<Prompt>,
+    /// the internal page shown (about:...), when `url` is None
+    internal: String,
 }
 
 impl Browser {
@@ -71,8 +99,18 @@ impl Browser {
             field: None,
             hits: Vec::new(),
             view_h: 400,
+            pending_login: None,
+            offer: None,
+            prompt: None,
+            internal: String::new(),
         };
         b.home();
+        for (name, r) in [("cookies", crate::net::cookies::selftest()), ("password vault", store::selftest())] {
+            match r {
+                Ok(()) => crate::info!("browser: {} self-test ok", name),
+                Err(e) => crate::warn!("browser: {} self-test FAILED: {}", name, e),
+            }
+        }
         b
     }
 
@@ -89,7 +127,20 @@ impl Browser {
             <h2>Keys</h2><ul><li>Ctrl+L: address bar · Alt+Left / Backspace: back · Alt+Right: forward · F5: reload</li>\
             <li>Space / Page Down, arrows, mouse wheel: scroll · Ctrl+K: ask Claude about this page</li></ul>\
             <p>JavaScript does not run here, so pages show their content without ads or trackers. Sites that need scripts may look incomplete.</p>";
-        self.doc = html::parse(page);
+        let mut page = String::from(page);
+        let bm = store::bookmarks();
+        if !bm.is_empty() {
+            let items: String = bm.iter().map(|(u, t)| format!("<li><a href=\"{}\">{}</a></li>", esc(u), esc(t))).collect();
+            page = page.replacen("<h2>Start here</h2>", &format!("<h2>Bookmarks</h2><ul>{}</ul><h2>Start here</h2>", items), 1);
+        }
+        let recent = store::history("", 8);
+        if !recent.is_empty() {
+            let items: String = recent.iter().map(|(_, u, t)| format!("<li><a href=\"{}\">{}</a></li>", esc(u), esc(if t.is_empty() { u } else { t }))).collect();
+            page = page.replacen("<h2>Keys</h2>", &format!("<h2>Recently visited</h2><ul>{}</ul><p><a href=\"about:history\">All history</a> · <a href=\"about:bookmarks\">Bookmarks</a> · <a href=\"about:passwords\">Saved passwords</a> · <a href=\"about:cookies\">Cookies</a></p><h2>Keys</h2>", items), 1);
+        }
+        page = page.replacen("Ctrl+K: ask Claude about this page</li>", "Ctrl+K: ask Claude about this page</li><li>Ctrl+D: bookmark · Ctrl+H: history · Ctrl+S: save the password just used · Ctrl+P: fill a saved password · Tab: next field</li>", 1);
+        self.doc = html::parse(&page);
+        self.internal = HOME.into();
         self.url = None;
         self.address = HOME.chars().collect();
         self.laid_w = 0;
@@ -106,6 +157,13 @@ impl Browser {
                 self.back.push(u);
             }
             self.home();
+            return;
+        }
+        if input.starts_with("about:") {
+            if let Some(u) = self.url.take() {
+                self.back.push(u);
+            }
+            self.about(input);
             return;
         }
         let url = Url::parse(input)
@@ -127,6 +185,11 @@ impl Browser {
             }
             self.fwd.clear();
         }
+        self.load(url, None);
+    }
+
+    fn load(&mut self, url: Url, post: Option<String>) {
+        self.offer = None;
         self.address = url.to_string().chars().collect();
         self.editing = false;
         self.status = format!("loading {} ...", url.host);
@@ -134,7 +197,7 @@ impl Browser {
         let s2 = slot.clone();
         let u2 = url.clone();
         crate::sys::task::spawn("browser", async move {
-            let r = web::get(&u2).await;
+            let r = web::fetch(&u2, post).await;
             *s2.lock() = Some(r);
             crate::ui::desk::request(crate::ui::desk::DeskReq::Redraw);
         });
@@ -163,10 +226,30 @@ impl Browser {
                 self.status = format!("{} · {} KB · {} ms{}", if p.status == 200 { String::from("done") } else { format!("HTTP {}", p.status) }, p.body.len() / 1024, ms, if p.secure { " · secure" } else { " · not encrypted" });
                 crate::info!("browser: {} HTTP {} {} KB {} ms, {} blocks, {} links", p.url.to_string(), p.status, p.body.len() / 1024, ms, self.doc.blocks.len(), self.doc.links.len());
                 self.address = p.url.to_string().chars().collect();
+                if p.status < 400 {
+                    store::add_history(&p.url.to_string(), &self.doc.title);
+                }
+                let host = p.url.host.clone();
                 self.url = Some(p.url);
+                self.internal.clear();
                 self.scroll = 0;
                 self.laid_w = 0;
                 self.field = None;
+                if let Some(l) = self.pending_login.take() {
+                    if p.status < 400 {
+                        let known = store::logins_for(&l.host).map(|v| v.contains(&l)).unwrap_or(false);
+                        if !known {
+                            self.status = format!("Ctrl+S saves the password for {} on {}", if l.user.is_empty() { "this login" } else { &l.user }, l.host);
+                            self.offer = Some(l);
+                        }
+                    }
+                } else if self.has_password_field() {
+                    match store::logins_for(&host) {
+                        Some(v) if !v.is_empty() => self.fill(&v[0]),
+                        None if store::vault_exists() => self.status = String::from("this page asks for a password: Ctrl+P fills a saved one"),
+                        _ => {}
+                    }
+                }
                 if let Some(r) = self.doc.refresh.clone() {
                     if let Some(next) = self.url.as_ref().and_then(|u| u.join(&r)) {
                         self.go(next, false);
@@ -174,6 +257,7 @@ impl Browser {
                 }
             }
             Err(e) => {
+                self.pending_login = None;
                 self.status = format!("could not load {}: {}", url.host, e);
                 self.doc = html::parse(&format!("<h1>Page not loaded</h1><p>{}</p><p>{}</p>", url.to_string().replace('<', "&lt;"), e.replace('<', "&lt;")));
                 self.laid_w = 0;
@@ -194,6 +278,10 @@ impl Browser {
         if href.starts_with('#') {
             return;
         }
+        if href.starts_with("about:") {
+            self.navigate(&href);
+            return;
+        }
         let target = match self.base() {
             Some(b) => b.join(&href),
             None => Url::parse(&href),
@@ -207,11 +295,26 @@ impl Browser {
     fn submit(&mut self, form: usize) {
         let Some(f) = self.doc.forms.get(form).cloned() else { return };
         let q: Vec<String> = f.inputs.iter().filter(|i| !i.name.is_empty()).map(|i| format!("{}={}", web::encode(&i.name), web::encode(&i.value))).collect();
+        if f.action.starts_with("about:") {
+            let a = f.action.split('?').next().unwrap_or("").to_string();
+            self.navigate(&format!("{}?{}", a, q.join("&")));
+            return;
+        }
         let base = self.base();
         let action = if f.action.is_empty() { base.clone() } else { base.as_ref().and_then(|b| b.join(&f.action)).or_else(|| Url::parse(&f.action)) };
         let Some(mut u) = action else { return };
         if f.post {
-            self.status = String::from("this form needs POST, which the browser does not send yet");
+            // remember the login (shown to the vault only if it succeeds)
+            self.pending_login = None;
+            if let Some(pi) = f.inputs.iter().position(|i| i.secret && !i.value.is_empty()) {
+                let user = f.inputs[..pi].iter().rev().find(|i| !i.hidden && !i.secret && !i.value.is_empty()).map(|i| i.value.clone()).unwrap_or_default();
+                self.pending_login = Some(Login { host: u.host.clone(), user, pass: f.inputs[pi].value.clone() });
+            }
+            if let Some(c) = self.url.clone() {
+                self.back.push(c);
+            }
+            self.fwd.clear();
+            self.load(u, Some(q.join("&")));
             return;
         }
         let p = u.path.split('?').next().unwrap_or("/").to_string();
@@ -259,7 +362,7 @@ impl Browser {
                 }
                 BlockKind::Field { form, input } => {
                     let inp = &self.doc.forms[*form].inputs[*input];
-                    let t = if inp.value.is_empty() { inp.label.clone() } else { inp.value.clone() };
+                    let t = if inp.value.is_empty() { inp.label.clone() } else { shown(inp) };
                     lines.push(Line { y, h: 28, x: x0, size, bg: None, runs: alloc::vec![(t, if inp.value.is_empty() { FAINT } else { TEXT }, false, None, false)], field: Some((*form, *input)), button: None });
                     y += 34;
                     continue;
@@ -419,8 +522,8 @@ impl Surface for Browser {
             if let Some((f, i)) = l.field {
                 let on = self.field == Some((f, i));
                 cv.round_rect(l.x, y, 420.min(w - l.x - 20), l.h, 8, if on { mix(PANEL_HI, ACCENT, 70) } else { PANEL_HI });
-                let val = &self.doc.forms[f].inputs[i].value;
-                let (t, c) = if val.is_empty() && !on { (self.doc.forms[f].inputs[i].label.clone(), FAINT) } else { (val.clone(), TEXT) };
+                let inp = &self.doc.forms[f].inputs[i];
+                let (t, c) = if inp.value.is_empty() && !on { (inp.label.clone(), FAINT) } else { (shown(inp), TEXT) };
                 let ex = cv.text(l.x + 10, y + 6, &t, c, Size::S16, false);
                 if on {
                     cv.fill(ex, y + 6, 2, 16, ACCENT);
@@ -485,12 +588,49 @@ impl Surface for Browser {
         // status
         let sy = h - STATUS;
         cv.fill(0, sy, w, STATUS, PANEL);
-        cv.text(10, sy + 4, &self.status, DIM, Size::S16, false);
+        if let Some(p) = &self.prompt {
+            cv.fill(0, sy, w, STATUS, mix(PANEL, ACCENT, 50));
+            let ex = cv.text(10, sy + 4, &p.label, TEXT, Size::S16, true);
+            let dots: String = p.text.iter().map(|_| '•').collect();
+            let ex = cv.text(ex + 12, sy + 4, &dots, TEXT, Size::S16, false);
+            cv.fill(ex, sy + 4, 2, 16, ACCENT);
+        } else {
+            let star = self.url.as_ref().map(|u| store::is_bookmarked(&u.to_string())).unwrap_or(false);
+            let ex = cv.text(10, sy + 4, &self.status, DIM, Size::S16, false);
+            if star {
+                cv.text(ex + 12, sy + 4, "★ bookmarked", ACCENT, Size::S16, false);
+            }
+        }
     }
 
     fn key(&mut self, ev: KeyEvent) -> Option<Outcome> {
+        if self.prompt.is_some() {
+            self.prompt_key(ev);
+            return None;
+        }
         if ev.ctrl {
             match ev.key {
+                Key::Char('d') | Key::Char('D') => {
+                    if let Some(u) = self.url.clone() {
+                        let added = store::toggle_bookmark(&u.to_string(), &self.doc.title);
+                        self.status = String::from(if added { "bookmarked (on the start page and about:bookmarks)" } else { "bookmark removed" });
+                    }
+                }
+                Key::Char('h') | Key::Char('H') => self.navigate("about:history"),
+                Key::Char('s') | Key::Char('S') => {
+                    if self.offer.is_some() {
+                        self.with_vault(After::Save);
+                    } else {
+                        self.status = String::from("no new password to save: log in on a page first");
+                    }
+                }
+                Key::Char('p') | Key::Char('P') => {
+                    if self.has_password_field() {
+                        self.with_vault(After::Fill);
+                    } else {
+                        self.status = String::from("this page has no password field");
+                    }
+                }
                 Key::Char('l') | Key::Char('L') => {
                     self.editing = true;
                     self.field = None;
@@ -528,6 +668,10 @@ impl Surface for Browser {
                     self.field = None;
                     self.submit(f);
                 }
+                Key::Tab => {
+                    let next = self.doc.forms[f].inputs.iter().enumerate().skip(i + 1).find(|(_, x)| !x.hidden).map(|(j, _)| j);
+                    self.field = next.map(|j| (f, j)).or(Some((f, i)));
+                }
                 Key::Esc => self.field = None,
                 _ => {}
             }
@@ -553,6 +697,11 @@ impl Surface for Browser {
         }
         let page = (self.view_h - 40).max(40);
         match ev.key {
+            Key::Tab => {
+                // first visible field of the page (a login form first)
+                let pick = |secret_form: bool| self.doc.forms.iter().enumerate().filter(|(_, f)| !secret_form || f.inputs.iter().any(|i| i.secret)).find_map(|(fi, f)| f.inputs.iter().position(|i| !i.hidden).map(|ii| (fi, ii)));
+                self.field = pick(true).or_else(|| pick(false));
+            }
             Key::Down => self.scroll_by(40),
             Key::Up => self.scroll_by(-40),
             Key::PageDown | Key::Char(' ') => self.scroll_by(page),
@@ -652,7 +801,198 @@ impl Surface for Browser {
     }
 }
 
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;")
+}
+
+/// A field's text as shown: dots for passwords.
+fn shown(i: &html::Input) -> String {
+    if i.secret {
+        i.value.chars().map(|_| '•').collect()
+    } else {
+        i.value.clone()
+    }
+}
+
+fn ago(t: u64) -> String {
+    let d = crate::time::wall_now().saturating_sub(t);
+    match d {
+        0..=59 => String::from("just now"),
+        60..=3599 => format!("{} min ago", d / 60),
+        3600..=86399 => format!("{} h ago", d / 3600),
+        _ => format!("{} days ago", d / 86400),
+    }
+}
+
 impl Browser {
+    fn has_password_field(&self) -> bool {
+        self.doc.forms.iter().any(|f| f.inputs.iter().any(|i| i.secret))
+    }
+
+    /// Put a saved login into the page's password form.
+    fn fill(&mut self, l: &Login) {
+        for f in self.doc.forms.iter_mut() {
+            let Some(pi) = f.inputs.iter().position(|i| i.secret) else { continue };
+            f.inputs[pi].value = l.pass.clone();
+            if let Some(ui) = f.inputs[..pi].iter().rposition(|i| !i.hidden && !i.secret) {
+                f.inputs[ui].value = l.user.clone();
+            }
+            self.laid_w = 0;
+            self.status = format!("filled the saved password{} · Enter on a field logs in", if l.user.is_empty() { String::new() } else { format!(" for {}", l.user) });
+            return;
+        }
+    }
+
+    /// Run `after` now if the vault is open, otherwise ask for the main password first.
+    fn with_vault(&mut self, after: After) {
+        if store::unlocked() {
+            self.vault_action(after);
+        } else if store::vault_exists() {
+            self.prompt = Some(Prompt { label: String::from("Main password (Esc cancels):"), text: Vec::new(), after, first: None });
+        } else {
+            self.prompt = Some(Prompt { label: String::from("New main password for saved passwords (6+ characters):"), text: Vec::new(), after, first: Some(None) });
+        }
+    }
+
+    fn prompt_key(&mut self, ev: KeyEvent) {
+        let Some(p) = self.prompt.as_mut() else { return };
+        match ev.key {
+            Key::Char(c) if !ev.ctrl => p.text.push(c),
+            Key::Backspace => {
+                p.text.pop();
+            }
+            Key::Esc => {
+                self.prompt = None;
+                self.status = String::from("cancelled");
+            }
+            Key::Enter => {
+                let mut p = self.prompt.take().unwrap();
+                let text: String = p.text.iter().collect();
+                for c in p.text.iter_mut() {
+                    *c = '\0';
+                }
+                match p.first.take() {
+                    Some(None) => {
+                        if text.chars().count() < 6 {
+                            self.status = String::from("the main password needs at least 6 characters");
+                            return;
+                        }
+                        self.prompt = Some(Prompt { label: String::from("Type the new main password again:"), text: Vec::new(), after: p.after, first: Some(Some(text)) });
+                        return;
+                    }
+                    Some(Some(first)) if first != text => {
+                        self.status = String::from("the two main passwords were different; nothing saved");
+                        return;
+                    }
+                    _ => {}
+                }
+                match store::unlock(&text) {
+                    Ok(()) => self.vault_action(p.after),
+                    Err(e) => self.status = e,
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn vault_action(&mut self, after: After) {
+        match after {
+            After::Save => {
+                if let Some(l) = self.offer.take() {
+                    let who = if l.user.is_empty() { l.host.clone() } else { format!("{} on {}", l.user, l.host) };
+                    self.status = match store::save_login(l) {
+                        Ok(true) => format!("password saved for {} (encrypted)", who),
+                        Ok(false) => format!("password updated for {}", who),
+                        Err(e) => e,
+                    };
+                }
+            }
+            After::Fill => {
+                let host = self.url.as_ref().map(|u| u.host.clone()).unwrap_or_default();
+                match store::logins_for(&host) {
+                    Some(v) if !v.is_empty() => {
+                        // Ctrl+P again cycles through several accounts
+                        let cur = self.doc.forms.iter().flat_map(|f| f.inputs.iter()).find(|i| i.secret).map(|i| i.value.clone()).unwrap_or_default();
+                        let k = v.iter().position(|l| l.pass == cur).map(|k| (k + 1) % v.len()).unwrap_or(0);
+                        let l = v[k].clone();
+                        self.fill(&l);
+                    }
+                    _ => self.status = format!("no saved password for {}", host),
+                }
+            }
+            After::Show => self.about("about:passwords"),
+        }
+    }
+
+    /// The browser's own pages.
+    fn about(&mut self, addr: &str) {
+        let (page, q) = addr.split_once('?').unwrap_or((addr, ""));
+        let arg = |k: &str| q.split('&').find_map(|kv| kv.strip_prefix(k).and_then(|r| r.strip_prefix('=').or(if r.is_empty() { Some("") } else { None }))).map(web::decode);
+        let body = match page {
+            "about:history" => {
+                if arg("clear").is_some() {
+                    store::clear_history();
+                }
+                let query = arg("q").unwrap_or_default();
+                let items: String = store::history(&query, 300)
+                    .iter()
+                    .map(|(t, u, ti)| format!("<li><a href=\"{}\">{}</a> <small>· {} · {}</small></li>", esc(u), esc(if ti.is_empty() { u } else { ti }), esc(&Url::parse(u).map(|x| x.host).unwrap_or_default()), ago(*t)))
+                    .collect();
+                format!(
+                    "<h1>History</h1><form action=\"about:history\"><input name=\"q\" value=\"{}\" placeholder=\"search history\"><input type=\"submit\" value=\"Search\"></form><ul>{}</ul><p><a href=\"about:history?clear\">Clear all history</a> · stored in {} · turn off with 'set browser_history=off' in the terminal</p>",
+                    esc(&query),
+                    if items.is_empty() { String::from("<li>nothing yet</li>") } else { items },
+                    store::HISTORY
+                )
+            }
+            "about:bookmarks" => {
+                if let Some(i) = arg("del").and_then(|v| v.parse().ok()) {
+                    store::remove_bookmark(i);
+                }
+                let items: String = store::bookmarks().iter().enumerate().map(|(i, (u, t))| format!("<li><a href=\"{}\">{}</a> <small>· <a href=\"about:bookmarks?del={}\">remove</a></small></li>", esc(u), esc(t), i)).collect();
+                format!("<h1>Bookmarks</h1><ul>{}</ul><p>Ctrl+D on a page adds or removes it.</p>", if items.is_empty() { String::from("<li>none yet</li>") } else { items })
+            }
+            "about:passwords" => {
+                if arg("lock").is_some() {
+                    store::lock();
+                }
+                if arg("unlock").is_some() && !store::unlocked() {
+                    self.with_vault(After::Show);
+                }
+                if let Some(i) = arg("del").and_then(|v| v.parse().ok()) {
+                    let _ = store::delete_login(i);
+                }
+                match store::logins() {
+                    Some(v) => {
+                        let items: String = v.iter().enumerate().map(|(i, l)| format!("<li><b>{}</b> · {} <small>· <a href=\"about:passwords?del={}\">delete</a></small></li>", esc(&l.host), esc(if l.user.is_empty() { "(no user name)" } else { &l.user }), i)).collect();
+                        format!("<h1>Saved passwords</h1><p>Unlocked until reboot. <a href=\"about:passwords?lock\">Lock now</a></p><ul>{}</ul><p>Encrypted with AES-256-GCM under your main password in {}. The main password itself is not stored anywhere: if it is forgotten, the saved passwords cannot be recovered.</p>", if items.is_empty() { String::from("<li>none yet: log in on a site, then Ctrl+S</li>") } else { items }, store::VAULT)
+                    }
+                    None if store::vault_exists() => String::from("<h1>Saved passwords</h1><p>The vault is locked. <a href=\"about:passwords?unlock\">Unlock it</a> with your main password.</p>"),
+                    None => String::from("<h1>Saved passwords</h1><p>No passwords saved yet. After you log in on a site, press Ctrl+S: the browser asks for a main password once and keeps the passwords encrypted with it.</p>"),
+                }
+            }
+            "about:cookies" => {
+                if let Some(d) = arg("clear") {
+                    crate::net::cookies::clear(if d.is_empty() { None } else { Some(&d) });
+                }
+                let items: String = crate::net::cookies::summary().iter().map(|(d, n)| format!("<li>{} · {} cookie{} <small>· <a href=\"about:cookies?clear={}\">delete</a></small></li>", esc(d), n, if *n == 1 { "" } else { "s" }, web::encode(d))).collect();
+                format!("<h1>Cookies</h1><p>Sites keep you logged in with cookies. Cookies with an expiry date are kept in {}; the rest are forgotten at reboot.</p><ul>{}</ul><p><a href=\"about:cookies?clear\">Delete all cookies</a></p>", crate::net::cookies::PATH, if items.is_empty() { String::from("<li>none</li>") } else { items })
+            }
+            _ => format!("<h1>Unknown page</h1><p>{}</p><p><a href=\"about:home\">Start page</a></p>", esc(addr)),
+        };
+        self.doc = html::parse(&body);
+        self.url = None;
+        self.internal = page.into();
+        if self.prompt.is_none() {
+            self.status = String::new();
+        }
+        self.address = page.chars().collect();
+        self.editing = false;
+        self.laid_w = 0;
+        self.scroll = 0;
+        self.field = None;
+    }
+
     fn back(&mut self) {
         if let Some(u) = self.back.pop() {
             if let Some(c) = self.url.clone() {

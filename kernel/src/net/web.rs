@@ -181,17 +181,43 @@ pub fn decode_body(r: &Response) -> Vec<u8> {
 
 /// GET a URL, following up to 8 redirects.
 pub async fn get(url: &Url) -> Result<Page, String> {
+    fetch(url, None).await
+}
+
+/// GET, or POST a form body (`application/x-www-form-urlencoded`), with
+/// the cookie jar: cookies matching each request are sent and every
+/// response's Set-Cookie headers are stored. A POST answered with a
+/// 301/302/303 redirect continues as a GET, as browsers do.
+pub async fn fetch(url: &Url, post: Option<String>) -> Result<Page, String> {
     let mut url = url.clone();
+    let mut post = post;
     for _ in 0..8 {
-        let hdrs = [("Accept", "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5"), ("Accept-Encoding", "gzip, deflate"), ("Accept-Language", "et,en;q=0.8")];
-        let r = if url.https {
-            https::request_with(Trust::Web, "GET", &url.host, url.port, &url.path, &hdrs, &[], |_| {}).await?
-        } else {
-            https::request_plain("GET", &url.host, url.port, &url.path, &hdrs, &[], |_| {}).await?
+        let cookie = super::cookies::header_for(&url);
+        let origin = format!("{}://{}", if url.https { "https" } else { "http" }, url.host);
+        let mut hdrs: Vec<(&str, &str)> = alloc::vec![("Accept", "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5"), ("Accept-Encoding", "gzip, deflate"), ("Accept-Language", "et,en;q=0.8")];
+        if let Some(c) = &cookie {
+            hdrs.push(("Cookie", c));
+        }
+        let (method, body): (&str, &[u8]) = match &post {
+            Some(b) => {
+                hdrs.push(("Content-Type", "application/x-www-form-urlencoded"));
+                hdrs.push(("Origin", &origin));
+                ("POST", b.as_bytes())
+            }
+            None => ("GET", &[]),
         };
+        let r = if url.https {
+            https::request_with(Trust::Web, method, &url.host, url.port, &url.path, &hdrs, body, |_| {}).await?
+        } else {
+            https::request_plain(method, &url.host, url.port, &url.path, &hdrs, body, |_| {}).await?
+        };
+        super::cookies::store(&url, &r.headers);
         if matches!(r.status, 301 | 302 | 303 | 307 | 308) {
             let loc = r.header("location").ok_or("redirect without a location")?;
             url = url.join(loc).ok_or_else(|| format!("cannot follow redirect to {}", loc))?;
+            if !matches!(r.status, 307 | 308) {
+                post = None;
+            }
             continue;
         }
         let ct = r.header("content-type").unwrap_or("").to_string();

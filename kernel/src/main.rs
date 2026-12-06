@@ -418,6 +418,7 @@ extern "sysv64" fn kernel_main() -> ! {
     net::init();
     drivers::xhci::init();
     drivers::ahci::init();
+    drivers::hda::init();
     let usb_kbds = drivers::xhci::keyboards();
     if usb_kbds > 0 {
         hw::machine_mut().keyboard = if kbd == "none" { "USB keyboard (xHCI, native driver)" } else { "USB keyboard (xHCI) + PS/2" };
@@ -557,6 +558,7 @@ fn run_loop(mut app: ui::App) -> ! {
         service_remote(&mut app);
         app.service();
         drivers::xhci::poll();
+        drivers::hda::poll();
         net::poll();
         if sys::task::poll_all() {
             net::poll();

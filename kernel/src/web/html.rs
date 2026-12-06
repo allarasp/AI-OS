@@ -47,6 +47,8 @@ pub struct Input {
     pub value: String,
     pub hidden: bool,
     pub label: String,
+    /// a password field: shown as dots, offered to the password vault
+    pub secret: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -581,23 +583,31 @@ impl Builder {
         let name = t.attr("name").unwrap_or_default();
         let value = t.attr("value").unwrap_or_default();
         match ty.as_str() {
-            _ if invisible => self.doc.forms[f].inputs.push(Input { name, value, hidden: true, label: String::new() }),
-            "hidden" => self.doc.forms[f].inputs.push(Input { name, value, hidden: true, label: String::new() }),
+            _ if invisible => self.doc.forms[f].inputs.push(Input { name, value, hidden: true, label: String::new(), secret: false }),
+            "hidden" => self.doc.forms[f].inputs.push(Input { name, value, hidden: true, label: String::new(), secret: false }),
             "submit" | "image" => {
                 self.flush();
                 let label = if value.is_empty() { String::from("Submit") } else { value };
                 if !name.is_empty() {
-                    self.doc.forms[f].inputs.push(Input { name, value: label.clone(), hidden: true, label: String::new() });
+                    self.doc.forms[f].inputs.push(Input { name, value: label.clone(), hidden: true, label: String::new(), secret: false });
                 }
                 self.doc.blocks.push(Block { kind: BlockKind::Button { form: f, label }, indent: 0, spans: Vec::new(), main: self.main > 0 });
             }
-            "text" | "search" | "email" | "url" | "tel" | "number" | "textarea" | "" => {
+            "checkbox" | "radio" => {
+                // no widget yet: a box that is ticked in the page is sent
+                if !name.is_empty() && t.attr("checked").is_some() {
+                    let value = if value.is_empty() { String::from("on") } else { value };
+                    self.doc.forms[f].inputs.push(Input { name, value, hidden: true, label: String::new(), secret: false });
+                }
+            }
+            "text" | "search" | "email" | "url" | "tel" | "number" | "textarea" | "password" | "" => {
                 if name.is_empty() {
                     return;
                 }
                 self.flush();
-                let label = t.attr("placeholder").or_else(|| t.attr("aria-label")).unwrap_or_else(|| name.clone());
-                self.doc.forms[f].inputs.push(Input { name, value, hidden: false, label });
+                let secret = ty == "password";
+                let label = t.attr("placeholder").or_else(|| t.attr("aria-label")).unwrap_or_else(|| String::from(if secret { "password" } else { name.as_str() }));
+                self.doc.forms[f].inputs.push(Input { name, value: if secret { String::new() } else { value }, hidden: false, label, secret });
                 let input = self.doc.forms[f].inputs.len() - 1;
                 self.doc.blocks.push(Block { kind: BlockKind::Field { form: f, input }, indent: 0, spans: Vec::new(), main: self.main > 0 });
             }
