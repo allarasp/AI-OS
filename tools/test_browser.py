@@ -26,18 +26,20 @@ vm.hmp("mouse_button 0")
 time.sleep(1)
 
 
+def loads_so_far():
+    return len(re.findall(r"browser: https?://\S+ HTTP \d+ \d+ KB", vm.log()))
+
+
 def visit(addr, wait=15):
+    n0 = loads_so_far()
     vm.hmp("sendkey ctrl-l")
     vm.type(addr + "\n")
     t0 = time.time()
-    while time.time() - t0 < wait:
-        if re.search(r"browser: .* HTTP", vm.log()[-4000:]) and vm.log().count("browser:") > visit.n:
-            break
+    while time.time() - t0 < wait and loads_so_far() <= n0:
         time.sleep(0.5)
-    visit.n = vm.log().count("browser:")
+    time.sleep(0.5)
 
 
-visit.n = 0
 visit("example.com")
 visit("en.wikipedia.org/wiki/Tallinn")
 t0 = time.time()
