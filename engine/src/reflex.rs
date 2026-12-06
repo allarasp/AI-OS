@@ -1,0 +1,274 @@
+//! Reflexes: routine requests recognised without the language model.
+//!
+//! Only whole, unambiguous phrasings match (English and Estonian); anything
+//! else returns None and goes to the model. A false "no" costs some seconds,
+//! a false "yes" does the wrong thing, so the patterns are strict.
+
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Act {
+    OpenApp(&'static str),
+    Calc(String),
+    Note(String),
+    Time,
+    Date,
+    Weather { place: String, tomorrow: bool },
+    Cpu,
+    Ram,
+    Temp,
+    Ip,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reflex {
+    pub act: Act,
+    pub estonian: bool,
+}
+
+/// Does the text look Estonian? (letters õäöü or common Estonian words)
+pub fn is_estonian(q: &str) -> bool {
+    const WORDS: [&str; 34] = [
+        "mis", "kui", "ava", "tee", "ilm", "ilma", "kell", "palju", "täna", "homme", "kus", "kes", "miks", "palun", "arvuta", "märge", "märkus", "ja", "ei", "see", "mul", "minu", "sa", "sina", "mina", "kas", "kuidas", "milline", "praegu", "aitäh", "tere", "hea", "seda", "teha",
+    ];
+    let l = q.to_lowercase();
+    if l.chars().any(|c| matches!(c, 'õ' | 'ä' | 'ö' | 'ü')) {
+        return true;
+    }
+    l.split(|c: char| !c.is_alphanumeric()).any(|w| WORDS.contains(&w))
+}
+
+fn norm(q: &str) -> String {
+    let mut s: String = q.trim().to_lowercase();
+    while s.ends_with(['?', '.', '!']) {
+        s.pop();
+    }
+    let mut s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    for p in ["please ", "palun ", "can you ", "could you ", "kas sa saad ", "kas saaksid "] {
+        if let Some(r) = s.strip_prefix(p) {
+            s = r.to_string();
+        }
+    }
+    for p in [" please", " palun", " for me"] {
+        if let Some(r) = s.strip_suffix(p) {
+            s = r.to_string();
+        }
+    }
+    s
+}
+
+const APPS: [(&str, &[&str]); 9] = [
+    ("paint", &["paint", "joonistus", "joonistusprogramm", "joonistamine"]),
+    ("notes", &["notes", "note app", "notepad", "märkmed", "märkmik", "märkmete rakendus"]),
+    ("files", &["files", "file manager", "failid", "failihaldur"]),
+    ("calculator", &["calculator", "calc", "kalkulaator"]),
+    ("monitor", &["monitor", "system monitor", "task manager", "süsteemimonitor"]),
+    ("settings", &["settings", "seaded", "sätted"]),
+    ("browser", &["browser", "web browser", "brauser", "veebilehitseja", "veebibrauser"]),
+    ("sheets", &["sheets", "spreadsheet", "tabel", "tabelid", "tabelarvutus"]),
+    ("learning", &["learning center", "learning", "õppekeskus"]),
+];
+
+fn app(rest: &str) -> Option<&'static str> {
+    let mut r = rest.trim();
+    for p in ["the ", "app ", "rakendus "] {
+        r = r.strip_prefix(p).unwrap_or(r);
+    }
+    for p in [" app", " rakendus", " program", " programm"] {
+        r = r.strip_suffix(p).unwrap_or(r);
+    }
+    APPS.iter().find(|(_, names)| names.contains(&r)).map(|(id, _)| *id)
+}
+
+fn calc_expr(s: &str) -> Option<String> {
+    let mut e = String::from(" ") + s + " ";
+    for (w, op) in [(" times ", "*"), (" korda ", "*"), (" multiplied by ", "*"), (" plus ", "+"), (" pluss ", "+"), (" minus ", "-"), (" miinus ", "-"), (" divided by ", "/"), (" jagatud ", "/"), (" jagada ", "/")] {
+        e = e.replace(w, op);
+    }
+    let e: String = e.trim().replace(['×', 'x'], "*").replace('÷', "/").replace(',', ".");
+    let ok = !e.is_empty()
+        && e.chars().all(|c| c.is_ascii_digit() || " .+-*/()%^".contains(c))
+        && e.chars().any(|c| c.is_ascii_digit())
+        && e.trim_start_matches('-').chars().any(|c| "+-*/%^".contains(c));
+    if ok {
+        Some(e.split_whitespace().collect::<Vec<_>>().join(""))
+    } else {
+        None
+    }
+}
+
+/// The original text after the first occurrence of `lower_prefix`
+/// (matched case-insensitively), keeping the original spelling.
+fn after(orig: &str, lower_prefix: &str) -> Option<String> {
+    let o = orig.to_lowercase();
+    if o.len() != orig.len() {
+        return None;
+    }
+    let i = o.find(lower_prefix)? + lower_prefix.len();
+    orig.get(i..).map(|t| t.trim().to_string())
+}
+
+fn place_ok(p: &str) -> bool {
+    let w: Vec<&str> = p.split_whitespace().collect();
+    !w.is_empty() && w.len() <= 3 && p.chars().all(|c| c.is_alphabetic() || c == ' ' || c == '-')
+}
+
+pub fn reflex(q: &str) -> Option<Reflex> {
+    let s = norm(q);
+    let et = is_estonian(q);
+    let r = |act| Some(Reflex { act, estonian: et });
+    if s.is_empty() || s.len() > 200 {
+        return None;
+    }
+
+    // open an app
+    for v in ["open ", "launch ", "start ", "show ", "ava ", "käivita ", "näita "] {
+        if let Some(rest) = s.strip_prefix(v) {
+            if let Some(a) = app(rest) {
+                return r(Act::OpenApp(a));
+            }
+        }
+    }
+
+    // a note: the text keeps its original spelling and case
+    for p in ["make a note:", "take a note:", "write a note:", "add a note:", "new note:", "note:", "make a note that", "note that", "tee märge:", "tee märkus:", "kirjuta märge:", "uus märge:", "märge:", "märkus:", "pane kirja:", "make a note", "take a note", "tee märge", "tee märkus"] {
+        if s.starts_with(p) {
+            let text = strip_polite(&after(q, p).unwrap_or_else(|| s[p.len()..].to_string()));
+            let text = text.trim().trim_start_matches(':').trim().to_string();
+            if text.chars().filter(|c| c.is_alphanumeric()).count() >= 2 {
+                return r(Act::Note(text));
+            }
+        }
+    }
+
+    // arithmetic
+    let mut e = s.as_str();
+    for p in ["how much is ", "what is ", "what's ", "calculate ", "compute ", "kui palju on ", "mis on ", "arvuta ", "palju on "] {
+        if let Some(rest) = e.strip_prefix(p) {
+            e = rest;
+            break;
+        }
+    }
+    if let Some(x) = calc_expr(e) {
+        return r(Act::Calc(x));
+    }
+
+    // time and date
+    const TIME: [&str; 9] = ["what time is it", "what's the time", "what is the time", "time now", "mis kell on", "mis kell praegu on", "mis kell on praegu", "palju kell on", "kui palju kell on"];
+    const DATE: [&str; 12] = ["what day is it", "what is the date", "what's the date", "what's today's date", "what is today's date", "what day is today", "today's date", "mis kuupäev on", "mis kuupäev täna on", "mis päev täna on", "mis päev on", "mis kuupäev on täna"];
+    if TIME.contains(&s.as_str()) {
+        return r(Act::Time);
+    }
+    if DATE.contains(&s.as_str()) {
+        return r(Act::Date);
+    }
+
+    // weather
+    if let Some(w) = weather(&s, q) {
+        return r(w);
+    }
+
+    // this computer
+    let this = ["", " does this machine have", " does this computer have", " does this pc have", " is in this machine", " is in this computer", " do i have", " is this", " does it have"];
+    let any = |heads: &[&str]| heads.iter().any(|h| this.iter().any(|t| s == alloc::format!("{}{}", h, t)));
+    if any(&["what cpu", "which cpu", "what processor", "which processor", "what's the cpu", "what is the cpu"]) || ["mis protsessor mul on", "mis protsessor siin on", "mis protsessor see on", "milline protsessor mul on", "mis protsessor"].contains(&s.as_str()) {
+        return r(Act::Cpu);
+    }
+    if any(&["how much ram", "how much memory", "how much ram is free", "how much memory is free"]) || ["kui palju mälu on", "kui palju mälu mul on", "palju mälu on", "kui palju mälu on vaba", "kui palju ram-i on"].contains(&s.as_str()) {
+        return r(Act::Ram);
+    }
+    if ["cpu temperature", "what is the cpu temperature", "what's the cpu temperature", "how hot is the cpu", "how warm is the cpu", "protsessori temperatuur", "kui kuum on protsessor", "kui soe on protsessor"].contains(&s.as_str()) {
+        return r(Act::Temp);
+    }
+    if ["what is my ip", "what's my ip", "what is my ip address", "what's my ip address", "ip address", "my ip", "what is the ip address", "mis on minu ip", "mis on mu ip", "mis on minu ip aadress", "ip aadress"].contains(&s.as_str()) {
+        return r(Act::Ip);
+    }
+    None
+}
+
+fn strip_polite(t: &str) -> String {
+    let mut t = t.trim().to_string();
+    for p in [" please", " palun"] {
+        if t.to_lowercase().ends_with(p) {
+            t.truncate(t.len() - p.len());
+        }
+    }
+    t
+}
+
+fn weather(s: &str, orig: &str) -> Option<Act> {
+    let tomorrow = s.contains("tomorrow") || s.contains("homme");
+    // English: "...weather (like) (today|tomorrow) in X (today|now|tomorrow)"
+    for h in ["what's the weather like", "what is the weather like", "how is the weather", "how's the weather", "what's the weather", "what is the weather", "weather forecast", "weather"] {
+        if let Some(rest) = s.strip_prefix(h) {
+            let mut rest = rest.trim();
+            for p in ["today", "tomorrow", "now", "like"] {
+                rest = rest.strip_prefix(p).unwrap_or(rest).trim();
+            }
+            if rest.is_empty() {
+                return Some(Act::Weather { place: String::new(), tomorrow });
+            }
+            let rest = rest.strip_prefix("in ").or_else(|| rest.strip_prefix("for ")).or_else(|| rest.strip_prefix("at "))?;
+            let mut place = rest.trim();
+            for p in [" today", " tomorrow", " now", " right now"] {
+                place = place.strip_suffix(p).unwrap_or(place);
+            }
+            return if place_ok(place) { Some(Act::Weather { place: cased(orig, place), tomorrow }) } else { None };
+        }
+    }
+    // Estonian: "mis ilm on (täna|homme|praegu) Tartus", "milline ilm on Tartus", "ilm Tartus"
+    for h in ["mis ilm on", "milline ilm on", "missugune ilm on", "kuidas ilm on", "mis ilm tuleb", "milline ilm tuleb", "ilm"] {
+        if let Some(rest) = s.strip_prefix(h) {
+            let mut rest = rest.trim();
+            for p in ["täna", "homme", "praegu", "õues"] {
+                rest = rest.strip_prefix(p).unwrap_or(rest).trim();
+            }
+            for p in [" täna", " homme", " praegu"] {
+                rest = rest.strip_suffix(p).unwrap_or(rest).trim();
+            }
+            if rest.is_empty() {
+                return Some(Act::Weather { place: String::new(), tomorrow });
+            }
+            return if place_ok(rest) { Some(Act::Weather { place: cased(orig, rest), tomorrow }) } else { None };
+        }
+    }
+    None
+}
+
+/// `lower` as it is written in `orig` (keeps "Tartu", not "tartu").
+fn cased(orig: &str, lower: &str) -> String {
+    let o = orig.to_lowercase();
+    match o.find(lower) {
+        Some(i) if orig.is_char_boundary(i) && orig.is_char_boundary(i + lower.len()) && o.len() == orig.len() => orig[i..i + lower.len()].to_string(),
+        _ => {
+            let mut c = lower.chars();
+            match c.next() {
+                Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                None => String::new(),
+            }
+        }
+    }
+}
+
+/// "I live in Tartu" / "elan Tartus" -> "Tartu" / "Tartus" (the weather
+/// lookup handles Estonian case endings).
+pub fn home_place(fact: &str) -> Option<String> {
+    let l = fact.to_lowercase();
+    for p in ["i live in ", "lives in ", "i'm from ", "i am from ", "elan ", "elab ", "elame ", "olen pärit "] {
+        if let Some(i) = l.find(p) {
+            let rest = fact.get(i + p.len()..)?;
+            let w: String = rest.split(|c: char| !(c.is_alphabetic() || c == '-')).next()?.to_string();
+            if w.chars().count() >= 3 && w.chars().next()?.is_uppercase() {
+                return Some(w);
+            }
+        }
+    }
+    None
+}
+
+/// The user asks about earlier conversations.
+pub fn wants_recall(q: &str) -> bool {
+    let l = q.to_lowercase();
+    ["earlier", "yesterday", "last time", "before", "remember when", "do you remember", "did i ask", "did i say", "we talked", "eile", "varem", "eelmine kord", "mäletad", "kas sa mäletad", "küsisin", "rääkisime", "ütlesin"].iter().any(|w| l.contains(w))
+}

@@ -95,6 +95,52 @@ pub struct Session {
 }
 
 impl Session {
+    /// The first `pos` positions (keys, values, tokens) as bytes, tagged
+    /// with `key` (what produced them: model, prompt text).
+    pub fn save_prefix(&self, key: u64) -> Vec<u8> {
+        let n = self.pos;
+        let kvd = if n == 0 { 0 } else { self.k.first().map(|k| k.len() / self.ctx).unwrap_or(0) };
+        let mut o = Vec::with_capacity(32 + n * 4 + self.k.len() * 2 * n * kvd * 2);
+        o.extend_from_slice(b"AIOSKV1\0");
+        o.extend_from_slice(&key.to_le_bytes());
+        o.extend_from_slice(&(n as u64).to_le_bytes());
+        o.extend_from_slice(&((self.k.len() as u64) << 32 | kvd as u64).to_le_bytes());
+        for &t in &self.tokens[..n] {
+            o.extend_from_slice(&t.to_le_bytes());
+        }
+        for l in self.k.iter().chain(self.v.iter()) {
+            for &x in &l[..n * kvd] {
+                o.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        o
+    }
+    /// Restore a prefix saved by `save_prefix` if `key` and the shape match.
+    pub fn load_prefix(&mut self, data: &[u8], key: u64) -> bool {
+        let u64at = |i: usize| data.get(i..i + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+        if data.len() < 32 || &data[..8] != b"AIOSKV1\0" || u64at(8) != Some(key) {
+            return false;
+        }
+        let n = u64at(16).unwrap() as usize;
+        let shape = u64at(24).unwrap();
+        let (layers, kvd) = ((shape >> 32) as usize, (shape & 0xffff_ffff) as usize);
+        if layers != self.k.len() || n > self.ctx || self.k.first().map(|k| k.len() / self.ctx) != Some(kvd) || data.len() != 32 + n * 4 + layers * 2 * n * kvd * 2 {
+            return false;
+        }
+        self.tokens.clear();
+        for i in 0..n {
+            self.tokens.push(u32::from_le_bytes(data[32 + i * 4..36 + i * 4].try_into().unwrap()));
+        }
+        let mut off = 32 + n * 4;
+        for l in self.k.iter_mut().chain(self.v.iter_mut()) {
+            for (d, b) in l[..n * kvd].iter_mut().zip(data[off..off + n * kvd * 2].chunks_exact(2)) {
+                *d = u16::from_le_bytes([b[0], b[1]]);
+            }
+            off += n * kvd * 2;
+        }
+        self.pos = n;
+        true
+    }
     pub fn bytes(&self) -> usize {
         self.k.iter().chain(self.v.iter()).map(|v| v.len() * 2).sum()
     }

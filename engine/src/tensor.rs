@@ -179,30 +179,41 @@ pub fn matmul(pool: &dyn Pool, w: &W, x: &[f32], b: usize, out: &mut [f32]) {
     } else if w.kq_path() && w.cols % 256 == 0 {
         let qa = crate::kquant::Q8K::new(x, b, w.cols);
         let q4 = w.ty == GType::Q4K;
+        // tokens in blocks whose activations stay in L2 (64 x 2560 B), rows
+        // inside: otherwise every weight row streams all tokens from L3/RAM
+        const TB: usize = 64;
         par_for(pool, rows, chunk, &|rr| {
             let mut res = [0f32; 4];
-            for r in rr {
-                let wr = w.row(r);
-                if b == 1 {
-                    let (q, d, bs) = qa.row(0);
+            if b == 1 {
+                let (q, d, bs) = qa.row(0);
+                for r in rr {
+                    let wr = w.row(r);
                     let v = if q4 { crate::kquant::dot_q4k_q8k_1(wr, q, d, bs) } else { crate::kquant::dot_q6k_q8k_1(wr, q, d, bs) };
                     unsafe { o.write(r, v) };
-                    continue;
                 }
-                let mut t = 0;
-                while t < b {
-                    let n = (b - t).min(4);
-                    let a: [(&[i8], &[f32], &[i32]); 4] = core::array::from_fn(|i| qa.row(t + i.min(n - 1)));
-                    if q4 {
-                        crate::kquant::dot_q4k_q8k(wr, &a[..n], &mut res);
-                    } else {
-                        crate::kquant::dot_q6k_q8k(wr, &a[..n], &mut res);
+                return;
+            }
+            let mut tb = 0;
+            while tb < b {
+                let te = (tb + TB).min(b);
+                for r in rr.clone() {
+                    let wr = w.row(r);
+                    let mut t = tb;
+                    while t < te {
+                        let n = (te - t).min(4);
+                        let a: [(&[i8], &[f32], &[i16]); 4] = core::array::from_fn(|i| qa.row(t + i.min(n - 1)));
+                        if q4 {
+                            crate::kquant::dot_q4k_q8k(wr, &a[..n], &mut res);
+                        } else {
+                            crate::kquant::dot_q6k_q8k(wr, &a[..n], &mut res);
+                        }
+                        for i in 0..n {
+                            unsafe { o.write((t + i) * rows + r, res[i]) };
+                        }
+                        t += n;
                     }
-                    for i in 0..n {
-                        unsafe { o.write((t + i) * rows + r, res[i]) };
-                    }
-                    t += n;
                 }
+                tb = te;
             }
         });
     } else {

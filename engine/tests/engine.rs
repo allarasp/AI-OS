@@ -136,3 +136,27 @@ fn tool_call_parsing() {
     assert_eq!(strip_tool_calls(c), "ok  done");
     assert!(tool_calls("no calls {\"a\": 1}").is_empty());
 }
+
+#[test]
+fn reflexes() {
+    use aios_engine::reflex::{reflex, Act};
+    let a = |q: &str| reflex(q).map(|r| r.act);
+    assert_eq!(a("Open Paint please."), Some(Act::OpenApp("paint")));
+    assert_eq!(a("ava märkmed"), Some(Act::OpenApp("notes")));
+    assert_eq!(a("open the file you made"), None);
+    assert_eq!(a("How much is 5*60*31?"), Some(Act::Calc("5*60*31".into())));
+    assert_eq!(a("kui palju on 17 korda 23"), Some(Act::Calc("17*23".into())));
+    assert_eq!(a("What is the capital of France?"), None);
+    assert_eq!(a("make a note: Poest on vaja kurki."), Some(Act::Note("Poest on vaja kurki.".into())));
+    assert_eq!(a("Tee märge: osta piima"), Some(Act::Note("osta piima".into())));
+    assert_eq!(a("Mis ilm on täna Tartus?"), Some(Act::Weather { place: "Tartus".into(), tomorrow: false }));
+    assert_eq!(a("What's the weather in New York tomorrow?"), Some(Act::Weather { place: "New York".into(), tomorrow: true }));
+    assert_eq!(a("what's the weather"), Some(Act::Weather { place: "".into(), tomorrow: false }));
+    assert_eq!(a("what is the weather going to do to my plants"), None);
+    assert_eq!(a("What CPU does this machine have?"), Some(Act::Cpu));
+    assert_eq!(a("how much RAM do I need for a 4B model"), None);
+    assert_eq!(a("mis kell on"), Some(Act::Time));
+    assert_eq!(a("How to make pancakes?"), None);
+    assert!(reflex("Mis ilm on täna Tartus?").unwrap().estonian);
+    assert!(!reflex("Open Paint please.").unwrap().estonian);
+}

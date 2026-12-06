@@ -15,6 +15,7 @@ pub mod pool;
 pub mod tensor;
 pub mod kernels;
 pub mod kquant;
+pub mod reflex;
 pub mod tokenizer;
 pub mod qwen3;
 pub mod sampler;

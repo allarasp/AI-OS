@@ -121,7 +121,14 @@ pub fn poll() {
         }
         "get_weather" => {
             let p = s("place");
-            crate::sys::task::spawn("llm-weather", async move { reply(c.id, weather(&p).await) });
+            let et = s("lang") == "et";
+            // a reflex wants one short sentence (today, or tomorrow)
+            let short = match s("short").as_str() {
+                "today" => Some(false),
+                "tomorrow" => Some(true),
+                _ => None,
+            };
+            crate::sys::task::spawn("llm-weather", async move { reply(c.id, weather(&p, et, short).await) });
         }
         "system_info" => reply(c.id, system_info()),
         "calculate" => {
@@ -190,6 +197,10 @@ pub fn poll() {
         }
         "remember" => {
             let f = s("fact");
+            if let Some(place) = aios_engine::reflex::home_place(&f) {
+                crate::sys::config::set("home_city", &place);
+                crate::info!("llm: home place is now {}", place);
+            }
             let out = match super::knowledge::propose(&f) {
                 Ok(id) => {
                     post(Entry::new(Kind::Ai, "memory", vec![format!("noted #{}: {}", id, f), format!("unconfirmed: used in answers, learned only after 'facts ok {}' ('forget {}' drops it)", id, id)]));
@@ -365,11 +376,12 @@ async fn get_json(url: &str) -> Result<(String, Node), String> {
     Ok((t, n))
 }
 
-async fn weather(place: &str) -> String {
+async fn weather(place: &str, et: bool, short: Option<bool>) -> String {
     if !crate::net::is_up() {
-        return "error: no network connection".into();
+        return if et { "Võrguühendust pole, ilma ei saa vaadata.".into() } else { "error: no network connection".into() };
     }
-    let place = if place.is_empty() { "Tallinn" } else { place };
+    let home_city = crate::sys::config::get("home_city").filter(|v| !v.is_empty()).unwrap_or_else(|| "Tallinn".into());
+    let place = if place.is_empty() { home_city.as_str() } else { place };
     // the model may write a place in a grammatical case ("Tartus" = in
     // Tartu): also try the stem without common Estonian case endings
     let mut forms: Vec<String> = vec![place.to_string()];
@@ -382,7 +394,7 @@ async fn weather(place: &str) -> String {
     let home = crate::sys::config::get("home_country").unwrap_or_default();
     let mut best: Option<(f64, Node)> = None;
     for (fi, f) in forms.iter().enumerate() {
-        let Ok((_, g)) = get_json(&format!("https://geocoding-api.open-meteo.com/v1/search?name={}&count=10", pct_encode(f))).await else { continue };
+        let Ok((_, g)) = get_json(&format!("https://geocoding-api.open-meteo.com/v1/search?name={}&count=10&language=en", pct_encode(f))).await else { continue };
         for n in g.get("results").map(|r| r.arr().to_vec()).unwrap_or_default() {
             let name = n.get("name").and_then(|v| v.str()).unwrap_or("");
             let country = n.get("country").and_then(|v| v.str()).unwrap_or("");
@@ -394,7 +406,7 @@ async fn weather(place: &str) -> String {
             }
         }
     }
-    let Some((_, r)) = best else { return format!("no place called {}", place) };
+    let Some((_, r)) = best else { return if et { format!("Kohta nimega {} ei leidnud.", place) } else { format!("no place called {}", place) } };
     let r = &r;
     let (lat, lon) = (r.get("latitude").and_then(|n| n.num()).unwrap_or(0.0), r.get("longitude").and_then(|n| n.num()).unwrap_or(0.0));
     let name = format!("{}, {}", r.get("name").and_then(|n| n.str()).unwrap_or(place), r.get("country").and_then(|n| n.str()).unwrap_or(""));
@@ -407,36 +419,125 @@ async fn weather(place: &str) -> String {
         Err(e) => return format!("error: {}", e),
     };
     let cur = |k: &str| w.path(&format!("current.{}", k)).and_then(|n| n.num()).unwrap_or(f64::NAN);
+    let cond = |c: f64| if et { wmo_et(c as i64) } else { wmo(c as i64) };
+    let name = if et { name.replace("Estonia", "Eesti") } else { name };
+    let d = |k: &str| w.path(&format!("daily.{}", k)).map(|n| n.arr().to_vec()).unwrap_or_default();
+    let (days, codes, hi, lo, pr) = (d("time"), d("weather_code"), d("temperature_2m_max"), d("temperature_2m_min"), d("precipitation_sum"));
+    let day = |i: usize| -> (f64, f64, f64, f64) {
+        let g = |v: &Vec<Node>, dflt: f64| v.get(i).and_then(|n| n.num()).unwrap_or(dflt);
+        (g(&codes, -1.0), g(&lo, f64::NAN), g(&hi, f64::NAN), g(&pr, 0.0))
+    };
+    if let Some(tomorrow) = short {
+        let short_name = name.split(',').next().unwrap_or(&name).trim().to_string();
+        if tomorrow && days.len() > 1 {
+            let (c, l, h, p) = day(1);
+            return if et {
+                format!("Homme {}: {}, {:.0}..{:.0} °C, sademeid {:.1} mm.", short_name, cond(c), l, h, p)
+            } else {
+                format!("Tomorrow in {}: {}, {:.0} to {:.0} °C, precipitation {:.1} mm.", short_name, cond(c), l, h, p)
+            };
+        }
+        let (c, l, h, _) = day(0);
+        return if et {
+            format!("{} praegu: {:.0} °C (tundub {:.0} °C), {}, tuul {:.0} km/h. Täna {:.0}..{:.0} °C.", short_name, cur("temperature_2m"), cur("apparent_temperature"), cond(cur("weather_code")), cur("wind_speed_10m"), l, h)
+        } else {
+            format!("{} now: {:.0} °C (feels like {:.0} °C), {}, wind {:.0} km/h. Today {:.0} to {:.0} °C, {}.", short_name, cur("temperature_2m"), cur("apparent_temperature"), cond(cur("weather_code")), cur("wind_speed_10m"), l, h, cond(c))
+        };
+    }
     let mut s = format!(
         "{} now ({}): {:.0} °C (feels {:.0} °C), {}, wind {:.0} km/h, humidity {:.0}%\n",
         name,
         w.path("current.time").and_then(|n| n.str()).unwrap_or(""),
         cur("temperature_2m"),
         cur("apparent_temperature"),
-        wmo(cur("weather_code") as i64),
+        cond(cur("weather_code")),
         cur("wind_speed_10m"),
         cur("relative_humidity_2m")
     );
-    let d = |k: &str| w.path(&format!("daily.{}", k)).map(|n| n.arr().to_vec()).unwrap_or_default();
-    let (days, codes, hi, lo, pr) = (d("time"), d("weather_code"), d("temperature_2m_max"), d("temperature_2m_min"), d("precipitation_sum"));
     for i in 0..days.len() {
-        s.push_str(&format!(
-            "{}: {}, {:.0}..{:.0} °C, precipitation {:.1} mm\n",
-            days[i].str().unwrap_or(""),
-            wmo(codes.get(i).and_then(|n| n.num()).unwrap_or(-1.0) as i64),
-            lo.get(i).and_then(|n| n.num()).unwrap_or(f64::NAN),
-            hi.get(i).and_then(|n| n.num()).unwrap_or(f64::NAN),
-            pr.get(i).and_then(|n| n.num()).unwrap_or(0.0)
-        ));
+        let (c, l, h, p) = day(i);
+        s.push_str(&format!("{}: {}, {:.0}..{:.0} °C, precipitation {:.1} mm\n", days[i].str().unwrap_or(""), cond(c), l, h, p));
     }
     s.push_str("(source: open-meteo.com)");
     s
 }
 
-const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-const DAYS: [&str; 7] = ["Thursday", "Friday", "Saturday", "Sunday", "Monday", "Tuesday", "Wednesday"];
+fn wmo_et(code: i64) -> &'static str {
+    match code {
+        0 => "selge",
+        1 => "peamiselt selge",
+        2 => "vahelduv pilvisus",
+        3 => "pilves",
+        45 | 48 => "udu",
+        51 | 53 | 55 => "uduvihm",
+        56 | 57 => "jäätuv uduvihm",
+        61 | 63 | 65 => "vihm",
+        66 | 67 => "jäätuv vihm",
+        71 | 73 | 75 | 77 => "lumesadu",
+        80..=82 => "vihmahood",
+        85 | 86 => "lumehood",
+        95..=99 => "äike",
+        _ => "teadmata",
+    }
+}
+
+pub const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+pub const DAYS: [&str; 7] = ["Thursday", "Friday", "Saturday", "Sunday", "Monday", "Tuesday", "Wednesday"];
 
 /// "Saturday 6 December 2026, 10:42 (EET)", or None before the clock is set.
+/// (weekday index into DAYS, day, month index 0-11, year, hour, minute)
+/// Earlier exchanges from the chat log that share the most words with
+/// `query` (user question and the answer that followed), newest first among
+/// equals; at most `k`.
+pub fn recall(query: &str, k: usize) -> Vec<(String, String, String)> {
+    let vol = super::knowledge::data_vol();
+    let t = crate::fs::read(vol, "/aios/memory/chats.log").map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let words = |s: &str| -> Vec<String> {
+        let mut w: Vec<String> = s.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() > 3).map(|w| w.to_lowercase()).collect();
+        w.sort();
+        w.dedup();
+        w
+    };
+    let stop = ["earlier", "yesterday", "remember", "what", "when", "which", "about", "mäletad", "eile", "varem", "küsisin", "rääkisime", "ütlesin"];
+    let qw: Vec<String> = words(query).into_iter().filter(|w| !stop.contains(&w.as_str())).collect();
+    let lines: Vec<&str> = t.lines().collect();
+    let mut hits: Vec<(usize, usize)> = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        let p: Vec<&str> = l.splitn(3, '\t').collect();
+        if p.len() < 3 || p[1] != "user" {
+            continue;
+        }
+        let a = lines.get(i + 1).map(|n| n.splitn(3, '\t').collect::<Vec<_>>()).unwrap_or_default();
+        let ans = if a.len() >= 3 && a[1] == "assistant" { a[2] } else { "" };
+        let w = words(&format!("{} {}", p[2], ans));
+        let shared = qw.iter().filter(|x| w.contains(x)).count();
+        if shared > 0 {
+            hits.push((shared, i));
+        }
+    }
+    hits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    // the question just asked is the newest line: skip it
+    hits.into_iter()
+        .filter(|(_, i)| *i + 1 < lines.len())
+        .take(k)
+        .map(|(_, i)| {
+            let p: Vec<&str> = lines[i].splitn(3, '\t').collect();
+            let a: Vec<&str> = lines.get(i + 1).map(|n| n.splitn(3, '\t').collect()).unwrap_or_default();
+            let ans = if a.len() >= 3 { a[2].split('\t').next().unwrap_or("").chars().take(300).collect() } else { String::new() };
+            (p[0].to_string(), p[2].chars().take(200).collect(), ans)
+        })
+        .collect()
+}
+
+pub fn now_parts() -> Option<(usize, u32, usize, i64, u32, u32)> {
+    if crate::time::wall_now() < 1_600_000_000 {
+        return None;
+    }
+    let t = crate::time::local_now();
+    let (y, mo, d, h, mi, _) = crate::time::civil(t);
+    Some((((t / 86400) % 7) as usize, d, (mo as usize).saturating_sub(1).min(11), y, h, mi))
+}
+
 pub fn now_text() -> Option<String> {
     let w = crate::time::wall_now();
     if w < 1_600_000_000 {

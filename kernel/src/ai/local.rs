@@ -321,11 +321,18 @@ fn leader(_cpu: usize, _arg: u64) {
                 None => post(Entry::new(Kind::Warn, "local AI", vec!["no model loaded".into()])),
             },
             Req::Learn { auto } => match cur.as_mut() {
-                Some(l) => learn_run(&pool, l, auto),
+                Some(l) => {
+                    learn_run(&pool, l, auto);
+                    // learning used the session; the system prompt comes back from its cache
+                    warm(&pool, l);
+                }
                 None => post(Entry::new(Kind::Warn, "learning", vec!["load a model first ('llm load')".into()])),
             },
             Req::Rollback => match cur.as_mut() {
-                Some(l) => rollback(l),
+                Some(l) => {
+                    rollback(l);
+                    warm(&pool, l);
+                }
                 None => post(Entry::new(Kind::Warn, "learning", vec!["load a model first ('llm load')".into()])),
             },
             Req::Raw { text, n } => match cur.as_mut() {
@@ -453,9 +460,41 @@ fn warm(pool: &CorePool, l: &mut Loaded) {
     let text = format!("<|im_start|>system\n{}<|im_end|>\n", chat_system(&l.m.cfg.name));
     let ids = l.m.tok.encode(&text, true);
     l.s.reset();
-    let ad = l.adapter.as_ref().map(|a| &a.1 as &dyn aios_engine::qwen3::Adapter);
-    if l.m.forward_with(pool, &mut l.s, &ids, false, ad).is_ok() {
+    // the system prompt is processed by the base model alone (no learned
+    // adapter): its cache then survives learning runs and rollbacks, and
+    // it matches what the adapter was trained against
+    let key = {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in text.bytes().chain(l.m.cfg.name.bytes()).chain((l.m.file_bytes as u64).to_le_bytes()) {
+            h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+        }
+        h
+    };
+    let path = format!("/aios/cache/{:016x}.kv", key);
+    if let Ok(data) = crate::fs::read(l.vol, &path) {
+        if l.s.load_prefix(&data, key) && l.s.tokens == ids {
+            crate::info!("llm: system prompt ({} tokens) loaded from cache in {} ms", ids.len(), ms() - t0);
+            fact_embeddings(pool, l);
+            return;
+        }
+        l.s.reset();
+    }
+    if l.m.forward_with(pool, &mut l.s, &ids, false, None).is_ok() {
         crate::info!("llm: system prompt ({} tokens) ready in {} ms", ids.len(), ms() - t0);
+        let t1 = ms();
+        let _ = crate::fs::mkdir(l.vol, "/aios/cache");
+        // old caches of other prompts or models are of no use
+        if let Ok(list) = crate::fs::list(l.vol, "/aios/cache") {
+            for e in list {
+                if e.name.ends_with(".kv") && !path.ends_with(&e.name) {
+                    let _ = crate::fs::delete(l.vol, &format!("/aios/cache/{}", e.name));
+                }
+            }
+        }
+        match crate::fs::write(l.vol, &path, &l.s.save_prefix(key)) {
+            Ok(()) => crate::info!("llm: system prompt cache saved ({} ms)", ms() - t1),
+            Err(e) => crate::info!("llm: system prompt cache not saved: {}", e),
+        }
     }
     fact_embeddings(pool, l);
 }
@@ -493,6 +532,106 @@ fn fact_embeddings(pool: &CorePool, l: &mut Loaded) {
     }
 }
 
+/// Run a recognised routine request without the model. Returns false when
+/// the action did not work out as expected (the model then takes over).
+fn reflex(l: &mut Loaded, title: &str, question: &str, rx: aios_engine::reflex::Reflex, think: bool, stop: &dyn Fn() -> bool) -> bool {
+    use aios_engine::reflex::Act;
+    let t0 = ms();
+    let et = rx.estonian;
+    let call = |name: &str, args: String| -> (String, String, String) {
+        let r = super::agent::call(name, &args, stop);
+        (name.to_string(), args, r)
+    };
+    let pick = |en: String, ee: String| if et { ee } else { en };
+    let line = |info: &str, head: &str| info.lines().find(|x| x.starts_with(head)).map(|x| x[head.len()..].trim().to_string());
+    let (tool, reply): (Option<(String, String, String)>, String) = match &rx.act {
+        Act::OpenApp(a) => {
+            let c = call("open_app", format!("{{\"app\": \"{}\"}}", a));
+            if !c.2.contains("is open") {
+                return false;
+            }
+            let name = match *a {
+                "paint" => "Paint",
+                "notes" => if et { "Märkmed" } else { "Notes" },
+                "files" => if et { "Failid" } else { "Files" },
+                "calculator" => if et { "Kalkulaator" } else { "Calculator" },
+                "monitor" => "Monitor",
+                "settings" => if et { "Seaded" } else { "Settings" },
+                "browser" => if et { "Brauser" } else { "Browser" },
+                "sheets" => if et { "Tabelid" } else { "Sheets" },
+                _ => if et { "Õppekeskus" } else { "Learning Center" },
+            };
+            (Some(c), pick(format!("Opened {}.", name), format!("Avasin rakenduse {}.", name)))
+        }
+        Act::Calc(e) => {
+            let c = call("calculate", format!("{{\"expression\": {}}}", crate::sys::model::esc(e)));
+            if c.2.starts_with("error") {
+                return false;
+            }
+            let r = c.2.clone();
+            (Some(c), r)
+        }
+        Act::Note(t) => {
+            let c = call("make_note", format!("{{\"text\": {}}}", crate::sys::model::esc(t)));
+            let Some(path) = c.2.strip_prefix("saved ").and_then(|r| r.split(' ').next()).map(String::from) else { return false };
+            (Some(c), pick(format!("Saved the note as {} and opened it in Notes.", path), format!("Märge salvestatud ({}) ja avatud märkmetes.", path)))
+        }
+        Act::Time | Act::Date => {
+            let Some((wd, d, mo, y, h, mi)) = super::agent::now_parts() else { return false };
+            const DAYS_ET: [&str; 7] = ["neljapäev", "reede", "laupäev", "pühapäev", "esmaspäev", "teisipäev", "kolmapäev"];
+            const MONTHS_ET: [&str; 12] = ["jaanuar", "veebruar", "märts", "aprill", "mai", "juuni", "juuli", "august", "september", "oktoober", "november", "detsember"];
+            let en_date = format!("{} {} {} {}", super::agent::DAYS[wd], d, super::agent::MONTHS[mo], y);
+            let et_date = format!("{} {}. {} {}", DAYS_ET[wd], d, MONTHS_ET[mo], y);
+            let r = if rx.act == Act::Time {
+                pick(format!("It is {:02}:{:02} ({}).", h, mi, en_date), format!("Kell on {:02}:{:02} ({}).", h, mi, et_date))
+            } else {
+                pick(format!("Today is {}.", en_date), format!("Täna on {}.", et_date))
+            };
+            (None, r)
+        }
+        Act::Weather { place, tomorrow } => {
+            let c = call("get_weather", format!("{{\"place\": {}, \"lang\": \"{}\", \"short\": \"{}\"}}", crate::sys::model::esc(place), if et { "et" } else { "en" }, if *tomorrow { "tomorrow" } else { "today" }));
+            if c.2.starts_with("error") || c.2.starts_with("no place") {
+                return false;
+            }
+            let r = c.2.clone();
+            (Some(c), r)
+        }
+        Act::Cpu | Act::Ram | Act::Temp | Act::Ip => {
+            let info = super::agent::system_info();
+            let r = match rx.act {
+                Act::Cpu => line(&info, "CPU:").map(|v| pick(format!("This computer has an {}.", v), format!("Selles arvutis on {}.", v.replace("cores", "tuuma").replace("load", "koormus").replace("now", "praegu")))),
+                Act::Ram => line(&info, "memory:").map(|v| pick(format!("Memory: {}.", v), format!("Mälu: {}.", v.replace("total", "kokku").replace("free", "vaba")))),
+                Act::Temp => line(&info, "CPU temperature:").map(|v| pick(format!("The CPU is at {}.", v), format!("Protsessori temperatuur on {}.", v))),
+                _ => line(&info, "network:").map(|v| pick(format!("Network: {}.", v), format!("Võrk: {}.", v))),
+            };
+            let Some(r) = r else { return false };
+            (None, r)
+        }
+    };
+    // the turn is kept like a model turn, so follow-up questions work
+    let prefill = if !think && l.m.tok.hybrid_think { "<think>\n\n</think>\n\n" } else { "" };
+    let now = super::agent::now_text().unwrap_or_else(|| "unknown".into());
+    {
+        let mut h = HISTORY.lock();
+        if let Some(last) = h.last_mut() {
+            last.content = format!("[now: {}]\n{}", now, question);
+        }
+        if let Some((name, args, result)) = &tool {
+            h.push(Msg::new("assistant", &format!("{}<tool_call>\n{{\"name\": \"{}\", \"arguments\": {}}}\n</tool_call>", prefill, name, args)));
+            h.push(Msg::new("tool", &result.chars().take(900).collect::<String>()));
+        }
+        h.push(Msg::new("assistant", &format!("{}{}", prefill, reply)));
+    }
+    super::agent::log_chat(format!("{}\tuser\t{}", now, question.replace('\n', " ")));
+    super::agent::log_chat(format!("{}\tassistant\t{}\t[reflex{}]", now, reply.replace('\n', " "), tool.as_ref().map(|t| format!(": {}", t.0)).unwrap_or_default()));
+    *LAST_QA.lock() = Some((question.to_string(), reply.clone()));
+    crate::info!("llm: reflex {:?} in {} ms", rx.act, ms() - t0);
+    super::set_live(None);
+    post(Entry::new(Kind::Ai, title, lines_of(&reply, Some(format!("instant (no model)  ·  {} ms", ms() - t0)))));
+    true
+}
+
 /// The last question and answer, for 'llm good' / 'llm bad'.
 pub static LAST_QA: IrqLock<Option<(String, String)>> = IrqLock::new(None);
 
@@ -508,6 +647,14 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
     // it is stored that way so the next turn's prompt shares the prefix
     let question = _msgs.last().map(|m| m.content.clone()).unwrap_or_default();
     HISTORY.lock().push(Msg::new("user", &question));
+    // routine requests: act at once, no model
+    if crate::sys::config::get("ai_reflex").map(|v| v != "off").unwrap_or(true) {
+        if let Some(rx) = aios_engine::reflex::reflex(&question) {
+            if reflex(l, &title, &question, rx, think, &stop) {
+                return;
+            }
+        }
+    }
     super::set_live(Some(Entry::new(Kind::Ai, &title, vec!["thinking...".into()])));
     fact_embeddings(pool, l);
     let facts = if l.embs.is_empty() {
@@ -527,11 +674,29 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
             None => facts,
         }
     };
+    // asked about earlier conversations: the matching exchanges from the log
+    let facts = if aios_engine::reflex::wants_recall(&question) {
+        let r = super::agent::recall(&question, 3);
+        if r.is_empty() {
+            format!("{}{}No earlier conversation about this was found in the chat log.", facts, if facts.is_empty() { "" } else { "\n" })
+        } else {
+            let mut f = facts;
+            f.push_str(if f.is_empty() { "Earlier conversations from the chat log:" } else { "\nEarlier conversations from the chat log:" });
+            for (when, q, a) in r {
+                f.push_str(&format!("\n- {}: the user asked \"{}\"; the answer was \"{}\"", when, q, a));
+            }
+            f
+        }
+    } else {
+        facts
+    };
     let now = super::agent::now_text().unwrap_or_else(|| "unknown".into());
     {
+        // a 4B model often answers Estonian questions in English
+        let lang = if aios_engine::reflex::is_estonian(&question) { "[The user writes in Estonian: answer in Estonian.]\n" } else { "" };
         let mut h = HISTORY.lock();
         if let Some(last) = h.last_mut() {
-            last.content = format!("[now: {}]\n{}{}{}", now, if facts.is_empty() { "" } else { "[" }, facts.trim_end(), if facts.is_empty() { format!("{}", question) } else { format!("]\n{}", question) });
+            last.content = format!("[now: {}]\n{}{}{}{}", now, if facts.is_empty() { "" } else { "[" }, facts.trim_end(), if facts.is_empty() { "" } else { "]\n" }, format!("{}{}", lang, question));
         }
     }
     super::agent::log_chat(format!("{}\tuser\t{}", now, question.replace('\n', " ")));
