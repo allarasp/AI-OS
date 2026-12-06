@@ -368,6 +368,12 @@ pub async fn converse(prompt: String) {
                     lines.push(strip_md(l));
                 }
             }
+            if calls.is_empty() {
+                // the final answer: kept for the local model to look up later
+                let all = said.join("\n");
+                super::knowledge::add_claude_answer(&prompt, &all);
+                super::agent::log_chat(format!("{}\tclaude\t{}", super::agent::now_text().unwrap_or_default(), all.replace('\n', " ")));
+            }
             let title = if calls.is_empty() { format!("Claude  ({}, {:.1}s, {} tokens)", used_model, ms as f32 / 1000.0, out_tok) } else { String::from("Claude") };
             post(Entry::new(Kind::Ai, &title, lines));
         }

@@ -23,6 +23,9 @@ pub struct Tokenizer {
     pub bos: Option<u32>,
     pub eos: u32,
     pub eot: Vec<u32>,
+    /// the model has a thinking mode that can be switched off with an empty
+    /// `<think></think>` block (hybrid Qwen3; not Qwen3-2507 Instruct)
+    pub hybrid_think: bool,
 }
 
 fn byte_to_unicode() -> [char; 256] {
@@ -194,6 +197,10 @@ impl Tokenizer {
                 }
             }
         }
+        let hybrid_think = match g.s("tokenizer.chat_template") {
+            Some(t) => t.contains("enable_thinking"),
+            None => specials_has_think(&pieces),
+        };
         let add_bos = g.get("tokenizer.ggml.add_bos_token").map(|v| matches!(v, crate::gguf::Value::Bool(true))).unwrap_or(false);
         Ok(Tokenizer {
             pieces,
@@ -205,6 +212,7 @@ impl Tokenizer {
             bos: if add_bos { id("tokenizer.ggml.bos_token_id") } else { None },
             eos,
             eot,
+            hybrid_think,
         })
     }
 
@@ -319,4 +327,8 @@ impl Utf8Stream {
             }
         }
     }
+}
+
+fn specials_has_think(pieces: &[Vec<u8>]) -> bool {
+    pieces.iter().any(|p| p.as_slice() == b"<think>")
 }

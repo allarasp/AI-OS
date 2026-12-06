@@ -82,7 +82,13 @@ that is the next step for prompt speed here.
 | generation (64 tokens) | 20.4 tok/s (weights streamed at 12.9 GB/s) |
 | learning run, 3 facts (questions, replay, training, eval) | 5.6 min, accepted: held-out 2.02 -> 0.89 nats/token, ppl 20.5 -> 20.6 |
 
-Qwen3-1.7B abliterated Q4_K_M (the default model now): generation 12.6
+Qwen3-4B-Instruct-2507 abliterated Q4_K_M (the default since 2026-12-06,
+the largest model that fits in half the free RAM): generation 4.4 tok/s,
+prompt 10 tok/s, 2381 MB + 590 MB KV cache; the 1313-token system prompt
+takes 2 minutes once after boot. Much better tool use and answers than the
+1.7B; replies take 10 s (short) to 2.5 min (a recipe from the web).
+
+Qwen3-1.7B abliterated Q4_K_M (the previous default): generation 12.6
 tok/s, prompt 28 tok/s, 1056 MB + 448 MB KV cache (f16, 4096 tokens). The
 1170-token system prompt with the tool list is processed once after loading
 (43 s) and reused for every question.
@@ -140,6 +146,17 @@ What it still does badly (measured): Estonian (it understands simple
 Estonian but answers in English or broken Estonian), long reasoning, and
 mixing up turns. `ask_claude` hands such work to Claude when connected;
 `ai_route=claude` sends everything to Claude first.
+
+Claude's answers are kept in /aios/memory/claude.tsv (newest 500). When a
+question shares at least 60 % of its words with one Claude answered before,
+the local model gets that answer as reference and nothing is paid for again.
+They are reference material, not training data.
+
+Learned knowledge never changes the model file: each learning run writes a
+LoRA adapter (/aios/adapters/vN.gguf, a few MB) on top of the frozen base
+model, recorded in /aios/adapters/registry.tsv per model name. Switching to
+another model starts without adapters; `llm rollback` returns to the previous
+version.
 
 Learning from use: every exchange goes to /aios/memory/chats.log;
 `llm good` saves the last answer as a training example, `llm bad` marks it;

@@ -44,7 +44,7 @@ pub fn render(tok: &Tokenizer, msgs: &[Msg], think: bool) -> String {
             i += 1;
         }
         s.push_str("<|im_start|>assistant\n");
-        if !think && tok.token_id("<think>").is_some() {
+        if !think && tok.hybrid_think {
             s.push_str("<think>\n\n</think>\n\n");
         }
     } else {
@@ -266,6 +266,21 @@ pub fn foreign_script(c: char) -> bool {
 
 /// Token ids whose text contains a foreign script: banned while the user
 /// writes in Latin/Cyrillic so the model cannot drift into Chinese/Korean.
+/// Tokens that start or end a tool call, including a bare JSON object
+/// (`{"`): masked when the model must answer in words. Without this a model
+/// that is denied `<tool_call>` writes the call as text instead.
+pub fn call_tokens(tok: &Tokenizer) -> alloc::vec::Vec<u32> {
+    let mut v = alloc::vec::Vec::new();
+    for id in 0..tok.vocab_size() as u32 {
+        if let Ok(s) = core::str::from_utf8(tok.piece(id)) {
+            if s.contains("<tool_call>") || s.contains("</tool_call>") || s.contains("<tool_response>") || s.trim_start().starts_with("{\"") || s.trim_start().starts_with("{\n") {
+                v.push(id);
+            }
+        }
+    }
+    v
+}
+
 pub fn foreign_tokens(tok: &Tokenizer) -> alloc::vec::Vec<u32> {
     let mut v = alloc::vec::Vec::new();
     for id in 0..tok.vocab_size() as u32 {

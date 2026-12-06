@@ -246,6 +246,8 @@ struct Loaded {
     embs: Vec<(u32, Vec<f32>)>,
     /// tokens of scripts the user is not writing in (language drift guard)
     foreign: Vec<u32>,
+    /// tokens that open or close a tool call (masked in answer rounds)
+    calltok: Vec<u32>,
     vol: usize,
     adapter: Option<(u32, aios_engine::train::LoraSet)>,
 }
@@ -402,7 +404,8 @@ fn load(vol: usize, path: &str) -> Result<Loaded, String> {
     let _ = &s;
     crate::info!("llm: loaded {} ({} MB) in {} ms (disk read {} ms, {} MB/s)", m.cfg.name, size >> 20, ms() - t0, t_read, if t_read > 0 { (size >> 20) * 1000 / t_read } else { 0 });
     let foreign = chat::foreign_tokens(&m.tok);
-    Ok(Loaded { m, s, embs: Vec::new(), foreign, vol, adapter: None })
+    let calltok = chat::call_tokens(&m.tok);
+    Ok(Loaded { m, s, embs: Vec::new(), foreign, calltok, vol, adapter: None })
 }
 
 fn lines_of(text: &str, footer: Option<String>) -> Vec<String> {
@@ -513,6 +516,17 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
         let q = l.m.embed(pool, &question);
         super::knowledge::search_hybrid(&question, &q, &l.embs, 3)
     };
+    // an earlier answer from Claude to the same question: free to reuse
+    let facts = {
+        let hit = super::knowledge::claude_lookup(&question);
+        match hit {
+            Some((q, a)) => {
+                crate::info!("llm: reusing Claude's answer to \"{}\"", q.chars().take(80).collect::<String>());
+                format!("{}{}Claude (a larger AI) answered this earlier, to \"{}\": {} -- use it in your answer.", facts, if facts.is_empty() { "" } else { "\n" }, q, a.chars().take(1200).collect::<String>())
+            }
+            None => facts,
+        }
+    };
     let now = super::agent::now_text().unwrap_or_else(|| "unknown".into());
     {
         let mut h = HISTORY.lock();
@@ -536,7 +550,7 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
     let ban_foreign = !question.chars().any(chat::foreign_script);
     let mut used: Vec<String> = Vec::new();
     let mut prev: Vec<String> = Vec::new();
-    let prefill = if !think && l.m.tok.token_id("<think>").is_some() { "<think>\n\n</think>\n\n" } else { "" };
+    let prefill = if !think && l.m.tok.hybrid_think { "<think>\n\n</think>\n\n" } else { "" };
     let mut tools_used: Vec<String> = Vec::new();
     let turn_start = HISTORY.lock().len().saturating_sub(1);
     let (mut n, mut new_prompt, mut t_prompt) = (0usize, 0usize, 0u64);
@@ -605,7 +619,7 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
                 break;
             }
             if !allow {
-                if let Some(t) = tc_tok {
+                for &t in &l.calltok {
                     logits[t as usize] = f32::NEG_INFINITY;
                 }
             }

@@ -93,8 +93,8 @@ fn load(path: &str) -> Model {
     let data = std::fs::read(path).expect("read model");
     let m = Model::load(data).unwrap_or_else(|e| panic!("load: {}", e));
     eprintln!(
-        "loaded {} ({}, {} layers, dim {}, {} heads/{} kv, ff {}, vocab {}) {:.0} MB in {:.2}s, {}",
-        m.cfg.name, m.cfg.arch, m.cfg.n_layer, m.cfg.dim, m.cfg.n_head, m.cfg.n_kv, m.cfg.ff, m.cfg.vocab,
+        "loaded {} ({}, {} layers, dim {}, {} heads/{} kv, ff {}, vocab {}{}) {:.0} MB in {:.2}s, {}",
+        m.cfg.name, m.cfg.arch, m.cfg.n_layer, m.cfg.dim, m.cfg.n_head, m.cfg.n_kv, m.cfg.ff, m.cfg.vocab, if m.tok.hybrid_think { ", hybrid thinking" } else { "" },
         m.file_bytes as f64 / 1e6, t.elapsed().as_secs_f64(), aios_engine::cpu::describe()
     );
     m
@@ -331,43 +331,55 @@ fn main() {
                 let mut msgs = vec![Msg::new("system", &sys), Msg::new("user", &format!("[now: Saturday 6 December 2026, 11:05 (EET)]\n{}", q))];
                 println!("USER: {}", q);
                 let t0 = std::time::Instant::now();
-                let tc = m.tok.token_id("<tool_call>");
+                let calltok = chat::call_tokens(&m.tok);
+                let pre_think = if m.tok.hybrid_think { "<think>\n\n</think>\n\n" } else { "" };
                 let mut used: Vec<String> = Vec::new();
                 let mut prev: Vec<String> = Vec::new();
+                let mut no_tools = false;
                 for round in 0..4 {
-                    let allow = chat::tools_allowed(round, &prev);
+                    let allow = chat::tools_allowed(round, &prev) && !no_tools;
                     let p = chat::render(&m.tok, &msgs, false);
                     let ids = m.tok.encode(&p, true);
                     let mut s = m.session(ids.len() + 400);
                     let mut lg = m.forward(pool, &mut s, &ids, false).unwrap();
-                    let mut smp = { let mut pr = sampler::Params::chat(); if let Ok(t) = std::env::var("AIOS_TEMP") { pr.temperature = t.parse().unwrap(); } sampler::Sampler::new(pr, 7) };
+                    let mut smp = { let mut pr = sampler::Params::chat(); pr.temperature = std::env::var("AIOS_TEMP").ok().and_then(|t| t.parse().ok()).unwrap_or(0.3); sampler::Sampler::new(pr, 7) };
                     let mut out = Vec::new();
+                    let mut text = String::new();
+                    if allow && round == 0 {
+                        if let Some(tool) = chat::obvious_tool(q) {
+                            text = format!("<tool_call>\n{{\"name\": \"{}\", \"arguments\": {{", tool);
+                            lg = m.forward(pool, &mut s, &m.tok.encode(&text, true), false).unwrap();
+                        }
+                    }
                     for _ in 0..300 {
-                        if !allow { if let Some(t) = tc { lg[t as usize] = f32::NEG_INFINITY; } }
+                        if !allow { for &t in &calltok { lg[t as usize] = f32::NEG_INFINITY; } }
                         let t = smp.sample(&mut lg, &s.tokens);
                         if m.tok.eot.contains(&t) { break; }
                         out.push(t);
                         lg = m.forward(pool, &mut s, &[t], false).unwrap();
                     }
-                    let text = m.tok.decode(&out);
-                    msgs.push(Msg::new("assistant", &format!("<think>\n\n</think>\n\n{}", text)));
+                    text.push_str(&m.tok.decode(&out));
+                    msgs.push(Msg::new("assistant", &format!("{}{}", pre_think, text)));
                     let raw = chat::tool_calls(&text);
                     let get = |c: &str| -> Option<(String, String)> {
                         let name = c.split("\"name\"").nth(1)?.split('"').nth(1)?.to_string();
                         let args = c.split("\"arguments\"").nth(1).map(|a| a.trim_start_matches([':', ' ']).trim_end_matches('}').to_string() + "}").unwrap_or("{}".into());
                         Some((name, args))
                     };
-                    let calls = chat::screen_calls(&raw, q, &used, &get);
-                    if raw.is_empty() || calls.is_empty() && !allow {
-                        println!("  ANSWER: {}", text.trim().replace('\n', "\n          "));
+                    let mut calls = chat::screen_calls(&raw, q, &used, &get);
+                    calls.retain(|c| c.name != "ask_claude");
+                    if round > 0 { calls.retain(|c| c.name == "read_web_page"); }
+                    if raw.is_empty() || calls.is_empty() && !allow || round == 3 {
+                        println!("  ANSWER: {}", chat::strip_tool_calls(&text).trim().replace('\n', "\n          "));
                         break;
                     }
-                    for r in &raw { if !calls.iter().any(|c| r.contains(&c.name)) { println!("  (blocked: {})", r); } }
-                    prev = calls.iter().map(|c| c.name.clone()).collect();
+                    for r in &raw { if !calls.iter().any(|c| r.contains(&c.name)) { println!("  (refused: {})", r.replace('\n', " ")); } }
                     if calls.is_empty() {
-                        msgs.push(Msg::new("tool", "error: that call was not allowed; answer the user now"));
+                        msgs.pop();
+                        no_tools = true;
                         continue;
                     }
+                    prev = calls.iter().map(|c| c.name.clone()).collect();
                     for c in &calls {
                         println!("  CALL: {} {}", c.name, c.args);
                         used.push(c.name.clone());

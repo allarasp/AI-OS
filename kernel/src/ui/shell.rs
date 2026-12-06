@@ -30,6 +30,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("connect", "link Claude: opens a pairing page for your phone, or connect <api-key>"),
     ("ls", "ls [path]: list a folder (volumes: 'ls 1:/path')"),
     ("cat", "cat <path>: show a text file"),
+    ("rm", "rm <path>: delete a file"),
     ("mkdir", "mkdir <path>: create a folder"),
     ("write", "write <path> <text>: create or replace a text file"),
     ("disks", "SATA disks and the AI-OS boot files on them"),
@@ -201,6 +202,16 @@ pub fn run(line: &str) -> Outcome {
                     Outcome::Entries(vec![e(Kind::System, &path, lines)])
                 }
                 Err(er) => Outcome::Entries(vec![e(Kind::Error, "cat", vec![er])]),
+            }
+        }
+        "rm" | "del" => {
+            let (vol, path) = crate::fs::parse_path(rest);
+            match crate::fs::delete(vol, &path) {
+                Ok(()) => {
+                    crate::ui::desk::request(crate::ui::desk::DeskReq::FilesChanged);
+                    Outcome::Entries(vec![e(Kind::Good, "rm", vec![format!("deleted {}", path)])])
+                }
+                Err(er) => Outcome::Entries(vec![e(Kind::Error, "rm", vec![er])]),
             }
         }
         "mkdir" => {
