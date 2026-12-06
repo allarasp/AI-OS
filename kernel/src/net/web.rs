@@ -189,12 +189,22 @@ pub async fn get(url: &Url) -> Result<Page, String> {
 /// response's Set-Cookie headers are stored. A POST answered with a
 /// 301/302/303 redirect continues as a GET, as browsers do.
 pub async fn fetch(url: &Url, post: Option<String>) -> Result<Page, String> {
+    fetch_with(url, post, "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5").await
+}
+
+/// GET an image. Asks for formats the browser decodes (no WebP/AVIF), so
+/// CDNs that negotiate send JPEG or PNG.
+pub async fn fetch_image(url: &Url) -> Result<Page, String> {
+    fetch_with(url, None, "image/jpeg,image/png,image/gif;q=0.9,*/*;q=0.1").await
+}
+
+async fn fetch_with(url: &Url, post: Option<String>, accept: &str) -> Result<Page, String> {
     let mut url = url.clone();
     let mut post = post;
     for _ in 0..8 {
         let cookie = super::cookies::header_for(&url);
         let origin = format!("{}://{}", if url.https { "https" } else { "http" }, url.host);
-        let mut hdrs: Vec<(&str, &str)> = alloc::vec![("Accept", "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5"), ("Accept-Encoding", "gzip, deflate"), ("Accept-Language", "et,en;q=0.8")];
+        let mut hdrs: Vec<(&str, &str)> = alloc::vec![("Accept", accept), ("Accept-Encoding", "gzip, deflate"), ("Accept-Language", "et,en;q=0.8")];
         if let Some(c) = &cookie {
             hdrs.push(("Cookie", c));
         }

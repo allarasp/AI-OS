@@ -40,6 +40,9 @@ def visit(addr, wait=15):
 visit.n = 0
 visit("example.com")
 visit("en.wikipedia.org/wiki/Tallinn")
+t0 = time.time()
+while time.time() - t0 < 60 and "images done" not in vm.log():
+    time.sleep(1)
 visit("rust programming language")
 print("shot:", vm.shot("01-last"))
 # a real login over POST with a session cookie (pure HTML site)
@@ -71,6 +74,13 @@ if "duckduckgo" not in log:
 for name in ("cookies", "password vault"):
     if f"browser: {name} self-test ok" not in log:
         problems.append(f"{name} self-test did not pass")
+for name in ("image",):
+    if f"browser: {name} self-test ok" not in log:
+        problems.append(f"{name} self-test did not pass")
+shown = [int(n) for n in re.findall(r"images done: (\d+) shown", log)]
+print("images shown per page:", shown)
+if not shown or max(shown) < 10:
+    problems.append("Wikipedia's images did not load")
 if "herokuapp.com/secure HTTP 200" not in log:
     problems.append("login form (POST + cookie) did not reach the secure page")
 print("problems:", problems)

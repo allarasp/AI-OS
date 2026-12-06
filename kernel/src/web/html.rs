@@ -18,8 +18,9 @@ pub enum BlockKind {
     /// a text field of a form (index into Doc::forms[form].inputs)
     Field { form: usize, input: usize },
     Button { form: usize, label: String },
-    /// an image: alt text and resolved-later source
-    Image { alt: String, src: String },
+    /// an image: alt text, source (relative to the page), the link it
+    /// sits in, and the size the page declares (0 = unknown)
+    Image { alt: String, src: String, link: Option<u32>, w: u16, h: u16 },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -548,11 +549,14 @@ impl Builder {
             }
             "img" => {
                 let alt = t.attr("alt").unwrap_or_default();
-                let src = t.attr("src").unwrap_or_default();
-                if !alt.trim().is_empty() && self.link.is_none() {
+                let dim = |k: &str| t.attr(k).and_then(|v| v.trim_end_matches("px").trim().parse::<u32>().ok()).unwrap_or(0);
+                let (w, h) = (dim("width"), dim("height"));
+                let src = pick_src(t);
+                let tiny = (w > 0 && w <= 2) || (h > 0 && h <= 2);
+                if let Some(src) = src.filter(|_| !tiny) {
                     self.flush();
-                    self.doc.blocks.push(Block { kind: BlockKind::Image { alt: String::from(alt.trim()), src }, indent: self.lists.len() as u8, spans: Vec::new(), main: self.main > 0 });
-                } else if !alt.trim().is_empty() {
+                    self.doc.blocks.push(Block { kind: BlockKind::Image { alt: String::from(alt.trim()), src, link: self.link, w: w.min(9999) as u16, h: h.min(9999) as u16 }, indent: self.lists.len() as u8, spans: Vec::new(), main: self.main > 0 });
+                } else if !alt.trim().is_empty() && !tiny {
                     self.text(&alloc::format!("[{}]", alt.trim()));
                 }
             }
@@ -625,6 +629,46 @@ impl Builder {
             }
         }
     }
+}
+
+/// The image address to load: srcset (the candidate closest to 800 px
+/// wide, skipping WebP and SVG), lazy-loading attributes, then src.
+fn pick_src(t: &Tag) -> Option<String> {
+    let usable = |u: &str| {
+        let l = u.to_ascii_lowercase();
+        let path = l.split('?').next().unwrap_or("");
+        !u.is_empty() && !l.starts_with("data:") && !path.ends_with(".svg") && !path.ends_with(".webp")
+    };
+    for set in ["data-srcset", "srcset"] {
+        if let Some(ss) = t.attr(set) {
+            let mut best: Option<(u32, String)> = None;
+            for cand in ss.split(',') {
+                let mut it = cand.split_whitespace();
+                let Some(u) = it.next() else { continue };
+                if !usable(u) {
+                    continue;
+                }
+                let d = it.next().unwrap_or("1x");
+                let width = if let Some(w) = d.strip_suffix('w') { w.parse().unwrap_or(800) } else { d.trim_end_matches('x').parse::<f32>().map(|x| (x * 400.0) as u32).unwrap_or(400) };
+                let score = width.abs_diff(800);
+                if best.as_ref().map(|b| score < b.0).unwrap_or(true) {
+                    best = Some((score, String::from(u)));
+                }
+            }
+            if let Some((_, u)) = best {
+                return Some(u);
+            }
+        }
+    }
+    for a in ["data-src", "data-lazy-src", "data-original", "src"] {
+        if let Some(u) = t.attr(a) {
+            let u = String::from(u.trim());
+            if usable(&u) {
+                return Some(u);
+            }
+        }
+    }
+    None
 }
 
 /// Parse a page.

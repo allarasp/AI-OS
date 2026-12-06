@@ -36,9 +36,26 @@ struct Line {
     runs: Vec<(String, Color, bool, Option<u32>, bool)>,
     field: Option<(usize, usize)>,
     button: Option<usize>,
+    /// an image (url key into Browser::imgs) drawn w x h, and its link
+    image: Option<(String, i32, Option<u32>)>,
 }
 
 type Slot = Arc<IrqLock<Option<Result<web::Page, String>>>>;
+
+/// Images of the current page: decoded (scaled to at most IMG_MAX wide),
+/// failed, or still loading; plus finished downloads waiting to be taken.
+const IMG_MAX: usize = 860;
+const IMG_PAGE_LIMIT: usize = 80;
+const IMG_PARALLEL: usize = 4;
+
+enum Img {
+    Queued,
+    Loading,
+    Ready(crate::web::image::Rgba, Option<(i32, Arc<Canvas>)>),
+    Failed,
+}
+
+type ImgDone = Arc<IrqLock<Vec<(u64, String, Result<crate::web::image::Rgba, String>)>>>;
 
 /// What to do once the password vault is unlocked.
 #[derive(Clone, Copy, PartialEq)]
@@ -73,12 +90,18 @@ pub struct Browser {
     field: Option<(usize, usize)>,
     hits: Vec<(i32, i32, i32, i32, u32)>,
     view_h: i32,
+    view_w: i32,
     /// login sent with the last POST, offered to the vault after it loads
     pending_login: Option<Login>,
     offer: Option<Login>,
     prompt: Option<Prompt>,
     /// the internal page shown (about:...), when `url` is None
     internal: String,
+    imgs: alloc::collections::BTreeMap<String, Img>,
+    img_order: Vec<String>,
+    img_done: ImgDone,
+    /// page generation: downloads of a previous page are ignored
+    gen: u64,
 }
 
 impl Browser {
@@ -99,13 +122,18 @@ impl Browser {
             field: None,
             hits: Vec::new(),
             view_h: 400,
+            view_w: 0,
             pending_login: None,
             offer: None,
             prompt: None,
             internal: String::new(),
+            imgs: alloc::collections::BTreeMap::new(),
+            img_order: Vec::new(),
+            img_done: Arc::new(IrqLock::new(Vec::new())),
+            gen: 0,
         };
         b.home();
-        for (name, r) in [("cookies", crate::net::cookies::selftest()), ("password vault", store::selftest())] {
+        for (name, r) in [("cookies", crate::net::cookies::selftest()), ("password vault", store::selftest()), ("image", crate::web::image::selftest())] {
             match r {
                 Ok(()) => crate::info!("browser: {} self-test ok", name),
                 Err(e) => crate::warn!("browser: {} self-test FAILED: {}", name, e),
@@ -205,6 +233,7 @@ impl Browser {
     }
 
     fn poll(&mut self) {
+        self.poll_images();
         let Some((slot, url, t0)) = &self.loading else { return };
         let Some(r) = slot.lock().take() else { return };
         let (url, ms) = (url.clone(), crate::time::uptime_ms() - *t0);
@@ -235,6 +264,7 @@ impl Browser {
                 self.scroll = 0;
                 self.laid_w = 0;
                 self.field = None;
+                self.start_images();
                 if let Some(l) = self.pending_login.take() {
                     if p.status < 400 {
                         let known = store::logins_for(&l.host).map(|v| v.contains(&l)).unwrap_or(false);
@@ -332,7 +362,7 @@ impl Browser {
         if !self.doc.title.is_empty() && self.url.is_some() {
             let size = Size::S24;
             for chunk in wrap(&self.doc.title, ((col_w - 40) / size.width()).max(10) as usize) {
-                lines.push(Line { y, h: 32, x: left, size, bg: None, runs: alloc::vec![(chunk, TEXT, true, None, false)], field: None, button: None });
+                lines.push(Line { y, h: 32, x: left, size, bg: None, runs: alloc::vec![(chunk, TEXT, true, None, false)], field: None, button: None, image: None });
                 y += 32;
             }
             y += 10;
@@ -351,24 +381,49 @@ impl Browser {
             let cols = (((col_w - 40 - indent) / size.width()).max(10)) as usize;
             match &b.kind {
                 BlockKind::Rule => {
-                    lines.push(Line { y: y + 6, h: 1, x: left, size, bg: Some(BORDER), runs: Vec::new(), field: None, button: None });
+                    lines.push(Line { y: y + 6, h: 1, x: left, size, bg: Some(BORDER), runs: Vec::new(), field: None, button: None, image: None });
                     y += 14;
                     continue;
                 }
-                BlockKind::Image { alt, .. } => {
-                    lines.push(Line { y, h: lh, x: x0, size, bg: None, runs: alloc::vec![(format!("▣ {}", alt), FAINT, false, None, false)], field: None, button: None });
-                    y += lh + gap_after;
+                BlockKind::Image { alt, src, link, w: aw, h: ah } => {
+                    let avail = (col_w - 40 - indent).max(40);
+                    let key = self.base().and_then(|b| b.join(src)).map(|u| u.to_string()).unwrap_or_default();
+                    match self.imgs.get(&key) {
+                        Some(Img::Ready(img, _)) => {
+                            let w = (img.w as i32).min(avail);
+                            let h = ((img.h as i64 * w as i64 / img.w.max(1) as i64) as i32).clamp(1, 1200);
+                            lines.push(Line { y, h, x: x0, size, bg: None, runs: Vec::new(), field: None, button: None, image: Some((key, w, *link)) });
+                            y += h + 10;
+                        }
+                        Some(Img::Failed) | None if alt.is_empty() => {}
+                        Some(Img::Failed) | None => {
+                            lines.push(Line { y, h: lh, x: x0, size, bg: None, runs: alloc::vec![(format!("▣ {}", alt), FAINT, false, *link, false)], field: None, button: None, image: None });
+                            y += lh + gap_after;
+                        }
+                        Some(_) => {
+                            // loading: reserve the declared size, or one line
+                            let (w, h) = if *aw > 0 && *ah > 0 {
+                                let w = (*aw as i32).min(avail);
+                                (w, (*ah as i64 * w as i64 / *aw as i64) as i32)
+                            } else {
+                                (avail.min(240), lh)
+                            };
+                            lines.push(Line { y, h: h.max(lh), x: x0, size, bg: Some(PANEL), runs: alloc::vec![(if alt.is_empty() { String::from("loading image") } else { alt.clone() }, FAINT, false, *link, false)], field: None, button: None, image: None });
+                            let _ = w;
+                            y += h.max(lh) + 10;
+                        }
+                    }
                     continue;
                 }
                 BlockKind::Field { form, input } => {
                     let inp = &self.doc.forms[*form].inputs[*input];
                     let t = if inp.value.is_empty() { inp.label.clone() } else { shown(inp) };
-                    lines.push(Line { y, h: 28, x: x0, size, bg: None, runs: alloc::vec![(t, if inp.value.is_empty() { FAINT } else { TEXT }, false, None, false)], field: Some((*form, *input)), button: None });
+                    lines.push(Line { y, h: 28, x: x0, size, bg: None, runs: alloc::vec![(t, if inp.value.is_empty() { FAINT } else { TEXT }, false, None, false)], field: Some((*form, *input)), button: None, image: None });
                     y += 34;
                     continue;
                 }
                 BlockKind::Button { form, label } => {
-                    lines.push(Line { y, h: 28, x: x0, size, bg: None, runs: alloc::vec![(label.clone(), TEXT, true, None, false)], field: None, button: Some(*form) });
+                    lines.push(Line { y, h: 28, x: x0, size, bg: None, runs: alloc::vec![(label.clone(), TEXT, true, None, false)], field: None, button: Some(*form), image: None });
                     y += 36;
                     continue;
                 }
@@ -393,7 +448,7 @@ impl Browser {
                     _ => None,
                 };
                 let x = if matches!(b.kind, BlockKind::Item { .. }) && !*first { x0 + 2 * size.width() } else { x0 };
-                lines.push(Line { y: *y, h: lh, x, size, bg, runs, field: None, button: None });
+                lines.push(Line { y: *y, h: lh, x, size, bg, runs, field: None, button: None, image: None });
                 *y += lh;
                 *first = false;
                 let _ = bi;
@@ -499,6 +554,7 @@ impl Surface for Browser {
         let (w, h) = (cv.w, cv.h);
         cv.reset_clip();
         cv.clear(BG);
+        self.view_w = w;
         if self.laid_w != w {
             self.layout(w);
         }
@@ -529,6 +585,20 @@ impl Surface for Browser {
                     cv.fill(ex, y + 6, 2, 16, ACCENT);
                 }
                 self.hits.push((l.x, y, 420, l.h, 0x8000_0000 | (f as u32) << 16 | i as u32));
+                continue;
+            }
+            if let Some((key, iw, link)) = &l.image {
+                if let Some(Img::Ready(rgba, cache)) = self.imgs.get_mut(key) {
+                    if cache.as_ref().map(|c| c.0 != *iw).unwrap_or(true) {
+                        *cache = Some((*iw, Arc::new(crate::web::image::to_canvas(rgba, *iw as usize, 1200, BG))));
+                    }
+                    if let Some((_, c)) = cache {
+                        cv.blit(c, l.x, y);
+                    }
+                }
+                if let Some(lk) = link {
+                    self.hits.push((l.x, y, *iw, l.h, *lk));
+                }
                 continue;
             }
             if let Some(f) = l.button {
@@ -825,6 +895,104 @@ fn ago(t: u64) -> String {
 }
 
 impl Browser {
+    /// Queue the page's images (first IMG_PAGE_LIMIT, each once).
+    fn start_images(&mut self) {
+        self.gen += 1;
+        self.imgs.clear();
+        self.img_order.clear();
+        let Some(base) = self.base() else { return };
+        for b in &self.doc.blocks {
+            if let BlockKind::Image { src, .. } = &b.kind {
+                if let Some(u) = base.join(src) {
+                    let k = u.to_string();
+                    if !self.imgs.contains_key(&k) && self.img_order.len() < IMG_PAGE_LIMIT {
+                        self.imgs.insert(k.clone(), Img::Queued);
+                        self.img_order.push(k);
+                    }
+                }
+            }
+        }
+        self.pump_images();
+    }
+
+    fn pump_images(&mut self) {
+        let mut busy = self.imgs.values().filter(|i| matches!(i, Img::Loading)).count();
+        for k in self.img_order.iter() {
+            if busy >= IMG_PARALLEL {
+                break;
+            }
+            let Some(slot) = self.imgs.get_mut(k) else { continue };
+            if !matches!(slot, Img::Queued) {
+                continue;
+            }
+            *slot = Img::Loading;
+            busy += 1;
+            let (done, gen, key) = (self.img_done.clone(), self.gen, k.clone());
+            crate::sys::task::spawn("image", async move {
+                let r = match Url::parse(&key) {
+                    Some(u) => match web::fetch_image(&u).await {
+                        Ok(p) if p.status >= 400 => Err(format!("HTTP {}", p.status)),
+                        Ok(p) if p.body.len() > 12 << 20 => Err(String::from("larger than 12 MB")),
+                        Ok(p) => crate::web::image::decode(&p.body).map(|img| crate::web::image::shrink(img, IMG_MAX)),
+                        Err(e) => Err(e),
+                    },
+                    None => Err(String::from("bad address")),
+                };
+                done.lock().push((gen, key, r));
+                crate::ui::desk::request(crate::ui::desk::DeskReq::Redraw);
+            });
+        }
+    }
+
+    fn poll_images(&mut self) {
+        let done: Vec<_> = core::mem::take(&mut *self.img_done.lock());
+        if done.is_empty() {
+            return;
+        }
+        for (gen, key, r) in done {
+            if gen != self.gen {
+                continue;
+            }
+            let ok = r.is_ok();
+            match r {
+                Ok(img) => {
+                    self.imgs.insert(key, Img::Ready(img, None));
+                }
+                Err(e) => {
+                    crate::info!("browser: image {}: {}", key, e);
+                    self.imgs.insert(key, Img::Failed);
+                }
+            }
+            let _ = ok;
+        }
+        // keep the text the reader is looking at in place while images
+        // above it change height: remember the first visible block
+        let anchor = self.lines.iter().find(|l| l.y + l.h > self.scroll).map(|l| l.y);
+        let before = self.scroll;
+        self.laid_w = 0;
+        if self.view_w > 0 {
+            let old: Vec<i32> = self.lines.iter().map(|l| l.y).collect();
+            self.layout(self.view_w);
+            if let (Some(a), true) = (anchor, before > 0) {
+                if let Some(i) = old.iter().position(|&y| y == a) {
+                    if let Some(l) = self.lines.get(i) {
+                        self.scroll = before + (l.y - a);
+                    }
+                }
+            }
+        }
+        let ready = self.imgs.values().filter(|i| matches!(i, Img::Ready(..))).count();
+        let pending = self.imgs.values().filter(|i| matches!(i, Img::Queued | Img::Loading)).count();
+        if pending > 0 {
+            self.status = format!("loading images: {} of {}", ready, ready + pending);
+        } else if self.status.starts_with("loading images") {
+            let failed = self.imgs.values().filter(|i| matches!(i, Img::Failed)).count();
+            crate::info!("browser: images done: {} shown, {} failed", ready, failed);
+            self.status = format!("{} images", ready);
+        }
+        self.pump_images();
+    }
+
     fn has_password_field(&self) -> bool {
         self.doc.forms.iter().any(|f| f.inputs.iter().any(|i| i.secret))
     }
