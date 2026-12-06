@@ -243,6 +243,11 @@ pub fn run(line: &str) -> Outcome {
                 "learning" | "learning center" | "learn" => Some(AppId::Learning),
                 _ => None,
             };
+            // "open it", "open the file you made": language, not an address
+            let addressy = rest.contains("://") || (rest.contains('.') && !rest.contains(' ')) || rest.is_empty();
+            if app.is_none() && !addressy && crate::ai::local::status().model.is_some() {
+                return llm(line);
+            }
             match app {
                 Some(a) => request(DeskReq::OpenApp(a)),
                 None => request(DeskReq::OpenUrl(String::from(rest))),

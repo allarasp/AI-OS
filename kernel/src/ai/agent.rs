@@ -18,10 +18,11 @@ pub const TOOLS: &str = r#"{"type":"function","function":{"name":"web_search","d
 {"type":"function","function":{"name":"read_web_page","description":"Read the text of a web page.","parameters":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}}}
 {"type":"function","function":{"name":"get_weather","description":"Current weather and a 3-day forecast for a place.","parameters":{"type":"object","properties":{"place":{"type":"string","description":"city name, e.g. Tallinn"}},"required":["place"]}}}
 {"type":"function","function":{"name":"system_info","description":"Live facts about this computer: date and time, CPU, memory, temperature, power, disks, network, AI state.","parameters":{"type":"object","properties":{}}}}
-{"type":"function","function":{"name":"open_app","description":"Open an app on the user's desktop.","parameters":{"type":"object","properties":{"app":{"type":"string","enum":["notes","sheets","paint","files","calculator","monitor","browser","learning"]}},"required":["app"]}}}
+{"type":"function","function":{"name":"open_app","description":"Open an app on the user's desktop, or open a file (give its path) in the matching app.","parameters":{"type":"object","properties":{"app":{"type":"string","enum":["notes","sheets","paint","files","calculator","monitor","browser","learning"]},"path":{"type":"string","description":"optional file to open"}},"required":["app"]}}}
 {"type":"function","function":{"name":"list_files","description":"List a folder on the disk ('/' is the root).","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}
 {"type":"function","function":{"name":"read_file","description":"Read a text file from the disk.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}
 {"type":"function","function":{"name":"write_file","description":"Create or replace a text file (the old version is kept in /aios/history).","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}}
+{"type":"function","function":{"name":"make_note","description":"Save a note for the user (shopping list, reminder, idea) and show it in the Notes app. Put the whole note text in text.","parameters":{"type":"object","properties":{"text":{"type":"string"},"name":{"type":"string","description":"optional short file name"}},"required":["text"]}}}
 {"type":"function","function":{"name":"remember","description":"Save a lasting fact the user told you about themselves, their preferences or this computer, or a correction of something you got wrong. Write it as one complete sentence.","parameters":{"type":"object","properties":{"fact":{"type":"string"}},"required":["fact"]}}}
 {"type":"function","function":{"name":"calculate","description":"Evaluate an arithmetic expression exactly, e.g. 17*23 or (1200-350)/12 or 2^10. Use it for every calculation.","parameters":{"type":"object","properties":{"expression":{"type":"string"}},"required":["expression"]}}}
 {"type":"function","function":{"name":"ask_claude","description":"Only when the user asks for Claude by name, or for a long document or a substantial program: hand the task to Claude, a much larger AI. Claude answers on screen.","parameters":{"type":"object","properties":{"question":{"type":"string"}},"required":["question"]}}}"#;
@@ -37,6 +38,7 @@ pub fn activity(name: &str) -> &'static str {
         "list_files" | "read_file" => "reading files",
         "write_file" => "writing a file",
         "remember" => "remembering",
+        "make_note" => "saving a note",
         "ask_claude" => "asking Claude",
         "calculate" => "calculating",
         _ => "using a tool",
@@ -115,7 +117,7 @@ pub fn poll() {
         }
         "read_web_page" => {
             let u = s("url");
-            crate::sys::task::spawn("llm-page", async move { reply(c.id, read_page(&u, 6000).await) });
+            crate::sys::task::spawn("llm-page", async move { reply(c.id, format!("Page text (answer the user's question from it with the concrete details, e.g. ingredients and steps):\n{}", read_page(&u, 3000).await)) });
         }
         "get_weather" => {
             let p = s("place");
@@ -135,7 +137,7 @@ pub fn poll() {
                 crate::ui::desk::request(crate::ui::desk::DeskReq::OpenApp(crate::ui::desk::AppId::Learning));
                 "learning is open".into()
             } else {
-                let n = json::parse(&format!("{{\"app\":{},\"path\":\"\"}}", crate::sys::model::esc(&app))).unwrap();
+                let n = json::parse(&format!("{{\"app\":{},\"path\":{}}}", crate::sys::model::esc(&app), crate::sys::model::esc(&s("path")))).unwrap();
                 super::claude::run_tool("open_app", &n).0
             };
             reply(c.id, out)
@@ -160,6 +162,31 @@ pub fn poll() {
                 post(e);
             }
             reply(c.id, if err { format!("error: {}", out) } else { out })
+        }
+        "make_note" => {
+            let text = args.get("text").and_then(|n| n.str()).unwrap_or("").trim().to_string();
+            if text.is_empty() {
+                reply(c.id, "error: the note text is empty; put the note in text".into());
+                return;
+            }
+            let base: String = {
+                let n = s("name");
+                let src = if n.is_empty() { text.clone() } else { n };
+                let w: String = src.split_whitespace().take(4).collect::<Vec<_>>().join("_");
+                w.chars().filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-').take(40).collect()
+            };
+            let base = if base.is_empty() { "note".to_string() } else { base.trim_end_matches(".txt").to_string() };
+            let path = format!("/notes/{}.txt", base);
+            let vol = 0;
+            match crate::fs::write_versioned(vol, &path, format!("{}\n", text).as_bytes(), true) {
+                Ok(_) => {
+                    crate::ui::desk::request(crate::ui::desk::DeskReq::FilesChanged);
+                    crate::ui::desk::request(crate::ui::desk::DeskReq::OpenEditor { vol, path: Some(path.clone()), text: format!("{}\n", text) });
+                    post(Entry::new(Kind::Ai, "the local AI saved a note", vec![path.clone(), text.chars().take(120).collect()]));
+                    reply(c.id, format!("saved {} and opened it in Notes", path))
+                }
+                Err(e) => reply(c.id, format!("error: {}", e)),
+            }
         }
         "remember" => {
             let f = s("fact");

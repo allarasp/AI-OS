@@ -419,15 +419,16 @@ fn lines_of(text: &str, footer: Option<String>) -> Vec<String> {
 
 /// The chat system prompt: who it is, where it runs, how to use the tools.
 /// Constant for a boot, so the KV cache of the prefix is reused.
-fn chat_system() -> String {
+fn chat_system(model: &str) -> String {
     let m = crate::hw::machine();
     let gb = (crate::mm::regions::PHYS.lock().total_bytes + (1 << 29)) >> 30;
     let base = format!(
-        "You are the built-in assistant of AI-OS, an operating system written from scratch in Rust that runs directly on this computer ({}, {}, {} GB RAM); there is no Linux or Windows underneath. You run locally on this computer's own CPU, privately. \
+        "You are {}, an open-weight language model, working as the built-in assistant of AI-OS, an operating system written from scratch in Rust that runs directly on this computer ({}, {}, {} GB RAM); there is no Linux or Windows underneath. You run locally on this computer's own CPU, privately, and you are not the operating system itself. \
 Use your tools: open apps when the user asks, use system_info for facts about this computer, and use web_search, read_web_page or get_weather for anything current (weather, news, prices, recent events) or anything you are unsure of. \
 Never make up current information or details about this computer: if it did not come from a tool, the conversation or the memory facts, say that you don't know. \
 When the user tells you a lasting fact about themselves or this computer, or corrects you, call remember. For very hard tasks you may call ask_claude. \
 Each user message starts with the current time and possibly memory facts in [brackets]. Reply in the user's language, concisely, in plain text.",
+        model,
         m.product(),
         m.cpu.brand.trim(),
         gb
@@ -446,7 +447,7 @@ fn warm(pool: &CorePool, l: &mut Loaded) {
         s.detail = "reading its instructions".into();
     });
     let t0 = ms();
-    let text = format!("<|im_start|>system\n{}<|im_end|>\n", chat_system());
+    let text = format!("<|im_start|>system\n{}<|im_end|>\n", chat_system(&l.m.cfg.name));
     let ids = l.m.tok.encode(&text, true);
     l.s.reset();
     let ad = l.adapter.as_ref().map(|a| &a.1 as &dyn aios_engine::qwen3::Adapter);
@@ -520,7 +521,7 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
         }
     }
     super::agent::log_chat(format!("{}\tuser\t{}", now, question.replace('\n', " ")));
-    let system = chat_system();
+    let system = chat_system(&l.m.cfg.name);
     let ad = l.adapter.as_ref().map(|a| &a.1 as &dyn aios_engine::qwen3::Adapter);
     let params = if think {
         Params::thinking()
@@ -542,8 +543,9 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
     let t_start = ms();
     let mut stopped = "";
     let mut answer = String::new();
+    let mut no_tools = false;
     for round in 0..4 {
-        let allow = chat::tools_allowed(round, &prev);
+        let allow = chat::tools_allowed(round, &prev) && !no_tools;
         // render; drop the oldest turns if the conversation outgrew the context
         let ids = loop {
             let mut full = vec![Msg::new("system", &system)];
@@ -647,7 +649,24 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
             let args = j.get("arguments").map(|a| a.raw(c).to_string()).unwrap_or_else(|| "{}".into());
             Some((name, args))
         };
-        let calls = chat::screen_calls(&raw, &question, &used, &get);
+        let mut calls = chat::screen_calls(&raw, &question, &used, &get);
+        if !super::ready() {
+            calls.retain(|c| c.name != "ask_claude");
+        }
+        // a web address given to open_app means "read this page" (and show it)
+        for c in calls.iter_mut() {
+            if c.name == "open_app" && (c.args.contains("\"http") || c.args.contains("www.")) {
+                if let Some(u) = crate::sys::json::parse(&c.args).ok().and_then(|j| j.get("path").and_then(|v| v.str()).map(String::from)) {
+                    crate::ui::desk::request(crate::ui::desk::DeskReq::OpenUrl(u.clone()));
+                    c.name = "read_web_page".into();
+                    c.args = format!("{{\"url\":{}}}", crate::sys::model::esc(&u));
+                }
+            }
+        }
+        // after a search, the only follow-up is reading one of the results
+        if round > 0 {
+            calls.retain(|c| c.name == "read_web_page");
+        }
         let shown = visible(match text.find("</think>") {
             Some(i) => &text[i + 8..],
             None => &text,
@@ -658,11 +677,16 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
         if raw.is_empty() || (calls.is_empty() && !allow) || round == 3 || !stopped.is_empty() {
             break;
         }
-        prev = calls.iter().map(|c| c.name.clone()).collect();
         if calls.is_empty() {
-            HISTORY.lock().push(Msg::new("tool", "error: that tool call is not allowed here; answer the user now"));
+            // a call we refuse: discard it and let the model answer without
+            // tools (an error message would only make it talk about tools)
+            crate::info!("llm: refused tool call {}", raw.first().map(|r| r.chars().take(160).collect::<String>()).unwrap_or_default());
+            HISTORY.lock().pop();
+            prev = vec!["(refused)".into()];
+            no_tools = true;
             continue;
         }
+        prev = calls.iter().map(|c| c.name.clone()).collect();
         let mut handed = false;
         for c in calls {
             set(|s| s.detail = super::agent::activity(&c.name).into());
@@ -689,14 +713,32 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
             break;
         }
     }
-    // keep only the question and the final answer: old tool output confuses
-    // a small model in later turns (and fills the context)
+    // keep this turn's tool calls but only the start of each result: the
+    // model needs to know what it did (paths, links) in later turns, but
+    // long tool output confuses a small model and fills the context
     {
         let mut h = HISTORY.lock();
         if h.len() > turn_start + 1 {
-            h.truncate(turn_start + 1);
-            h.push(Msg::new("assistant", &format!("{}{}", prefill, if answer.is_empty() { "(no answer)" } else { &answer })));
+            for m in h[turn_start + 1..].iter_mut() {
+                if m.role == "tool" && m.content.len() > 900 {
+                    let mut cut = 900;
+                    while !m.content.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    m.content.truncate(cut);
+                    m.content.push_str("\n[...]");
+                }
+            }
+            let last_is_answer = h.last().map(|m| m.role == "assistant" && !m.content.contains("<tool_call>")).unwrap_or(false);
+            if !last_is_answer {
+                h.push(Msg::new("assistant", &format!("{}{}", prefill, if answer.is_empty() { "(no answer)" } else { &answer })));
+            }
         }
+    }
+    // a small model sometimes says it did something it did not do
+    let claims = ["has been saved", "have saved", "i saved", "is saved", "has been created", "is open", "has been opened", "i opened", "salvestatud", "avatud"];
+    if tools_used.is_empty() && claims.iter().any(|c| answer.to_lowercase().contains(c)) {
+        answer.push_str("\n\n(Note from AI-OS: no tool was used, so nothing was actually saved or opened.)");
     }
     let total = (ms() - t_start).max(1);
     let t_gen = total.saturating_sub(t_prompt).max(1);

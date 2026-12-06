@@ -178,7 +178,7 @@ pub fn screen_calls(raw: &[&str], user: &str, used: &[String], get: &dyn Fn(&str
             continue;
         }
         let mut args = args;
-        if name == "write_file" && !["file", "save", "fail", "salvest", "kirjuta faili", "store it", "write it to"].iter().any(|k| user.to_lowercase().contains(k)) {
+        if name == "write_file" && !["file", "save", "fail", "salvest", "kirjuta faili", "store it", "write it to", "note", "märkme"].iter().any(|k| user.to_lowercase().contains(k)) {
             continue;
         }
         if name == "remember" {
@@ -218,12 +218,24 @@ pub fn obvious_tool(q: &str) -> Option<&'static str> {
     if has(&["my name is", "i live in", "i am from", "i like ", "i prefer", "call me ", "mu nimi on", "minu nimi on", "ma elan", "mulle meeldib", "ma eelistan"]) {
         return Some("remember");
     }
+    if has(&["make a note", "write a note", "take a note", "note:", "add a note", "shopping list", "tee märge", "märkus", "märkmesse", "ostunimekiri"]) {
+        return Some("make_note");
+    }
+    if has(&["save it to", "save to ", "save this", "create a file", "make a file", "make file", "write a file", "tee fail", "salvesta", "kirjuta faili"]) {
+        return Some("write_file");
+    }
+    if has(&["open ", "ava "]) && has(&[" file", " it", "fail", "seda"]) {
+        return Some("open_app");
+    }
     if has(&["weather", "forecast", "temperature outside", "ilm ", "ilma", "ilmateade", "ilmaennustus", "sajab", "kraadi väljas"]) {
         return Some("get_weather");
     }
     const APPS: &[&str] = &["paint", "notes", "sheets", "files", "calculator", "monitor", "browser", "learning", "kalkulaator", "märkmed"];
     if has(&["open ", "start ", "launch ", "ava ", "käivita"]) && has(APPS) {
         return Some("open_app");
+    }
+    if has(&["how to make", "how do i make", "recipe for", "kuidas teha"]) && !has(&["number", "first", "that ", "this ", "esimene", "seda"]) {
+        return Some("web_search");
     }
     if has(&["news", "latest", "price of", "current price", "stock price", "exchange rate", "who is the", "who won", "who is president", "score of", "uudis", "hind", "kes on ", "kes võitis", "president", "prime minister", "peaminister"]) {
         return Some("web_search");
