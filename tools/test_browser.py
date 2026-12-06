@@ -45,10 +45,18 @@ visit("en.wikipedia.org/wiki/Tallinn")
 t0 = time.time()
 while time.time() - t0 < 60 and "images done" not in vm.log():
     time.sleep(1)
+visit("news.ycombinator.com")
+time.sleep(3)
+print("shot:", vm.shot("00-styled"))
 visit("rust programming language")
 print("shot:", vm.shot("01-last"))
 # a real login over POST with a session cookie (pure HTML site)
+n_layouts = vm.log().count("browser: layout ")
 visit("the-internet.herokuapp.com/login")
+t0 = time.time()
+while time.time() - t0 < 20 and vm.log().count("browser: layout ") <= n_layouts:
+    time.sleep(0.5)
+time.sleep(0.5)
 vm.hmp("sendkey tab")
 vm.type("tomsmith")
 vm.hmp("sendkey tab")
@@ -76,13 +84,20 @@ if "duckduckgo" not in log:
 for name in ("cookies", "password vault"):
     if f"browser: {name} self-test ok" not in log:
         problems.append(f"{name} self-test did not pass")
-for name in ("image",):
+for name in ("image", "dom", "css", "style", "font", "layout"):
     if f"browser: {name} self-test ok" not in log:
         problems.append(f"{name} self-test did not pass")
 shown = [int(n) for n in re.findall(r"images done: (\d+) shown", log)]
 print("images shown per page:", shown)
 if not shown or max(shown) < 10:
     problems.append("Wikipedia's images did not load")
+# the styled view: pages laid out from their own CSS
+layouts = [(int(i), int(k)) for i, k in re.findall(r"browser: layout (\d+) items, (\d+) links", log)]
+print("styled layouts (items, links):", layouts)
+if not any(i > 3000 and k > 1000 for i, k in layouts):
+    problems.append("Wikipedia was not laid out in the styled view")
+if not any(k > 100 and i > 300 for i, k in layouts if i < 3000):
+    problems.append("Hacker News was not laid out in the styled view")
 if "herokuapp.com/secure HTTP 200" not in log:
     problems.append("login form (POST + cookie) did not reach the secure page")
 print("problems:", problems)

@@ -192,6 +192,11 @@ pub async fn fetch(url: &Url, post: Option<String>) -> Result<Page, String> {
     fetch_with(url, post, "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5").await
 }
 
+/// GET with a custom Accept header (stylesheets, scripts).
+pub async fn fetch_with_accept(url: &Url, accept: &str) -> Result<Page, String> {
+    fetch_with(url, None, accept).await
+}
+
 /// GET an image. Asks for formats the browser decodes (no WebP/AVIF), so
 /// CDNs that negotiate send JPEG or PNG.
 pub async fn fetch_image(url: &Url) -> Result<Page, String> {

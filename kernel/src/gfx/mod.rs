@@ -1,6 +1,8 @@
 //! Software compositor: draw into a RAM back buffer, push dirty spans to the
 //! write-combining framebuffer.
 
+pub mod font;
+
 use alloc::vec;
 use alloc::vec::Vec;
 use noto_sans_mono_bitmap::{get_raster, get_raster_width, FontWeight, RasterHeight};

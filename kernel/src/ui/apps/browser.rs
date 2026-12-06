@@ -51,11 +51,33 @@ const IMG_PARALLEL: usize = 4;
 enum Img {
     Queued,
     Loading,
-    Ready(crate::web::image::Rgba, Option<(i32, Arc<Canvas>)>),
+    /// decoded (shrunk) image, a scaled copy for drawing, natural size
+    Ready(crate::web::image::Rgba, Option<(i32, i32, Arc<Canvas>)>, (u32, u32)),
     Failed,
 }
 
-type ImgDone = Arc<IrqLock<Vec<(u64, String, Result<crate::web::image::Rgba, String>)>>>;
+type ImgDone = Arc<IrqLock<Vec<(u64, String, Result<(crate::web::image::Rgba, (u32, u32)), String>)>>>;
+type CssDone = Arc<IrqLock<Vec<(u64, usize, Option<String>)>>>;
+
+/// The styled view of the current page: DOM, its stylesheets (document
+/// order; None while a <link> is downloading), computed styles and layout.
+struct Styled {
+    dom: crate::web::dom::Dom,
+    sheets: Vec<Option<String>>,
+    waiting: usize,
+    since: u64,
+    styles: Option<crate::web::layout::Styles>,
+    page: Option<crate::web::layout::Page>,
+    values: alloc::collections::BTreeMap<usize, String>,
+    focus: Option<usize>,
+    laid_w: i32,
+    relayout: bool,
+    autofilled: bool,
+    ms_style: u64,
+    ms_layout: u64,
+    /// no <!DOCTYPE>: quirks mode
+    quirks: bool,
+}
 
 /// What to do once the password vault is unlocked.
 #[derive(Clone, Copy, PartialEq)]
@@ -102,6 +124,12 @@ pub struct Browser {
     img_done: ImgDone,
     /// page generation: downloads of a previous page are ignored
     gen: u64,
+    styled: Option<Styled>,
+    css_done: CssDone,
+    /// reader view (F9) instead of the page's own styling
+    reader: bool,
+    /// visible links of the styled view in screen coordinates
+    shits: Vec<(i32, i32, i32, i32, String)>,
 }
 
 impl Browser {
@@ -131,9 +159,13 @@ impl Browser {
             img_order: Vec::new(),
             img_done: Arc::new(IrqLock::new(Vec::new())),
             gen: 0,
+            styled: None,
+            css_done: Arc::new(IrqLock::new(Vec::new())),
+            reader: crate::sys::config::get("browser_view").map(|v| v == "reader").unwrap_or(false),
+            shits: Vec::new(),
         };
         b.home();
-        for (name, r) in [("cookies", crate::net::cookies::selftest()), ("password vault", store::selftest()), ("image", crate::web::image::selftest())] {
+        for (name, r) in [("cookies", crate::net::cookies::selftest()), ("password vault", store::selftest()), ("image", crate::web::image::selftest()), ("dom", crate::web::dom::selftest()), ("css", crate::web::css::selftest()), ("style", crate::web::style::selftest()), ("font", crate::gfx::font::selftest()), ("layout", crate::web::layout::selftest())] {
             match r {
                 Ok(()) => crate::info!("browser: {} self-test ok", name),
                 Err(e) => crate::warn!("browser: {} self-test FAILED: {}", name, e),
@@ -168,6 +200,7 @@ impl Browser {
         }
         page = page.replacen("Ctrl+K: ask Claude about this page</li>", "Ctrl+K: ask Claude about this page</li><li>Ctrl+D: bookmark · Ctrl+H: history · Ctrl+S: save the password just used · Ctrl+P: fill a saved password · Tab: next field</li>", 1);
         self.doc = html::parse(&page);
+        self.styled = None;
         self.internal = HOME.into();
         self.url = None;
         self.address = HOME.chars().collect();
@@ -234,6 +267,7 @@ impl Browser {
 
     fn poll(&mut self) {
         self.poll_images();
+        self.poll_css();
         let Some((slot, url, t0)) = &self.loading else { return };
         let Some(r) = slot.lock().take() else { return };
         let (url, ms) = (url.clone(), crate::time::uptime_ms() - *t0);
@@ -242,7 +276,9 @@ impl Browser {
             Ok(p) => {
                 let ct = p.content_type.to_ascii_lowercase();
                 let text = String::from_utf8_lossy(&p.body).into_owned();
+                self.styled = None;
                 self.doc = if ct.contains("html") || ct.is_empty() || ct.contains("xml") {
+                    self.start_styled(&text, &p.url);
                     html::parse(&text)
                 } else if ct.starts_with("text/") || ct.contains("json") {
                     html::parse(&format!("<pre>{}</pre>", text.replace('&', "&amp;").replace('<', "&lt;")))
@@ -265,6 +301,9 @@ impl Browser {
                 self.laid_w = 0;
                 self.field = None;
                 self.start_images();
+                if self.styled.is_some() {
+                    self.status = format!("{} · F9: reader view", self.status);
+                }
                 if let Some(l) = self.pending_login.take() {
                     if p.status < 400 {
                         let known = store::logins_for(&l.host).map(|v| v.contains(&l)).unwrap_or(false);
@@ -389,7 +428,7 @@ impl Browser {
                     let avail = (col_w - 40 - indent).max(40);
                     let key = self.base().and_then(|b| b.join(src)).map(|u| u.to_string()).unwrap_or_default();
                     match self.imgs.get(&key) {
-                        Some(Img::Ready(img, _)) => {
+                        Some(Img::Ready(img, _, _)) => {
                             let w = (img.w as i32).min(avail);
                             let h = ((img.h as i64 * w as i64 / img.w.max(1) as i64) as i32).clamp(1, 1200);
                             lines.push(Line { y, h, x: x0, size, bg: None, runs: Vec::new(), field: None, button: None, image: Some((key, w, *link)) });
@@ -555,15 +594,20 @@ impl Surface for Browser {
         cv.reset_clip();
         cv.clear(BG);
         self.view_w = w;
-        if self.laid_w != w {
+        self.view_h = h - BAR - STATUS;
+        let styled = !self.reader && self.styled_ready();
+        if !styled && self.laid_w != w {
             self.layout(w);
         }
-        self.view_h = h - BAR - STATUS;
+        if styled {
+            self.render_styled(cv, w);
+        }
         self.scroll = self.scroll.clamp(0, (self.height - self.view_h).max(0));
         // page
         self.hits.clear();
         cv.set_clip(0, BAR, w, self.view_h);
-        for (li, l) in self.lines.iter().enumerate() {
+        let lines: &[Line] = if styled { &[] } else { &self.lines };
+        for (li, l) in lines.iter().enumerate() {
             let y = BAR + l.y - self.scroll;
             if y + l.h < BAR || y > BAR + self.view_h {
                 continue;
@@ -588,11 +632,11 @@ impl Surface for Browser {
                 continue;
             }
             if let Some((key, iw, link)) = &l.image {
-                if let Some(Img::Ready(rgba, cache)) = self.imgs.get_mut(key) {
+                if let Some(Img::Ready(rgba, cache, _)) = self.imgs.get_mut(key) {
                     if cache.as_ref().map(|c| c.0 != *iw).unwrap_or(true) {
-                        *cache = Some((*iw, Arc::new(crate::web::image::to_canvas(rgba, *iw as usize, 1200, BG))));
+                        *cache = Some((*iw, 0, Arc::new(crate::web::image::to_canvas(rgba, *iw as usize, 1200, BG))));
                     }
-                    if let Some((_, c)) = cache {
+                    if let Some((_, _, c)) = cache {
                         cv.blit(c, l.x, y);
                     }
                 }
@@ -676,6 +720,16 @@ impl Surface for Browser {
     fn key(&mut self, ev: KeyEvent) -> Option<Outcome> {
         if self.prompt.is_some() {
             self.prompt_key(ev);
+            return None;
+        }
+        if ev.key == Key::F(9) {
+            self.reader = !self.reader;
+            crate::sys::config::apply("browser_view", if self.reader { "reader" } else { "styled" });
+            self.laid_w = 0;
+            self.status = String::from(if self.reader { "reader view (F9: the page's own look)" } else { "the page's own look (F9: reader view)" });
+            return None;
+        }
+        if !self.editing && self.styled_key(&ev) {
             return None;
         }
         if ev.ctrl {
@@ -813,6 +867,10 @@ impl Surface for Browser {
         if b != 1 {
             return None;
         }
+        if !self.reader && self.styled_ready() {
+            self.styled_click(x, y);
+            return None;
+        }
         let hit = self.hits.iter().find(|(hx, hy, hw, hh, _)| x >= *hx && x < hx + hw && y >= *hy && y < hy + hh).map(|h| h.4);
         match hit {
             Some(v) if v & 0x8000_0000 != 0 => self.field = Some((((v >> 16) & 0x7fff) as usize, (v & 0xffff) as usize)),
@@ -871,6 +929,40 @@ impl Surface for Browser {
     }
 }
 
+fn is_in(d: &crate::web::dom::Dom, mut n: usize, anc: usize) -> bool {
+    while let Some(p) = d.parent(n) {
+        if p == anc {
+            return true;
+        }
+        n = p;
+    }
+    false
+}
+
+/// Fill with alpha blending (rounded corners when opaque).
+fn fill_rgba(cv: &mut Canvas, x: i32, y: i32, w: i32, h: i32, c: u32, radius: i32) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let a = c >> 24;
+    if a == 0 {
+        return;
+    }
+    if a == 0xff {
+        if radius > 0 {
+            cv.round_rect(x, y, w, h, radius.min(w / 2).min(h / 2), c & 0xff_ffff);
+        } else {
+            cv.fill(x, y, w, h, c & 0xff_ffff);
+        }
+        return;
+    }
+    for yy in y..y + h {
+        for xx in x..x + w {
+            cv.blend_px(xx, yy, c & 0xff_ffff, a);
+        }
+    }
+}
+
 fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;")
 }
@@ -894,7 +986,481 @@ fn ago(t: u64) -> String {
     }
 }
 
+const CSS_WAIT_MS: u64 = 6000;
+
 impl Browser {
+    // ------------------------------------------------------ styled view
+
+    /// Parse the page into a DOM and fetch its stylesheets.
+    fn start_styled(&mut self, text: &str, url: &Url) {
+        use crate::web::dom::Kind;
+        let t0 = crate::time::uptime_ms();
+        let quirks = !text.trim_start().get(..9).map(|h| h.eq_ignore_ascii_case("<!doctype")).unwrap_or(false);
+        let dom = crate::web::dom::parse(text);
+        let base = dom.find_tag("base").and_then(|b| dom.elem(b).and_then(|e| e.attr("href")).and_then(|h| url.join(h))).unwrap_or_else(|| url.clone());
+        let media = crate::web::css::Media { width: self.view_w.max(800) as f32, height: self.view_h.max(600) as f32 };
+        let mut sheets = Vec::new();
+        let mut waiting = 0;
+        for n in dom.elements() {
+            let Some(e) = dom.elem(n) else { continue };
+            let media_ok = e.attr("media").map(|m| crate::web::css::media_matches(m, media)).unwrap_or(true);
+            if e.tag == "style" && media_ok {
+                let css: String = dom.nodes[n].children.iter().filter_map(|&c| if let Kind::Text(t) = &dom.nodes[c].kind { Some(t.as_str()) } else { None }).collect();
+                sheets.push(Some(css));
+            } else if e.tag == "link" && media_ok && e.attr("rel").map(|r| r.to_ascii_lowercase().split_whitespace().any(|w| w == "stylesheet")).unwrap_or(false) && !e.attr("rel").unwrap_or("").contains("alternate") {
+                let Some(u) = e.attr("href").and_then(|h| base.join(h)) else { continue };
+                let idx = sheets.len();
+                sheets.push(None);
+                waiting += 1;
+                let (done, gen) = (self.css_done.clone(), self.gen + 1);
+                crate::sys::task::spawn("css", async move {
+                    let r = web::fetch_with_accept(&u, "text/css,*/*;q=0.1").await.ok().filter(|p| p.status < 400).map(|p| String::from_utf8_lossy(&p.body).into_owned());
+                    // one level of @import
+                    let r = match r {
+                        Some(css) if css.contains("@import") => {
+                            let mut sh = crate::web::css::Sheet::default();
+                            sh.add(&css, crate::web::css::Media { width: 1280.0, height: 800.0 });
+                            let mut pre = String::new();
+                            for imp in sh.imports.iter().take(8) {
+                                if let Some(iu) = u.join(imp) {
+                                    if let Ok(p) = web::fetch_with_accept(&iu, "text/css,*/*;q=0.1").await {
+                                        pre.push_str(&String::from_utf8_lossy(&p.body));
+                                        pre.push('\n');
+                                    }
+                                }
+                            }
+                            Some(pre + &css)
+                        }
+                        r => r,
+                    };
+                    done.lock().push((gen, idx, r));
+                    crate::ui::desk::request(crate::ui::desk::DeskReq::Redraw);
+                });
+            }
+        }
+        crate::info!("browser: dom {} nodes, {} stylesheets ({} to fetch), {} ms", dom.nodes.len(), sheets.len(), waiting, crate::time::uptime_ms() - t0);
+        self.styled = Some(Styled { dom, sheets, waiting, since: crate::time::uptime_ms(), styles: None, page: None, values: alloc::collections::BTreeMap::new(), focus: None, laid_w: 0, relayout: true, autofilled: false, ms_style: 0, ms_layout: 0, quirks });
+    }
+
+    fn poll_css(&mut self) {
+        let done: Vec<_> = core::mem::take(&mut *self.css_done.lock());
+        let gen = self.gen;
+        let Some(st) = self.styled.as_mut() else { return };
+        for (g, idx, css) in done {
+            if g != gen {
+                continue;
+            }
+            if let Some(slot) = st.sheets.get_mut(idx) {
+                if slot.is_none() {
+                    *slot = Some(css.unwrap_or_default());
+                    st.waiting = st.waiting.saturating_sub(1);
+                }
+            }
+        }
+        if st.styles.is_none() && (st.waiting == 0 || crate::time::uptime_ms() - st.since > CSS_WAIT_MS) {
+            let t0 = crate::time::uptime_ms();
+            let media = crate::web::css::Media { width: self.view_w.max(320) as f32, height: self.view_h.max(200) as f32 };
+            let mut sheet = crate::web::css::Sheet::default();
+            sheet.add(crate::web::style::UA_CSS, media);
+            if st.quirks {
+                sheet.add(crate::web::style::QUIRKS_CSS, media);
+            }
+            for css in st.sheets.iter().flatten() {
+                sheet.add(css, media);
+            }
+            let styles = crate::web::layout::compute_styles(&sheet, &st.dom, media);
+            st.ms_style = crate::time::uptime_ms() - t0;
+            crate::info!("browser: styles: {} rules, {} ms", sheet.rules.len(), st.ms_style);
+            st.styles = Some(styles);
+            st.relayout = true;
+        }
+    }
+
+    fn styled_ready(&self) -> bool {
+        self.styled.as_ref().map(|s| s.styles.is_some()).unwrap_or(false)
+    }
+
+    /// Lay out (if needed) and draw the styled page into the content area.
+    fn render_styled(&mut self, cv: &mut Canvas, w: i32) {
+        use crate::web::layout::Item;
+        let base = self.base();
+        let need = self.styled.as_ref().map(|s| s.relayout || s.laid_w != w).unwrap_or(false);
+        if need {
+            let t0 = crate::time::uptime_ms();
+            let imgs = &self.imgs;
+            let size = |src: &str| -> Option<(u32, u32)> {
+                let u = base.as_ref()?.join(src)?.to_string();
+                match imgs.get(&u) {
+                    Some(Img::Ready(_, _, nat)) => Some(*nat),
+                    _ => None,
+                }
+            };
+            let st = self.styled.as_mut().unwrap();
+            let page = crate::web::layout::layout(&st.dom, st.styles.as_ref().unwrap(), (w - 10) as f32, self.view_h as f32, &size, &st.values, st.focus);
+            st.ms_layout = crate::time::uptime_ms() - t0;
+            if st.page.is_none() {
+                crate::info!("browser: layout {} items, {} links, height {} px, {} ms", page.frag.items.len(), page.frag.links.len(), page.height, st.ms_layout);
+            }
+            st.page = Some(page);
+            st.laid_w = w;
+            st.relayout = false;
+            // images the layout refers to
+            let srcs: Vec<String> = st.page.as_ref().unwrap().frag.items.iter().filter_map(|i| if let Item::Image { src, .. } = i { Some(src.clone()) } else { None }).collect();
+            let need_fill = !st.autofilled;
+            st.autofilled = true;
+            self.queue_images(srcs);
+            if need_fill {
+                self.autofill_dom();
+            }
+        }
+        let Some(st) = self.styled.as_ref() else { return };
+        let Some(page) = st.page.as_ref() else { return };
+        self.height = page.height;
+        self.scroll = self.scroll.clamp(0, (self.height - self.view_h).max(0));
+        let top = BAR - self.scroll;
+        let (vy0, vy1) = (BAR, BAR + self.view_h);
+        cv.set_clip(0, BAR, w, self.view_h);
+        cv.fill(0, BAR, w, self.view_h, page.bg & 0xff_ffff);
+        let mut clips: Vec<(i32, i32, i32, i32)> = alloc::vec![(0, vy0, w, vy1)];
+        let set = |cv: &mut Canvas, c: (i32, i32, i32, i32)| cv.set_clip(c.0, c.1, (c.2 - c.0).max(0), (c.3 - c.1).max(0));
+        self.shits.clear();
+        for l in page.frag.links.iter() {
+            let y = l.1 + top;
+            if y + l.3 >= vy0 && y <= vy1 {
+                self.shits.push((l.0, y, l.2, l.3, l.4.clone()));
+            }
+        }
+        for it in page.frag.items.iter() {
+            match it {
+                Item::ClipPush { x, y, w: cw, h } => {
+                    let cur = *clips.last().unwrap();
+                    let c = (cur.0.max(*x), cur.1.max(y + top), cur.2.min(x + cw), cur.3.min(y + top + h));
+                    clips.push(c);
+                    set(cv, c);
+                    continue;
+                }
+                Item::ClipPop => {
+                    if clips.len() > 1 {
+                        clips.pop();
+                    }
+                    set(cv, *clips.last().unwrap());
+                    continue;
+                }
+                _ => {}
+            }
+            let clip = *clips.last().unwrap();
+            if clip.2 <= clip.0 || clip.3 <= clip.1 {
+                continue;
+            }
+            match it {
+                Item::Rect { x, y, w: rw, h, color, radius } => {
+                    let y = y + top;
+                    if y > vy1 || y + h < vy0 || color >> 24 == 0 {
+                        continue;
+                    }
+                    fill_rgba(cv, *x, y, *rw, *h, *color, *radius);
+                }
+                Item::Border { x, y, w: bw_, h, bw, colors, radius } => {
+                    let y = y + top;
+                    if y > vy1 || y + h < vy0 {
+                        continue;
+                    }
+                    if *radius > 0 && bw.iter().all(|&b| b == bw[0]) && colors.iter().all(|&c| c == colors[0]) && colors[0] >> 24 == 0xff && bw[0] > 0 {
+                        // ring: outer rounded rect minus inner (approximate with edges)
+                    }
+                    fill_rgba(cv, *x, y, *bw_, bw[0], colors[0], 0);
+                    fill_rgba(cv, x + bw_ - bw[1], y, bw[1], *h, colors[1], 0);
+                    fill_rgba(cv, *x, y + h - bw[2], *bw_, bw[2], colors[2], 0);
+                    fill_rgba(cv, *x, y, bw[3], *h, colors[3], 0);
+                }
+                Item::Text { x, y, text, color, face, px, underline, strike } => {
+                    let y = y + top;
+                    if y > vy1 || y + (*px as i32) * 2 < vy0 || color >> 24 == 0 {
+                        continue;
+                    }
+                    let c = color & 0xff_ffff;
+                    let end = crate::gfx::font::draw(cv, *x, y, text, c, *face, *px);
+                    if *underline || *strike {
+                        let (a, _, _) = crate::gfx::font::metrics(*face, *px);
+                        let ly = if *underline { y + a + 2 } else { y + a * 2 / 3 };
+                        cv.fill(*x, ly, end - x, 1.max(*px as i32 / 14), c);
+                    }
+                }
+                Item::Image { x, y, w: iw, h, src } => {
+                    let y = y + top;
+                    if y > vy1 || y + h < vy0 || *iw <= 0 || *h <= 0 {
+                        continue;
+                    }
+                    let key = base.as_ref().and_then(|b| b.join(src)).map(|u| u.to_string()).unwrap_or_default();
+                    if let Some(Img::Ready(rgba, cache, _)) = self.imgs.get_mut(&key) {
+                        if cache.as_ref().map(|c| c.0 != *iw || c.1 != *h).unwrap_or(true) {
+                            *cache = Some((*iw, *h, Arc::new(crate::web::image::to_canvas_exact(rgba, *iw as usize, *h as usize, page.bg & 0xff_ffff))));
+                        }
+                        if let Some((_, _, c)) = cache {
+                            cv.blit(c, *x, y);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        cv.reset_clip();
+    }
+
+    fn queue_images(&mut self, srcs: Vec<String>) {
+        let Some(base) = self.base() else { return };
+        for src in srcs {
+            if self.img_order.len() >= IMG_PAGE_LIMIT * 2 {
+                break;
+            }
+            if let Some(u) = base.join(&src) {
+                let k = u.to_string();
+                if !self.imgs.contains_key(&k) {
+                    self.imgs.insert(k.clone(), Img::Queued);
+                    self.img_order.push(k);
+                }
+            }
+        }
+        self.pump_images();
+    }
+
+    /// Click in the styled view (client coordinates). True when handled.
+    fn styled_click(&mut self, x: i32, y: i32) -> bool {
+        let Some(st) = self.styled.as_ref() else { return false };
+        let Some(page) = st.page.as_ref() else { return false };
+        let py = y - BAR + self.scroll;
+        // form controls first
+        if let Some(f) = page.frag.fields.iter().rev().find(|f| x >= f.x && x < f.x + f.w && py >= f.y && py < f.y + f.h) {
+            let n = f.node;
+            let (tag, ty) = {
+                let e = st.dom.elem(n).unwrap();
+                (e.tag.clone(), e.attr("type").unwrap_or("text").to_ascii_lowercase())
+            };
+            let st = self.styled.as_mut().unwrap();
+            match (tag.as_str(), ty.as_str()) {
+                ("input", "checkbox") => {
+                    let on = st.values.get(&n).map(|v| v == "on").unwrap_or(st.dom.elem(n).and_then(|e| e.attr("checked")).is_some());
+                    st.values.insert(n, String::from(if on { "off" } else { "on" }));
+                }
+                ("input", "radio") => {
+                    let name = st.dom.elem(n).and_then(|e| e.attr("name")).unwrap_or("").to_string();
+                    for o in st.dom.elements() {
+                        if st.dom.elem(o).map(|e| e.tag == "input" && e.attr("type") == Some("radio") && e.attr("name") == Some(name.as_str())).unwrap_or(false) {
+                            st.values.insert(o, String::from("off"));
+                        }
+                    }
+                    st.values.insert(n, String::from("on"));
+                }
+                ("input", "submit") | ("input", "image") | ("button", _) if ty != "button" && ty != "reset" => {
+                    st.focus = None;
+                    self.submit_dom(n, Some(n));
+                    return true;
+                }
+                ("select", _) => {
+                    // cycle to the next option
+                    let opts: Vec<usize> = st.dom.elements().into_iter().filter(|&o| st.dom.tag(o) == "option" && is_in(&st.dom, o, n)).collect();
+                    let cur = st.values.get(&n).cloned();
+                    let val = |o: usize| st.dom.elem(o).and_then(|e| e.attr("value").map(String::from)).unwrap_or_else(|| crate::web::dom::collapse(&st.dom.text_content(o)));
+                    let pos = cur.as_ref().and_then(|c| opts.iter().position(|&o| val(o) == *c)).or_else(|| opts.iter().position(|&o| st.dom.elem(o).and_then(|e| e.attr("selected")).is_some())).unwrap_or(0);
+                    if let Some(&o) = opts.get((pos + 1) % opts.len().max(1)) {
+                        let v = val(o);
+                        st.values.insert(n, v);
+                    }
+                }
+                _ => st.focus = Some(n),
+            }
+            st.relayout = true;
+            return true;
+        }
+        if let Some(st) = self.styled.as_mut() {
+            if st.focus.take().is_some() {
+                st.relayout = true;
+            }
+        }
+        let hit = self.shits.iter().rev().find(|l| x >= l.0 && x < l.0 + l.2 && y >= l.1 && y < l.1 + l.3).map(|l| l.4.clone());
+        if let Some(href) = hit {
+            self.follow_href(&href);
+            return true;
+        }
+        false
+    }
+
+    fn follow_href(&mut self, href: &str) {
+        if href.starts_with('#') || href.starts_with("javascript:") {
+            return;
+        }
+        if href.starts_with("about:") {
+            self.navigate(href);
+            return;
+        }
+        match self.base().and_then(|b| b.join(href)).or_else(|| Url::parse(href)) {
+            Some(u) => self.go(u, true),
+            None => self.status = format!("cannot open {}", href),
+        }
+    }
+
+    /// Typing into the focused control of the styled view. True when handled.
+    fn styled_key(&mut self, ev: &KeyEvent) -> bool {
+        if self.reader || !self.styled_ready() {
+            return false;
+        }
+        let Some(st) = self.styled.as_mut() else { return false };
+        if st.focus.is_none() && ev.key == Key::Tab {
+            // Tab from the page: the first text field (a login form's first)
+            let fields: Vec<usize> = st.page.as_ref().map(|p| p.frag.fields.iter().map(|f| f.node).collect()).unwrap_or_default();
+            let texty = |n: usize| st.dom.elem(n).map(|e| e.tag == "textarea" || (e.tag == "input" && matches!(e.attr("type").unwrap_or("text").to_ascii_lowercase().as_str(), "text" | "email" | "search" | "tel" | "url" | "password" | "number"))).unwrap_or(false);
+            let has_pw = |n: usize| st.dom.elem(n).map(|e| e.attr("type").map(|t| t.eq_ignore_ascii_case("password")).unwrap_or(false)).unwrap_or(false);
+            let first_pw = fields.iter().position(|&f| has_pw(f));
+            let pick = match first_pw {
+                Some(p) => fields[..p].iter().rev().find(|&&f| texty(f)).or(Some(&fields[p])).copied(),
+                None => fields.iter().find(|&&f| texty(f)).copied(),
+            };
+            if let Some(f) = pick {
+                st.focus = Some(f);
+                st.relayout = true;
+                return true;
+            }
+            return false;
+        }
+        let Some(n) = st.focus else { return false };
+        let default = st.dom.elem(n).and_then(|e| e.attr("value")).unwrap_or("").to_string();
+        match ev.key {
+            Key::Char(c) if !ev.ctrl => st.values.entry(n).or_insert(default).push(c),
+            Key::Backspace => {
+                st.values.entry(n).or_insert(default).pop();
+            }
+            Key::Enter if st.dom.tag(n) != "textarea" => {
+                st.focus = None;
+                self.submit_dom(n, None);
+                return true;
+            }
+            Key::Enter => st.values.entry(n).or_insert(default).push('\n'),
+            Key::Tab => {
+                let fields: Vec<usize> = st.page.as_ref().map(|p| p.frag.fields.iter().map(|f| f.node).collect()).unwrap_or_default();
+                let i = fields.iter().position(|&f| f == n).map(|i| (i + 1) % fields.len()).unwrap_or(0);
+                st.focus = fields.get(i).copied();
+            }
+            Key::Esc => st.focus = None,
+            _ => return false,
+        }
+        st.relayout = true;
+        true
+    }
+
+    /// Submit the form that contains `n` (optionally via a submit button).
+    fn submit_dom(&mut self, n: usize, button: Option<usize>) {
+        let Some(st) = self.styled.as_ref() else { return };
+        let d = &st.dom;
+        let mut f = n;
+        loop {
+            if d.tag(f) == "form" {
+                break;
+            }
+            match d.parent(f) {
+                Some(p) => f = p,
+                None => {
+                    self.status = String::from("this field is not part of a form");
+                    return;
+                }
+            }
+        }
+        let form = d.elem(f).unwrap();
+        let post = form.attr("method").map(|m| m.eq_ignore_ascii_case("post")).unwrap_or(false);
+        let action = form.attr("action").unwrap_or("").to_string();
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        let mut login: Option<Login> = None;
+        let mut last_text = String::new();
+        for c in d.elements().into_iter().filter(|&c| is_in(d, c, f)) {
+            let e = d.elem(c).unwrap();
+            let Some(name) = e.attr("name").map(String::from) else { continue };
+            if e.attr("disabled").is_some() {
+                continue;
+            }
+            let ty = e.attr("type").unwrap_or("text").to_ascii_lowercase();
+            let val = st.values.get(&c).cloned();
+            match e.tag.as_str() {
+                "input" => match ty.as_str() {
+                    "submit" | "image" | "button" | "reset" => {
+                        if button == Some(c) {
+                            pairs.push((name, e.attr("value").unwrap_or("").to_string()));
+                        }
+                    }
+                    "checkbox" | "radio" => {
+                        let on = val.map(|v| v == "on").unwrap_or(e.attr("checked").is_some());
+                        if on {
+                            pairs.push((name, e.attr("value").unwrap_or("on").to_string()));
+                        }
+                    }
+                    "file" => {}
+                    _ => {
+                        let v = val.unwrap_or_else(|| e.attr("value").unwrap_or("").to_string());
+                        if ty == "password" && !v.is_empty() {
+                            login = Some(Login { host: String::new(), user: last_text.clone(), pass: v.clone() });
+                        } else if ty != "hidden" && !v.is_empty() {
+                            last_text = v.clone();
+                        }
+                        pairs.push((name, v));
+                    }
+                },
+                "button" => {
+                    if button == Some(c) {
+                        pairs.push((name, e.attr("value").unwrap_or("").to_string()));
+                    }
+                }
+                "textarea" => pairs.push((name, val.unwrap_or_else(|| d.text_content(c)))),
+                "select" => {
+                    let opts: Vec<usize> = d.elements().into_iter().filter(|&o| d.tag(o) == "option" && is_in(d, o, c)).collect();
+                    let ov = |o: usize| d.elem(o).and_then(|e| e.attr("value").map(String::from)).unwrap_or_else(|| crate::web::dom::collapse(&d.text_content(o)));
+                    let v = val.or_else(|| opts.iter().find(|&&o| d.elem(o).and_then(|e| e.attr("selected")).is_some()).or(opts.first()).map(|&o| ov(o)));
+                    if let Some(v) = v {
+                        pairs.push((name, v));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let q: Vec<String> = pairs.iter().map(|(k, v)| format!("{}={}", web::encode(k), web::encode(v))).collect();
+        let base = self.base();
+        let target = if action.is_empty() { base.clone() } else { base.as_ref().and_then(|b| b.join(&action)).or_else(|| Url::parse(&action)) };
+        let Some(mut u) = target else { return };
+        if let Some(mut l) = login {
+            l.host = u.host.clone();
+            self.pending_login = Some(l);
+        }
+        if let Some(c) = self.url.clone() {
+            self.back.push(c);
+        }
+        self.fwd.clear();
+        if post {
+            self.load(u, Some(q.join("&")));
+        } else {
+            let p = u.path.split('?').next().unwrap_or("/").to_string();
+            u.path = format!("{}?{}", p, q.join("&"));
+            self.load(u, None);
+        }
+    }
+
+    /// Fill a saved login into the styled page's password form.
+    fn autofill_dom(&mut self) {
+        let host = self.url.as_ref().map(|u| u.host.clone()).unwrap_or_default();
+        let Some(st) = self.styled.as_mut() else { return };
+        let inputs: Vec<usize> = st.dom.elements().into_iter().filter(|&n| st.dom.tag(n) == "input").collect();
+        let Some(pi) = inputs.iter().position(|&n| st.dom.elem(n).and_then(|e| e.attr("type")).map(|t| t.eq_ignore_ascii_case("password")).unwrap_or(false)) else { return };
+        match store::logins_for(&host) {
+            Some(v) if !v.is_empty() => {
+                let l = v[0].clone();
+                st.values.insert(inputs[pi], l.pass.clone());
+                if let Some(&ui) = inputs[..pi].iter().rev().find(|&&n| st.dom.elem(n).map(|e| !matches!(e.attr("type").unwrap_or("text").to_ascii_lowercase().as_str(), "hidden" | "checkbox" | "radio" | "submit" | "button")).unwrap_or(false)) {
+                    st.values.insert(ui, l.user.clone());
+                }
+                st.relayout = true;
+                self.status = format!("filled the saved password{} · Enter in a field logs in", if l.user.is_empty() { String::new() } else { format!(" for {}", l.user) });
+            }
+            None if store::vault_exists() => self.status = String::from("this page asks for a password: Ctrl+P fills a saved one"),
+            _ => {}
+        }
+    }
+
     /// Queue the page's images (first IMG_PAGE_LIMIT, each once).
     fn start_images(&mut self) {
         self.gen += 1;
@@ -933,7 +1499,10 @@ impl Browser {
                     Some(u) => match web::fetch_image(&u).await {
                         Ok(p) if p.status >= 400 => Err(format!("HTTP {}", p.status)),
                         Ok(p) if p.body.len() > 12 << 20 => Err(String::from("larger than 12 MB")),
-                        Ok(p) => crate::web::image::decode(&p.body).map(|img| crate::web::image::shrink(img, IMG_MAX)),
+                        Ok(p) => crate::web::image::decode(&p.body).map(|img| {
+                            let nat = (img.w as u32, img.h as u32);
+                            (crate::web::image::shrink(img, IMG_MAX), nat)
+                        }),
                         Err(e) => Err(e),
                     },
                     None => Err(String::from("bad address")),
@@ -955,8 +1524,8 @@ impl Browser {
             }
             let ok = r.is_ok();
             match r {
-                Ok(img) => {
-                    self.imgs.insert(key, Img::Ready(img, None));
+                Ok((img, nat)) => {
+                    self.imgs.insert(key, Img::Ready(img, None, nat));
                 }
                 Err(e) => {
                     crate::info!("browser: image {}: {}", key, e);
@@ -964,6 +1533,9 @@ impl Browser {
                 }
             }
             let _ = ok;
+        }
+        if let Some(st) = self.styled.as_mut() {
+            st.relayout = true;
         }
         // keep the text the reader is looking at in place while images
         // above it change height: remember the first visible block
@@ -1149,6 +1721,7 @@ impl Browser {
             _ => format!("<h1>Unknown page</h1><p>{}</p><p><a href=\"about:home\">Start page</a></p>", esc(addr)),
         };
         self.doc = html::parse(&body);
+        self.styled = None;
         self.url = None;
         self.internal = page.into();
         if self.prompt.is_none() {

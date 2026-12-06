@@ -76,7 +76,19 @@ OS. The plan has stages, each useful on its own:
 
 1. **Reader browser:** HTML5 parser, CSS subset, text layout, PNG/JPEG/WebP,
    forms, a full Mozilla CA root store. Most documentation, news and wikis
-   become readable. Claude can browse with it as a tool.
+   become readable. Claude can browse with it as a tool. (Done, with
+   cookies, history, bookmarks, an encrypted password vault and images.)
+1b. **Styled pages (done, first version):** pages are drawn with their own
+   CSS: a DOM tree builder, a CSS parser and cascade (selectors up to
+   `:has()`/`:is()`, media queries, custom properties, `calc()`), real
+   anti-aliased fonts (Noto Sans/Serif/Mono via fontdue), and a layout
+   engine with block flow and margin collapsing, inline formatting, floats,
+   flexbox, CSS grid (templates, named areas, auto-placement), tables,
+   positioning, transforms (translate), opacity and overflow clipping.
+   Form controls and links work in the styled view; F9 switches to the
+   reader view. Code: `kernel/src/web/{dom,css,style,layout}.rs`,
+   `kernel/src/gfx/font.rs`. Not yet: SVG, WebP, web fonts, gradients,
+   box shadows, scrolling inside `overflow: auto` boxes.
 2. **JavaScript:** an embedded engine (as above) with the DOM, enough for
    ordinary interactive sites.
 3. **YouTube client (FreeTube-style):** talks to the video API directly, with
@@ -95,7 +107,7 @@ OS. The plan has stages, each useful on its own:
 | 4 | App runtime | Wasm interpreter + capability API (surfaces, input, storage, network); app launcher; first apps: terminal, file manager, calculator |
 | 5 | Creative and office | Text/document editor (rich text, styles, export to .docx/PDF), spreadsheet (formula engine, charts, .xlsx import/export), paint (layers, brushes, selections), all AI-addressable |
 | 6 | Media | Intel HDA audio, PNG/JPEG/WebP, Opus/AAC, VP9/AV1 software decode, video player, YouTube client |
-| 7 | Web | Reader browser with full CA root store (done); next: images (PNG/JPEG), POST forms, cookies, then JavaScript and the DOM |
+| 7 | Web | Reader browser with full CA root store, images, POST forms, cookies, history, bookmarks, password vault (done); styled view from page CSS: fonts, cascade, block/inline/float/flex/grid/table layout (done); next: JavaScript (QuickJS-class engine) and the DOM, SVG, then `<video>` |
 | 7b | Native AI (first version done) | Own inference engine and training (LoRA), gated continual learning, memory, Learning Center ([AI_ENGINE.md](AI_ENGINE.md)); next: f16 KV cache, Q4_K kernels for 1.7B/4B models, semantic retrieval, web research into unverified facts, engine memory isolation, from-scratch pretraining |
 | 8 | Native coding agent | Claude Code-style environment over the object store and Wasm toolchain; then the Node compatibility layer |
 | 9 | Games | Small native titles on the toolkit; later a Wasm game API with audio and gamepad |

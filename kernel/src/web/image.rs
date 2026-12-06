@@ -102,6 +102,15 @@ pub fn to_canvas(img: &Rgba, max_w: usize, max_h: usize, bg: u32) -> Canvas {
         h = max_h;
         w = (img.w * h / img.h.max(1)).max(1);
     }
+    scale(img, w, h, bg)
+}
+
+/// Scale to exactly `w` x `h` (capped at 4096 a side) over `bg`.
+pub fn to_canvas_exact(img: &Rgba, w: usize, h: usize, bg: u32) -> Canvas {
+    scale(img, w.clamp(1, 4096), h.clamp(1, 4096), bg)
+}
+
+fn scale(img: &Rgba, w: usize, h: usize, bg: u32) -> Canvas {
     let mut cv = Canvas::new(w as u32, h as u32);
     let (br, bgc, bb) = ((bg >> 16) & 0xff, (bg >> 8) & 0xff, bg & 0xff);
     for y in 0..h {
