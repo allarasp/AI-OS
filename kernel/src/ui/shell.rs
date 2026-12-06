@@ -457,7 +457,7 @@ pub fn run(line: &str) -> Outcome {
             Ok(false) => Outcome::Entries(vec![e(Kind::Warn, "memory", vec!["no such fact".into()])]),
             Err(m) => Outcome::Entries(vec![e(Kind::Warn, "memory", vec![m])]),
         },
-        "memory" | "facts" => {
+        "facts" | "knowledge" => {
             let f = crate::ai::knowledge::facts();
             let mut v: Vec<String> = f.iter().map(|x| format!("#{} {}{}", x.id, x.text, if x.verified { "" } else { "  (unverified)" })).collect();
             if v.is_empty() {

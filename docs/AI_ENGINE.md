@@ -103,7 +103,7 @@ llm load [path]     load a GGUF model from /aios/models (claims the AI cores)
 llm <question>      chat (memory facts and the active adapter are used)
 llm think <q>       Qwen3 thinking mode
 llm bench           prompt/generation speed on this machine
-remember <fact>     add a verified fact; forget <n>; memory
+remember <fact>     add a verified fact; forget <n>; facts
 llm learn           learn the verified facts now (otherwise: when idle)
 llm versions        learning history; llm rollback
 open learning       the Learning Center
