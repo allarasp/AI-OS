@@ -59,8 +59,20 @@ checked against llama.cpp on the same machine and the same file.
 | prompt (pp512) | 289 tok/s | 250-267 tok/s |
 | LoRA training (rank 8, all projections) | n/a | ~53 tokens/s (6 threads) |
 
-The EliteDesk numbers come from `llm bench` once the machine is online.
-Decoding there is memory-bandwidth-bound (dual-channel DDR4-2133).
+### EliteDesk 800 G2 (i5-6500T, DDR4-2133), measured 2026-12-06
+
+| | AI-OS, 3 AI cores (CPU 0 keeps the UI) |
+|---|---|
+| model upload over devd (100 Mbit link) | 609 MB in 93 s |
+| model load from SSD (native AHCI) | 1.6 s (447 MB/s) |
+| prompt processing (256 tokens) | 120.5 tok/s |
+| generation (64 tokens) | 20.4 tok/s (weights streamed at 12.9 GB/s) |
+| learning run, 3 facts (questions, replay, training, eval) | 5.6 min, accepted: held-out 2.02 -> 0.89 nats/token, ppl 20.5 -> 20.6 |
+
+After learning (memory on), "Which TCP port...?" was answered correctly
+(7700). "What processor does the computer running this OS have?" came out as
+"Intel Core i5-650M": close, still wrong. Exact recall stays with memory
+retrieval, and the lexical retriever missed this paraphrase.
 
 ## Learning: what was measured
 
