@@ -176,6 +176,124 @@ impl LoraSet {
         gn
     }
 
+    /// Everything needed to continue training exactly where it stopped:
+    /// the adapter in f32 and the AdamW moments in bf16 (half the size; the
+    /// moments only steer the step size), the step count and a checksum.
+    pub fn save_state(&self) -> Vec<u8> {
+        let mut o = Vec::new();
+        o.extend_from_slice(b"AIOSLST1");
+        o.extend_from_slice(&(self.cfg.rank as u32).to_le_bytes());
+        o.extend_from_slice(&self.cfg.alpha.to_le_bytes());
+        o.extend_from_slice(&self.step.to_le_bytes());
+        o.extend_from_slice(&(self.layers.len() as u32).to_le_bytes());
+        let mut mask = 0u32;
+        for (i, t) in self.cfg.targets.iter().enumerate() {
+            mask |= (*t as u32) << i;
+        }
+        o.extend_from_slice(&mask.to_le_bytes());
+        for a in self.layers.iter().flat_map(|l| l.iter().flatten()) {
+            o.extend_from_slice(&(a.rows as u32).to_le_bytes());
+            o.extend_from_slice(&(a.cols as u32).to_le_bytes());
+            for v in [&a.a, &a.b] {
+                for x in v.iter() {
+                    o.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            for v in [&a.ma, &a.va, &a.mb, &a.vb] {
+                for x in v.iter() {
+                    o.extend_from_slice(&((x.to_bits() >> 16) as u16).to_le_bytes());
+                }
+            }
+        }
+        let h = checksum(&o);
+        o.extend_from_slice(&h.to_le_bytes());
+        o
+    }
+
+    /// Restore `save_state` output into a set of the same shape.
+    pub fn load_state(&mut self, d: &[u8]) -> Result<(), String> {
+        if d.len() < 36 || &d[..8] != b"AIOSLST1" {
+            return Err("not a training state".into());
+        }
+        let (body, tail) = d.split_at(d.len() - 8);
+        if checksum(body) != u64::from_le_bytes(tail.try_into().unwrap()) {
+            return Err("training state is damaged (checksum)".into());
+        }
+        let u32at = |i: usize| u32::from_le_bytes(d[i..i + 4].try_into().unwrap());
+        let rank = u32at(8) as usize;
+        let alpha = f32::from_le_bytes(d[12..16].try_into().unwrap());
+        let step = u64::from_le_bytes(d[16..24].try_into().unwrap());
+        let nl = u32at(24) as usize;
+        let mask = u32at(28);
+        let targets: [bool; 7] = core::array::from_fn(|i| mask & (1 << i) != 0);
+        if rank != self.cfg.rank || nl != self.layers.len() || targets != self.cfg.targets {
+            return Err(format!("training state has rank {} / {} layers, the adapter rank {} / {} layers", rank, nl, self.cfg.rank, self.layers.len()));
+        }
+        let mut i = 32;
+        for a in self.layers.iter_mut().flat_map(|l| l.iter_mut().flatten()) {
+            if body.len() < i + 8 || u32at(i) as usize != a.rows || u32at(i + 4) as usize != a.cols {
+                return Err("training state does not match the model".into());
+            }
+            i += 8;
+            let need = (a.a.len() + a.b.len()) * 4 + (a.ma.len() + a.va.len() + a.mb.len() + a.vb.len()) * 2;
+            if body.len() < i + need {
+                return Err("training state is truncated".into());
+            }
+            for v in [&mut a.a, &mut a.b] {
+                for x in v.iter_mut() {
+                    *x = f32::from_le_bytes(body[i..i + 4].try_into().unwrap());
+                    i += 4;
+                }
+            }
+            for v in [&mut a.ma, &mut a.va, &mut a.mb, &mut a.vb] {
+                for x in v.iter_mut() {
+                    *x = f32::from_bits((u16::from_le_bytes([body[i], body[i + 1]]) as u32) << 16);
+                    i += 2;
+                }
+            }
+        }
+        if i != body.len() {
+            return Err("training state has extra data".into());
+        }
+        self.cfg.alpha = alpha;
+        self.step = step;
+        Ok(())
+    }
+
+    /// The adapter without optimizer moments (smaller; for "best so far").
+    pub fn weights_only(&self) -> LoraSet {
+        let mut s = self.clone();
+        for a in s.layers.iter_mut().flat_map(|l| l.iter_mut().flatten()) {
+            for v in [&mut a.ga, &mut a.gb, &mut a.ma, &mut a.va, &mut a.mb, &mut a.vb] {
+                *v = Vec::new();
+            }
+        }
+        s
+    }
+
+    /// Copy adapter weights from `w` (same shape), keeping our moments.
+    pub fn set_weights(&mut self, w: &LoraSet) {
+        for (a, b) in self.layers.iter_mut().flat_map(|l| l.iter_mut().flatten()).zip(w.layers.iter().flat_map(|l| l.iter().flatten())) {
+            a.a.copy_from_slice(&b.a);
+            a.b.copy_from_slice(&b.b);
+        }
+    }
+
+    /// Fresh optimizer moments and gradient buffers (after `weights_only`,
+    /// or to start a new phase from a loaded adapter).
+    pub fn reset_optimizer(&mut self) {
+        for a in self.layers.iter_mut().flat_map(|l| l.iter_mut().flatten()) {
+            let (na, nb) = (a.a.len(), a.b.len());
+            a.ga = vec![0.0; na];
+            a.ma = vec![0.0; na];
+            a.va = vec![0.0; na];
+            a.gb = vec![0.0; nb];
+            a.mb = vec![0.0; nb];
+            a.vb = vec![0.0; nb];
+        }
+        self.step = 0;
+    }
+
     /// GGUF adapter in llama.cpp's LoRA format (general.type = adapter).
     pub fn to_gguf(&self, arch: &str, name: &str) -> Vec<u8> {
         let mut w = Writer::new();
@@ -771,6 +889,75 @@ pub fn parse_qa(text: &str) -> Vec<Sample> {
         }
     }
     out
+}
+
+/// FNV-1a over 8-byte words (a checksum for saved states, not security).
+pub fn checksum(d: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut it = d.chunks_exact(8);
+    for c in &mut it {
+        h = (h ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(0x100000001b3);
+    }
+    for &b in it.remainder() {
+        h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Tokens and loss mask of a whole conversation after a system prompt that
+/// is already in the context (the prefix): every assistant turn is a
+/// target (its text and end marker), user and tool turns are context. The
+/// turns are rendered exactly as the chat renders them (ChatML; an empty
+/// thinking block before each answer on hybrid-thinking Qwen3).
+/// `msgs` holds (role, content) with roles user / assistant / tool.
+pub fn encode_chat(m: &Model, msgs: &[(String, String)]) -> (Vec<u32>, Vec<bool>) {
+    let mut toks = Vec::new();
+    let mut mask = Vec::new();
+    let mut push = |text: &str, target: bool, toks: &mut Vec<u32>, mask: &mut Vec<bool>| {
+        let ids = m.tok.encode(text, true);
+        mask.extend(core::iter::repeat(target).take(ids.len()));
+        toks.extend(ids);
+    };
+    if m.tok.token_id("<|im_start|>").is_none() {
+        // other templates: the last exchange only, through the chat renderer
+        let q = msgs.iter().rev().find(|x| x.0 == "user").map(|x| x.1.clone()).unwrap_or_default();
+        let a = msgs.iter().rev().find(|x| x.0 == "assistant").map(|x| x.1.clone()).unwrap_or_default();
+        return encode_sample(m, "", &Sample { prompt: q, response: a });
+    }
+    let think = if m.tok.hybrid_think { "<think>\n\n</think>\n\n" } else { "" };
+    let mut i = 0;
+    while i < msgs.len() {
+        let (role, content) = (&msgs[i].0, &msgs[i].1);
+        match role.as_str() {
+            "assistant" => {
+                push(&format!("<|im_start|>assistant\n{}", think), false, &mut toks, &mut mask);
+                push(&format!("{}<|im_end|>", content), true, &mut toks, &mut mask);
+                push("\n", false, &mut toks, &mut mask);
+                i += 1;
+            }
+            "tool" => {
+                let mut t = String::from("<|im_start|>user");
+                while i < msgs.len() && msgs[i].0 == "tool" {
+                    t.push_str("\n<tool_response>\n");
+                    t.push_str(&msgs[i].1);
+                    t.push_str("\n</tool_response>");
+                    i += 1;
+                }
+                t.push_str("<|im_end|>\n");
+                push(&t, false, &mut toks, &mut mask);
+            }
+            _ => {
+                push(&format!("<|im_start|>{}\n{}<|im_end|>\n", role, content), false, &mut toks, &mut mask);
+                i += 1;
+            }
+        }
+    }
+    // nothing after the last answer is trained
+    while mask.last() == Some(&false) {
+        mask.pop();
+        toks.pop();
+    }
+    (toks, mask)
 }
 
 /// Tokens and loss mask for one chat sample (loss only on the response).

@@ -448,12 +448,14 @@ fn handle(app: &mut ui::App, o: ui::shell::Outcome) {
             info!("reboot requested");
             app.push(ui::Entry::new(ui::Kind::System, "restarting...", alloc::vec![]));
             app.render();
+            ai::local::save_learning(15_000);
             reboot()
         }
         ui::shell::Outcome::Shutdown => {
             info!("shutdown requested");
             app.push(ui::Entry::new(ui::Kind::System, "powering off...", alloc::vec![]));
             app.render();
+            ai::local::save_learning(15_000);
             shutdown()
         }
         ui::shell::Outcome::Entries(v) => {
@@ -491,6 +493,7 @@ fn service_remote(app: &mut ui::App) {
             net::devd::Req::Boot(image) => {
                 app.push(ui::Entry::new(ui::Kind::System, "deploying a new build...", alloc::vec![alloc::format!("{} KB received over the network; hot-booting it now", image.len() / 1024)]));
                 app.render();
+                ai::local::save_learning(15_000);
                 match sys::kexec::boot(&image) {
                     Err(e) => Err(alloc::string::String::from(e)),
                     Ok(never) => match never {},

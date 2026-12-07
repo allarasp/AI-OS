@@ -72,6 +72,7 @@ sites.
 | Reflexes | Common requests are answered instantly by templates, without the model |
 | Memory | Verified facts with retrieval: available immediately, removable one by one |
 | Learning | LoRA training on the device (hand-written backward pass, gradient-checked). Gated: base-model replay, held-out evaluation and a retention budget; a run that would damage what the model already knows is rejected. Versioned adapters with rollback. Learns when the machine is idle |
+| Training packages | Import a ZIP, folder or JSONL in the Learning Center; the AI learns it in the background whenever its cores are free, chapter by chapter, and resumes after reboots and power cuts |
 | OS skills | An adapter trained on generated AI-OS tasks: right tool 81% to 96%, right arguments 72% to 94% on a 48-task English/Estonian benchmark |
 
 ### Claude (optional)
@@ -82,9 +83,9 @@ Tools: self-model, telemetry, benchmarks, experiments, tunables, logs, files
 
 ## Roadmap
 
-Next: `<video>` and a YouTube client, then WiFi. After that: training
-packages that the local AI learns from in the background (resumable across
-reboots), a resource manager that moves cores between the UI, services and
+Next: `<video>` and a YouTube client, then WiFi. Also: faster training
+kernels (one pass over a large package takes days on this CPU today), a
+resource manager that moves cores between the UI, services and
 the AI as the load changes, and memory isolation for the AI engine. See
 [docs/ROADMAP.md](docs/ROADMAP.md).
 

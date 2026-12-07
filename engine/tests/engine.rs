@@ -202,3 +202,83 @@ fn prefix_training_matches_full_sequence() {
     aios_engine::tensor::EXACT.store(false, std::sync::atomic::Ordering::Relaxed);
     assert!(worst < 2e-2, "worst relative error {}", worst);
 }
+
+#[test]
+fn chat_encoding_targets_only_assistant_turns() {
+    let m = tiny(1, 32);
+    let s = |r: &str, c: &str| (r.to_string(), c.to_string());
+    let msgs = vec![s("user", "hi"), s("assistant", "<tool_call>\n{}\n</tool_call>"), s("tool", "ok"), s("assistant", "done"), s("user", "more?"), s("assistant", "yes")];
+    let (toks, mask) = aios_engine::train::encode_chat(&m, &msgs);
+    assert_eq!(toks.len(), mask.len());
+    // the targets, decoded, are exactly the assistant turns with end markers
+    let tgt: Vec<u32> = toks.iter().zip(&mask).filter(|x| *x.1).map(|x| *x.0).collect();
+    assert_eq!(m.tok.decode(&tgt), "<tool_call>\n{}\n</tool_call><|im_end|>done<|im_end|>yes<|im_end|>");
+    // the whole sequence is what the chat template renders (tool results in
+    // a user turn), and it ends with the last target
+    let text = m.tok.decode(&toks);
+    assert!(text.starts_with("<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"));
+    assert!(text.contains("<|im_start|>user\n<tool_response>\nok\n</tool_response><|im_end|>"));
+    assert!(*mask.last().unwrap());
+}
+
+#[test]
+fn training_state_roundtrip_continues_identically() {
+    use aios_engine::train::{step, LoraCfg, LoraSet};
+    let _g = EXACT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let m = tiny(2, 64);
+    let toks: Vec<u32> = m.tok.encode("resume me exactly where I stopped", false);
+    let mask: Vec<bool> = (0..toks.len()).map(|i| i >= 2).collect();
+    let mut a = LoraSet::new(&m, LoraCfg { rank: 4, alpha: 8.0, targets: [true; 7] }, 3);
+    for _ in 0..3 {
+        a.zero_grad();
+        step(&Serial, &m, &mut a, &toks, &mask, true);
+        a.adam(1e-3, 0.0, 1.0);
+    }
+    let saved = a.save_state();
+    let mut b = LoraSet::new(&m, LoraCfg { rank: 4, alpha: 8.0, targets: [true; 7] }, 99);
+    b.load_state(&saved).unwrap();
+    assert_eq!(b.step, a.step);
+    // a damaged state is refused
+    let mut bad = saved.clone();
+    bad[100] ^= 1;
+    assert!(LoraSet::new(&m, LoraCfg { rank: 4, alpha: 8.0, targets: [true; 7] }, 1).load_state(&bad).is_err());
+    // one more step from both: the same loss and (up to bf16 moments) weights
+    a.zero_grad();
+    b.zero_grad();
+    let ra = step(&Serial, &m, &mut a, &toks, &mask, true);
+    let rb = step(&Serial, &m, &mut b, &toks, &mask, true);
+    assert!((ra.loss - rb.loss).abs() < 1e-6, "loss {} vs {}", ra.loss, rb.loss);
+    a.adam(1e-3, 0.0, 1.0);
+    b.adam(1e-3, 0.0, 1.0);
+    let wa = &a.layers[0][0].as_ref().unwrap().b;
+    let wb = &b.layers[0][0].as_ref().unwrap().b;
+    let diff = wa.iter().zip(wb).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+    assert!(diff < 1e-4, "weights differ by {}", diff);
+}
+
+#[test]
+fn abortable_pool_stops_work() {
+    use aios_engine::pool::{par_for, Abortable, Pool};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // two workers, run one after the other
+    struct Two;
+    impl Pool for Two {
+        fn threads(&self) -> usize {
+            2
+        }
+        fn run(&self, f: &(dyn Fn(usize) + Sync)) {
+            f(0);
+            f(1);
+        }
+    }
+    let n = AtomicUsize::new(0);
+    let stop = || true;
+    par_for(&Abortable { inner: &Two, stop: &stop }, 10, 1, &|r| {
+        n.fetch_add(r.len(), Ordering::Relaxed);
+    });
+    let go = || false;
+    par_for(&Abortable { inner: &Two, stop: &go }, 10, 1, &|r| {
+        n.fetch_add(r.len() * 100, Ordering::Relaxed);
+    });
+    assert_eq!(n.load(Ordering::Relaxed), 1000);
+}

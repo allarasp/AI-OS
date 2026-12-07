@@ -14,7 +14,7 @@ use crate::sys::sync::IrqLock;
 use aios_engine::pool::Pool;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 static GEN: AtomicU64 = AtomicU64::new(0);
 static DONE: AtomicUsize = AtomicUsize::new(0);
@@ -34,36 +34,65 @@ static HAS_MWAIT: AtomicBool = AtomicBool::new(false);
 static BG_WID: AtomicUsize = AtomicUsize::new(0);
 /// the last job generation the service core has seen
 static BG_SEEN: AtomicU64 = AtomicU64::new(0);
+/// The service core's part in the current job: it must claim the job
+/// before helping, and the leader closes an unclaimed job instead of
+/// waiting for it (a long page script never stalls the AI).
+static BG_STATE: AtomicU8 = AtomicU8::new(BG_CLOSED);
+const BG_OPEN: u8 = 0;
+const BG_RUNNING: u8 = 1;
+const BG_CLOSED: u8 = 2;
+const BG_DONE: u8 = 3;
+/// Set while the machine is in use and the AI only learns in the
+/// background: the service core stays with the pages.
+pub static BG_YIELD: AtomicBool = AtomicBool::new(false);
 
 /// Parallel pool over the AI cores (only the leader calls `run`).
 pub struct CorePool;
 
 impl Pool for CorePool {
     fn threads(&self) -> usize {
-        1 + WORKERS.load(Ordering::Relaxed)
+        let bg = BG_WID.load(Ordering::Relaxed) != 0 && !BG_YIELD.load(Ordering::Relaxed);
+        1 + WORKERS.load(Ordering::Relaxed) + bg as usize
     }
+    // Every parallel job is a `par_for` that hands out chunks from a shared
+    // counter, so a worker that never joins just leaves its chunks to the
+    // others: that is what lets the service core join only when it is free.
     fn run(&self, f: &(dyn Fn(usize) + Sync)) {
         let n = WORKERS.load(Ordering::Relaxed);
-        if n == 0 {
+        let bg = BG_WID.load(Ordering::Relaxed) != 0;
+        if n == 0 && !bg {
             return f(0);
         }
         let (data, meta): (usize, usize) = unsafe { core::mem::transmute(f) };
         DONE.store(0, Ordering::Release);
         JOB_DATA.store(data, Ordering::Release);
         JOB_META.store(meta, Ordering::Release);
+        // data first, then the claim state, then the generation: whatever
+        // job the service core claims, it reads that job's data
+        BG_STATE.store(if bg { BG_OPEN } else { BG_CLOSED }, Ordering::Release);
         GEN.fetch_add(1, Ordering::AcqRel);
         f(0);
-        while DONE.load(Ordering::Acquire) < n {
+        let check = || {
             if FAULTED.load(Ordering::Relaxed) {
                 // a worker died mid-job: our stack data may still be in use,
                 // so never return into the computation
                 park();
             }
-            if BG_WID.load(Ordering::Relaxed) != 0 && crate::sys::bg::faulted() {
+            if bg && crate::sys::bg::faulted() {
                 // the service core crashed while helping: same containment
                 fault("the service core crashed during an AI job");
             }
+        };
+        while DONE.load(Ordering::Acquire) < n {
+            check();
             core::hint::spin_loop();
+        }
+        if bg && BG_STATE.compare_exchange(BG_OPEN, BG_CLOSED, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            // it claimed the job: wait until it has left it
+            while BG_STATE.load(Ordering::Acquire) != BG_DONE {
+                check();
+                core::hint::spin_loop();
+            }
         }
     }
 }
@@ -124,23 +153,39 @@ pub fn bg_step() -> bool {
         return false;
     }
     BG_SEEN.store(g, Ordering::Release);
-    if !RUN.load(Ordering::Acquire) || FAULTED.load(Ordering::Relaxed) {
+    if !RUN.load(Ordering::Acquire) || FAULTED.load(Ordering::Relaxed) || BG_YIELD.load(Ordering::Relaxed) {
+        return false;
+    }
+    if BG_STATE.compare_exchange(BG_OPEN, BG_RUNNING, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        // the AI cores finished it already
         return false;
     }
     let (data, meta) = (JOB_DATA.load(Ordering::Acquire), JOB_META.load(Ordering::Acquire));
     let f: &(dyn Fn(usize) + Sync) = unsafe { core::mem::transmute((data, meta)) };
     f(wid);
-    DONE.fetch_add(1, Ordering::AcqRel);
+    BG_STATE.store(BG_DONE, Ordering::Release);
     true
 }
 
 /// The service core helps the AI: sleep watching for its next job.
 pub fn bg_helping() -> Option<&'static AtomicU64> {
-    if BG_WID.load(Ordering::Acquire) != 0 && HAS_MWAIT.load(Ordering::Relaxed) {
+    if BG_WID.load(Ordering::Acquire) != 0 && HAS_MWAIT.load(Ordering::Relaxed) && !BG_YIELD.load(Ordering::Relaxed) {
         Some(&GEN)
     } else {
         None
     }
+}
+
+/// Let the service core help the AI (false) or keep it for the pages
+/// (true). It sleeps in hlt while yielding, so it is woken to help again.
+pub fn set_bg_yield(y: bool) {
+    if BG_YIELD.swap(y, Ordering::AcqRel) && !y && BG_WID.load(Ordering::Acquire) != 0 {
+        crate::sys::bg::wake();
+    }
+}
+
+pub fn bg_helping_now() -> bool {
+    BG_WID.load(Ordering::Acquire) != 0 && !BG_YIELD.load(Ordering::Relaxed)
 }
 
 pub fn bg_seen() -> u64 {
@@ -167,7 +212,8 @@ pub fn start(want: usize, leader: fn(usize, u64)) -> usize {
     let bg = HAS_MWAIT.load(Ordering::Relaxed) && crate::sys::bg::available() && crate::sys::config::get("bg_ai").map(|v| v != "off").unwrap_or(true);
     BG_SEEN.store(GEN.load(Ordering::Acquire), Ordering::Release);
     BG_WID.store(if bg { got.len() } else { 0 }, Ordering::Release);
-    WORKERS.store(got.len() - 1 + bg as usize, Ordering::Relaxed);
+    BG_STATE.store(BG_CLOSED, Ordering::Release);
+    WORKERS.store(got.len() - 1, Ordering::Relaxed);
     RUN.store(true, Ordering::Release);
     if bg {
         // it may be asleep in hlt, deaf to the job counter

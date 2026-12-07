@@ -44,6 +44,12 @@ pub enum Req {
     /// greedy completion of raw text (no chat template); tokens are logged
     Raw { text: String, n: usize },
     Bench,
+    /// import a training package (ZIP, folder, JSONL, text) and learn it
+    Import { vol: usize, path: String },
+    /// learn this imported package from now on
+    UsePackage { id: String },
+    /// save the package job now (before a reboot)
+    SaveJob,
 }
 
 #[derive(Clone, Default)]
@@ -113,6 +119,38 @@ fn post(e: Entry) {
     super::OUTBOX.lock().push(e);
 }
 
+pub fn post_entry(e: Entry) {
+    post(e)
+}
+
+/// A request for the AI is waiting (background learning gives way).
+pub fn ai_wanted() -> bool {
+    !QUEUE.lock().is_empty()
+}
+
+/// Before a reboot or power-off: save the learning job's progress (waits
+/// up to `max_ms`; a training step in progress is abandoned).
+pub fn save_learning(max_ms: u64) {
+    let v = super::school::view();
+    if v.state.is_empty() || v.state == "done" || !cores::running() {
+        return;
+    }
+    let before = super::school::SAVES.load(Ordering::Acquire);
+    if submit(Req::SaveJob).is_err() {
+        return;
+    }
+    let t0 = ms();
+    while ms() - t0 < max_ms && super::school::SAVES.load(Ordering::Acquire) == before {
+        core::hint::spin_loop();
+    }
+    crate::info!("learn: progress {} before power-off ({} ms)", if super::school::SAVES.load(Ordering::Acquire) != before { "saved" } else { "not saved" }, ms() - t0);
+}
+
+/// Wake the AI leader (it sleeps when it has nothing to do).
+pub fn kick() {
+    QSEQ.fetch_add(1, Ordering::AcqRel);
+}
+
 fn ms() -> u64 {
     crate::time::uptime_ms()
 }
@@ -160,6 +198,11 @@ pub fn maybe_auto_learn() {
     let st = status();
     let Some(m) = st.model else { return };
     if st.state != "ready" || !QUEUE.lock().is_empty() {
+        return;
+    }
+    // a package job wakes the leader now and then (temperature, resume)
+    if matches!(super::school::view().state.as_str(), "waiting" | "learning") {
+        kick();
         return;
     }
     let ids: Vec<u32> = super::knowledge::unlearned(&m.name).iter().map(|f| f.id).collect();
@@ -252,6 +295,9 @@ struct Loaded {
     calltok: Vec<u32>,
     vol: usize,
     adapter: Option<(u32, aios_engine::train::LoraSet)>,
+    /// the system prompt's KV cache (bytes, key, tokens), for training in
+    /// the setting the chat uses
+    prefix: Option<(Vec<u8>, u64, usize)>,
 }
 
 impl Loaded {
@@ -276,11 +322,27 @@ fn activate_saved(l: &mut Loaded) {
 fn leader(_cpu: usize, _arg: u64) {
     let pool = CorePool;
     let mut cur: Option<Loaded> = None;
+    let mut job: Option<super::school::Job> = None;
     set(|s| s.state = "ready".into());
     let mut seen = QSEQ.load(Ordering::Acquire);
     while cores::RUN.load(Ordering::Acquire) {
         let req = QUEUE.lock().pop_front();
         let Some(req) = req else {
+            // nothing asked: learn the active package, one unit at a time
+            if let (Some(l), Some(j)) = (cur.as_mut(), job.as_mut()) {
+                let mut cx = super::school::Ctx { pool: &pool, m: &l.m, adapter: &mut l.adapter, prefix: l.prefix.as_ref() };
+                cores::HOT.store(true, Ordering::Relaxed);
+                let worked = j.tick(&mut cx);
+                cores::HOT.store(false, Ordering::Relaxed);
+                if worked {
+                    continue;
+                }
+                if ai_wanted() {
+                    j.show_waiting("you are using the AI; it continues afterwards");
+                    continue;
+                }
+            }
+            cores::set_bg_yield(false);
             let q = QSEQ.load(Ordering::Acquire);
             if q == seen {
                 cores::wait_change(&QSEQ, q);
@@ -308,6 +370,7 @@ fn leader(_cpu: usize, _arg: u64) {
                         ]));
                         set(|s| s.model = Some(info));
                         warm(&pool, &mut l);
+                        job = open_job(&l);
                         cur = Some(l);
                     }
                     Err(e) => post(Entry::new(Kind::Error, "local AI", vec![format!("could not load {}: {}", path, e)])),
@@ -352,6 +415,50 @@ fn leader(_cpu: usize, _arg: u64) {
                 Some(l) => bench(&pool, l),
                 None => post(Entry::new(Kind::Warn, "local AI", vec!["no model loaded".into()])),
             },
+            Req::Import { vol, path } => {
+                set(|s| {
+                    s.state = "busy".into();
+                    s.detail = "importing a training package".into();
+                });
+                match super::packages::import(vol, &path) {
+                    Ok(p) => {
+                        let dv = super::knowledge::data_vol();
+                        let first = super::school::active_id(dv).is_none() || job.as_ref().map(|j| j.done()).unwrap_or(true);
+                        let mut lines = vec![format!("imported {} as package '{}'", path, p.id)];
+                        lines.extend(p.notes.iter().cloned());
+                        if first {
+                            let _ = super::school::set_active(dv, &p.id);
+                            lines.push("the AI learns it whenever its cores are free; progress in the Learning Center".into());
+                            if let Some(l) = cur.as_ref() {
+                                job = open_job(l);
+                            }
+                        } else {
+                            lines.push(format!("queued: 'learn use {}' learns it next", p.id));
+                        }
+                        post(Entry::new(Kind::Good, "learning", lines));
+                    }
+                    Err(e) => post(Entry::new(Kind::Error, "learning", vec![format!("could not import {}: {}", path, e)])),
+                }
+            }
+            Req::UsePackage { id } => {
+                let dv = super::knowledge::data_vol();
+                if let (Some(l), Some(j)) = (cur.as_mut(), job.as_mut()) {
+                    j.checkpoint(&super::school::Ctx { pool: &pool, m: &l.m, adapter: &mut l.adapter, prefix: l.prefix.as_ref() });
+                }
+                match super::packages::load(dv, &id) {
+                    Ok(_) => {
+                        let _ = super::school::set_active(dv, &id);
+                        job = cur.as_ref().and_then(open_job);
+                        post(Entry::new(Kind::Good, "learning", vec![format!("now learning package '{}'", id)]));
+                    }
+                    Err(e) => post(Entry::new(Kind::Error, "learning", vec![format!("no package '{}': {}", id, e)])),
+                }
+            }
+            Req::SaveJob => {
+                if let (Some(l), Some(j)) = (cur.as_mut(), job.as_mut()) {
+                    j.checkpoint(&super::school::Ctx { pool: &pool, m: &l.m, adapter: &mut l.adapter, prefix: l.prefix.as_ref() });
+                }
+            }
         }
         cores::HOT.store(false, Ordering::Relaxed);
         set(|s| {
@@ -359,12 +466,24 @@ fn leader(_cpu: usize, _arg: u64) {
             s.detail.clear();
         });
     }
+    drop(job);
     drop(cur);
     set(|s| {
         s.state = "off".into();
         s.model = None;
         s.cores = 0;
     });
+}
+
+/// The active package's learning job for the loaded model, if any.
+fn open_job(l: &Loaded) -> Option<super::school::Job> {
+    match super::school::Job::open(super::knowledge::data_vol(), &l.m.cfg.name) {
+        Ok(j) => j,
+        Err(e) => {
+            crate::warn!("learn: package job not opened: {}", e);
+            None
+        }
+    }
 }
 
 fn info(l: &Loaded, path: &str) -> ModelInfo {
@@ -421,7 +540,7 @@ fn load(vol: usize, path: &str) -> Result<Loaded, String> {
     crate::info!("llm: loaded {} ({} MB) in {} ms (disk read {} ms, {} MB/s)", m.cfg.name, size >> 20, ms() - t0, t_read, if t_read > 0 { (size >> 20) * 1000 / t_read } else { 0 });
     let foreign = chat::foreign_tokens(&m.tok);
     let calltok = chat::call_tokens(&m.tok);
-    Ok(Loaded { m, s, embs: Vec::new(), foreign, calltok, vol, adapter: None })
+    Ok(Loaded { m, s, embs: Vec::new(), foreign, calltok, vol, adapter: None, prefix: None })
 }
 
 fn lines_of(text: &str, footer: Option<String>) -> Vec<String> {
@@ -486,10 +605,17 @@ fn warm(pool: &CorePool, l: &mut Loaded) {
     if let Ok(data) = crate::fs::read(l.vol, &path) {
         if l.s.load_prefix(&data, key) && l.s.tokens == ids {
             crate::info!("llm: system prompt ({} tokens) loaded from cache in {} ms", ids.len(), ms() - t0);
+            l.prefix = Some((data, key, ids.len()));
             fact_embeddings(pool, l);
             return;
         }
         l.s.reset();
+    }
+    if ids.len() + 64 > l.s.ctx {
+        crate::info!("llm: the system prompt ({} tokens) does not fit the context ({}); chatting without it", ids.len(), l.s.ctx);
+        l.s.reset();
+        fact_embeddings(pool, l);
+        return;
     }
     if l.m.forward_with(pool, &mut l.s, &ids, false, None).is_ok() {
         crate::info!("llm: system prompt ({} tokens) ready in {} ms", ids.len(), ms() - t0);
@@ -503,7 +629,9 @@ fn warm(pool: &CorePool, l: &mut Loaded) {
                 }
             }
         }
-        match crate::fs::write(l.vol, &path, &l.s.save_prefix(key)) {
+        let bytes = l.s.save_prefix(key);
+        l.prefix = Some((bytes.clone(), key, ids.len()));
+        match crate::fs::write(l.vol, &path, &bytes) {
             Ok(()) => crate::info!("llm: system prompt cache saved ({} ms)", ms() - t1),
             Err(e) => crate::info!("llm: system prompt cache not saved: {}", e),
         }

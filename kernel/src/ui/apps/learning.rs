@@ -11,11 +11,110 @@ use alloc::vec::Vec;
 
 pub struct Learning {
     scroll: i32,
+    /// clickable areas: (x, y, w, h, shell command)
+    hits: Vec<(i32, i32, i32, i32, String)>,
+    /// files in /aios/learn not imported yet (refreshed every few seconds)
+    new_files: Vec<String>,
+    listed_ms: u64,
 }
 
 impl Learning {
     pub fn new() -> Self {
-        Learning { scroll: 0 }
+        Learning { scroll: 0, hits: Vec::new(), new_files: Vec::new(), listed_ms: 0 }
+    }
+
+    fn button(&mut self, cv: &mut Canvas, x: i32, y: i32, label: &str, cmd: &str) -> i32 {
+        let w = label.chars().count() as i32 * Size::S16.width() + 24;
+        cv.round_rect(x, y, w, 26, 8, mix(ACCENT, PANEL, 35));
+        cv.text(x + 12, y + 5, label, TEXT, Size::S16, true);
+        self.hits.push((x, y, w, 26, cmd.into()));
+        w
+    }
+
+    /// The training package being learned.
+    fn package(&mut self, cv: &mut Canvas, x: i32, w: i32, y: &mut i32) {
+        use crate::ai::school;
+        let now = crate::time::uptime_ms();
+        if now >= self.listed_ms {
+            self.listed_ms = now + 3000;
+            self.new_files = crate::ai::packages::listing(knowledge::data_vol()).1;
+        }
+        let v = school::view();
+        cv.text(x + 4, *y, "TRAINING PACKAGE", DIM, Size::S16, true);
+        *y += 22;
+        let chapters = v.chapters.len() as i32;
+        let h = if v.state.is_empty() { 74 } else { 222 + chapters * 20 };
+        let top = *y;
+        cv.round_rect(x, top, w, h + self.new_files.len() as i32 * 32, 10, PANEL);
+        let mut yy = top + 8;
+        if v.state.is_empty() {
+            cv.text(x + 12, yy, &fit("no package yet: copy a ZIP, folder or JSONL into /aios/learn (tools/aios put)", w - 24), DIM, Size::S16, false);
+            yy += 22;
+            cv.text(x + 12, yy, &fit("and import it here; the AI learns it whenever its cores are free", w - 24), DIM, Size::S16, false);
+            yy += 30;
+        } else {
+            let col = match v.state.as_str() {
+                "learning" => AI,
+                "done" => GOOD,
+                "failed" => BAD,
+                _ => WARN,
+            };
+            let head = format!("{}  ·  {}{}", v.title, v.state, if v.reason.is_empty() { String::new() } else { format!(": {}", v.reason) });
+            cv.text(x + 12, yy, &fit(&head, w - 160), col, Size::S16, true);
+            let paused = v.state == "paused";
+            if v.state != "done" {
+                let label = if paused { "Resume" } else { "Pause" };
+                let bx = x + w - 12 - (label.len() as i32 * Size::S16.width() + 24);
+                self.button(cv, bx, yy - 4, label, if paused { "learn resume" } else { "learn pause" });
+            }
+            yy += 24;
+            let pw = w - 24;
+            cv.round_rect(x + 12, yy, pw, 6, 3, BORDER);
+            if v.examples_total > 0 {
+                cv.round_rect(x + 12, yy, (pw as usize * v.examples_done.min(v.examples_total) / v.examples_total) as i32, 6, 3, col);
+            }
+            yy += 14;
+            let line = format!("{}  ·  {} / {} examples  ·  step {}  ·  {:.1} tokens/s  ·  about {:.1} h of learning left", if v.phase.is_empty() { "-" } else { &v.phase }, v.examples_done, v.examples_total, v.step, v.tok_s, v.eta_h);
+            cv.text(x + 12, yy, &fit(&line, w - 24), DIM, Size::S16, false);
+            yy += 20;
+            let saved = v.saved_ago_min.map(|m| format!("saved {} min ago", m)).unwrap_or_else(|| "not saved yet".into());
+            let vers = if v.published.is_empty() { "no version published yet".to_string() } else { format!("published as {}", v.published.iter().map(|n| format!("v{}", n)).collect::<Vec<_>>().join(", ")) };
+            let fin = v.final_eval.map(|(a, b)| format!("  ·  final evaluation {:.2} -> {:.2}", a, b)).unwrap_or_default();
+            cv.text(x + 12, yy, &fit(&format!("{}  ·  {}  ·  {:.0} min of training{}", saved, vers, v.train_ms as f32 / 60_000.0, fin), w - 24), DIM, Size::S16, false);
+            yy += 24;
+            // charts: training loss / validation loss per evaluation round
+            let half = (w - 36) / 2;
+            cv.text(x + 12, yy, "training loss (recent steps)", DIM, Size::S16, false);
+            cv.text(x + 24 + half, yy, "validation loss (green: inside the retention budget)", DIM, Size::S16, false);
+            yy += 20;
+            let lmax = v.losses.iter().fold(0.5f32, |a, &b| a.max(b));
+            chart(cv, x + 12, yy, half, 70, &[(&v.losses, AI)], 0.0, lmax, None);
+            let sc: Vec<f32> = v.scores.iter().map(|s| s.1).filter(|x| x.is_finite()).collect();
+            let smax = sc.iter().fold(0.1f32, |a, &b| a.max(b)) * 1.1;
+            let smin = sc.iter().fold(f32::MAX, |a, &b| a.min(b)) * 0.9;
+            chart(cv, x + 24 + half, yy, half, 70, &[(&sc, GOOD)], if smin.is_finite() && smin < smax { smin } else { 0.0 }, smax, None);
+            yy += 82;
+            cv.text(x + 12, yy, "chapter", DIM, Size::S16, true);
+            cv.text(x + w - 330, yy, "examples", DIM, Size::S16, true);
+            cv.text(x + w - 200, yy, "loss start -> now", DIM, Size::S16, true);
+            yy += 20;
+            for c in v.chapters.iter() {
+                let cc = if c.finished { GOOD } else { TEXT };
+                cv.text(x + 12, yy, &fit(&c.name, w - 360), cc, Size::S16, false);
+                cv.text(x + w - 330, yy, &format!("{}/{}{}", c.trained, c.total, if c.pass > 1 { format!(" x{}", c.pass) } else { String::new() }), cc, Size::S16, false);
+                let l = if c.base.is_finite() { format!("{:.2} -> {:.2}{}", c.base, if c.now.is_finite() { c.now } else { c.base }, if c.finished { "  done" } else { "" }) } else { "not measured yet".into() };
+                cv.text(x + w - 200, yy, &l, cc, Size::S16, false);
+                yy += 20;
+            }
+            yy += 6;
+        }
+        let files = self.new_files.clone();
+        for f in files.iter() {
+            let bw = self.button(cv, x + 12, yy, "Import", &format!("learn import /aios/learn/{}", f));
+            cv.text(x + 24 + bw, yy + 4, &fit(&format!("{}  (in /aios/learn)", f), w - bw - 40), TEXT, Size::S16, false);
+            yy += 32;
+        }
+        *y = top + h + files.len() as i32 * 32 + 12;
     }
 }
 
@@ -67,12 +166,18 @@ fn chart(cv: &mut Canvas, x: i32, y: i32, w: i32, h: i32, series: &[(&[f32], cra
 }
 
 impl Surface for Learning {
+    fn click(&mut self, x: i32, y: i32, _b: u8) -> Option<crate::ui::shell::Outcome> {
+        let cmd = self.hits.iter().find(|(hx, hy, hw, hh, _)| x >= *hx && x < hx + hw && y >= *hy && y < hy + hh).map(|h| h.4.clone())?;
+        self.listed_ms = 0;
+        Some(crate::ui::shell::run(&cmd))
+    }
+
     fn title(&self) -> String {
         "Learning Center".into()
     }
 
     fn wheel(&mut self, lines: i32) {
-        self.scroll = (self.scroll + lines * 16).clamp(0, 600);
+        self.scroll = (self.scroll + lines * 16).clamp(0, 1600);
     }
 
     fn render(&mut self, cv: &mut Canvas) {
@@ -83,6 +188,7 @@ impl Surface for Learning {
         let x = 14;
         let w = cv.w - 28;
         let mut y = 10 - self.scroll;
+        self.hits.clear();
         let section = |cv: &mut Canvas, y: &mut i32, t: &str| {
             cv.text(x + 4, *y, t, DIM, Size::S16, true);
             *y += 22;
@@ -106,8 +212,11 @@ impl Surface for Learning {
         }
         y += 82;
 
+        // ---- training package
+        self.package(cv, x, w, &mut y);
+
         // ---- learning run
-        section(cv, &mut y, "LEARNING");
+        section(cv, &mut y, "LEARNING FACTS");
         let ch = 150;
         cv.round_rect(x, y, w, ch + 78, 10, PANEL);
         let head = if ls.active {

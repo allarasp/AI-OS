@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Training package test: a tiny model and a small ZIP package (two
+chapters of chat JSONL, an evaluation file, an audit folder that must be
+skipped) on a second SATA disk. AI-OS imports the package, measures a
+baseline, trains on the AI cores, saves its progress; the machine is then
+switched off (no shutdown) and booted again, and the job must continue
+from the saved step with the saved optimizer state."""
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import zipfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from harness import Vm  # noqa: E402
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+os.chdir(ROOT)
+OUT = "build/test-learnpkg"
+os.makedirs(OUT, exist_ok=True)
+ENGINE = "engine/target/release/aiengine"
+subprocess.run(["cargo", "build", "--release", "--features", "std", "--manifest-path", "engine/Cargo.toml"], check=True, capture_output=True)
+model = os.path.join(OUT, "tiny.gguf")
+subprocess.run([ENGINE, "mktiny", "bytes", model, "--layers", "2", "--dim", "128"], check=True, capture_output=True)
+
+
+def rec(q, a, ch, split, **kw):
+    return json.dumps({"messages": [{"role": "user", "content": q}, {"role": "assistant", "content": a}], "chapter": ch, "split": split, **kw}) + "\n"
+
+
+buf = io.BytesIO()
+with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+    z.writestr("pkg/chapters/01_Colours_train.jsonl", "".join(rec(f"colour {i}?", f"red {i}", 1, "train") for i in range(24)))
+    z.writestr("pkg/chapters/02_Numbers_train.jsonl", "".join(rec(f"number {i}?", f"{i * 7}", 2, "train") for i in range(24)))
+    z.writestr("pkg/chapters/01_Colours_eval.jsonl", "".join(rec(f"which colour {i}?", "red", 1, "eval", paired_case=i) for i in range(4)))
+    z.writestr("pkg/audit/excluded.jsonl", rec("excluded?", "never trained", 1, "train"))
+pkg = os.path.join(OUT, "pkg.zip")
+open(pkg, "wb").write(buf.getvalue())
+
+disk = os.path.join(OUT, "disk.img")
+shutil.copy("build/aios.iso", disk)
+os.truncate(disk, 256 << 20)
+models = os.path.join(OUT, "models.img")
+if os.path.exists(models):
+    os.remove(models)
+open(models, "wb").close()
+os.truncate(models, 128 << 20)
+subprocess.run(["mformat", "-F", "-v", "MODELS", "-i", models, "::"], check=True)
+subprocess.run(["mmd", "-i", models, "::/aios", "::/aios/models", "::/aios/learn"], check=True)
+subprocess.run(["mcopy", "-i", models, model, "::/aios/models/tiny.gguf"], check=True)
+subprocess.run(["mcopy", "-i", models, pkg, "::/aios/learn/pkg.zip"], check=True)
+EXTRA = ["-drive", f"format=raw,file={models},if=none,id=models", "-device", "ide-hd,drive=models,bus=ide.1"]
+fails = []
+
+
+def boot(keep):
+    vm = Vm("sata:" + disk, OUT, 2048, 4, None, EXTRA, keep_vars=keep)
+    if vm.wait_for("AIOS-READY", 180) != "ok":
+        fails.append("boot")
+    time.sleep(1.0)
+    return vm
+
+
+def wait(vm, pat, timeout):
+    for _ in range(timeout):
+        m = re.findall(pat, vm.log())
+        if m or "AI-OS CRASH" in vm.log():
+            return m
+        time.sleep(1)
+    return []
+
+
+vm = boot(False)
+vm.type("set learn_eval_steps=6\n")
+time.sleep(0.5)
+vm.type("learn selftest\n")
+vm.type("llm load\n")
+if vm.wait_for("llm: loaded", 120) != "ok":
+    fails.append("load")
+time.sleep(2)
+vm.type("learn import /aios/learn/pkg.zip\n")
+imp = wait(vm, r"learn: imported [^\n]*", 120)
+print(imp[0] if imp else "no import")
+if not imp or "2 chapters" not in imp[0] or "44 training" not in imp[0]:
+    # 48 training, 2 held out per chapter (n >= 10) -> 44; eval: 2 val + 2 final
+    fails.append("import counts")
+if not wait(vm, r"learn: baseline: [^\n]*", 900):
+    fails.append("baseline")
+steps = wait(vm, r"learn: step (\d+) chapter", 900)
+for _ in range(600):
+    steps = [int(s) for s in re.findall(r"learn: step (\d+) chapter", vm.log())]
+    if steps and max(steps) >= 8:
+        break
+    time.sleep(1)
+if not steps or max(steps) < 8:
+    fails.append("training steps")
+if not re.search(r"learn: step 6: validation", vm.log()):
+    fails.append("evaluation round")
+vm.type("learn save\n")
+saved = []
+for _ in range(120):
+    saved = [int(s) for s in re.findall(r"learn: saved at step (\d+)", vm.log())]
+    if saved and max(saved) >= 8:
+        break
+    time.sleep(1)
+at = max(saved) if saved else 0
+print("saved at step", at)
+if at < 8:
+    fails.append("save")
+vm.shot("before-poweroff")
+log1 = vm.log()
+# power off without shutting down
+vm.proc.kill()
+vm.proc.wait()
+# the id comes from the file name (pkg.zip -> pkg)
+st = subprocess.run(["mdir", "-i", models, "::/aios/learn/pkg"], capture_output=True, text=True).stdout
+if "state" not in st or "job" not in st:
+    fails.append("state files on disk")
+vm = boot(True)
+vm.type("llm load\n")
+res = wait(vm, r"learn: resumed pkg at step (\d+)", 300)
+print("resumed at step", res[0] if res else "none")
+if not res or int(res[0]) != at:
+    fails.append("resume step")
+more = []
+for _ in range(600):
+    more = [int(s) for s in re.findall(r"learn: step (\d+) chapter", vm.log())]
+    if more:
+        break
+    time.sleep(1)
+if not more or min(more) != at + 1:
+    fails.append(f"continued at {min(more) if more else None}, expected {at + 1}")
+vm.type("open learning\n")
+time.sleep(2)
+vm.shot("learning-center")
+log = vm.log()
+if "self-test FAILED" in log1 or "AI core fault" in log1 + log or "AI-OS CRASH" in log1 + log:
+    fails.append("fault or self-test")
+vm.quit()
+print("training package test:", "PASS" if not fails else "FAIL " + ", ".join(fails))

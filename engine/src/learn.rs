@@ -88,6 +88,26 @@ pub fn answer_nll(pool: &dyn Pool, m: &Model, lora: Option<&LoraSet>, e: &Exampl
     if n == 0 { 0.0 } else { nll / n as f32 }
 }
 
+/// `answer_nll` after a saved context (the system prompt's KV cache, as
+/// `Session::save_prefix` wrote it with `key`): the example is scored in
+/// the setting it is used in.
+pub fn answer_nll_after(pool: &dyn Pool, m: &Model, lora: Option<&LoraSet>, prefix: &[u8], key: u64, prefix_len: usize, e: &Example) -> f32 {
+    let mut s = m.session(prefix_len + e.toks.len() + 8);
+    if !s.load_prefix(prefix, key) {
+        return f32::INFINITY;
+    }
+    let Ok(lg) = m.forward_with(pool, &mut s, &e.toks, true, ad(lora)) else { return f32::INFINITY };
+    let v = m.cfg.vocab;
+    let (mut nll, mut n) = (0f32, 0);
+    for i in 0..e.toks.len().saturating_sub(1) {
+        if e.mask[i + 1] {
+            nll -= sampler::log_prob(&lg[i * v..(i + 1) * v], e.toks[i + 1]);
+            n += 1;
+        }
+    }
+    if n == 0 { 0.0 } else { nll / n as f32 }
+}
+
 /// Perplexity of plain text in windows of `ctx` (scores the second half of
 /// each window).
 pub fn text_ppl(pool: &dyn Pool, m: &Model, lora: Option<&LoraSet>, toks: &[u32], ctx: usize) -> f32 {

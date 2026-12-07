@@ -36,6 +36,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("mkdir", "mkdir <path>: create a folder"),
     ("write", "write <path> <text>: create or replace a text file"),
     ("disks", "SATA disks and the AI-OS boot files on them"),
+    ("learn", "learn [import <path> | use <package> | pause | resume | save]: training packages the local AI learns in the background"),
     ("open", "open <app | address | search words>: e.g. open err.ee"),
     ("ping", "ping [ip|host]: test the network path (default: the gateway)"),
     ("dev", "remote development from Claude Code: status, 'dev unpair'"),
@@ -553,6 +554,7 @@ pub fn run(line: &str) -> Outcome {
             }
         }
         "llm" | "local" => llm(rest),
+        "learn" | "study" => learn_cmd(rest),
         "remember" => match crate::ai::knowledge::remember(rest, "user") {
             Ok(id) => Outcome::Entries(vec![e(Kind::Good, "memory", vec![format!("remembered as fact #{}; the local AI uses it from now on", id), "it is learned into the model's weights when the machine is idle (or now: 'llm learn')".into()])]),
             Err(m) => Outcome::Entries(vec![e(Kind::Warn, "memory", vec![m])]),
@@ -841,4 +843,87 @@ pub fn pretty(j: &str) -> String {
         }
     }
     o
+}
+
+/// `learn`: training packages (see ai::packages, ai::school).
+fn learn_cmd(rest: &str) -> Outcome {
+    use crate::ai::{local, packages, school};
+    let (sub, arg) = rest.trim().split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((rest.trim(), ""));
+    let ok = |l: Vec<String>| Outcome::Entries(vec![e(Kind::Good, "learning", l)]);
+    let err = |m: String| Outcome::Entries(vec![e(Kind::Error, "learning", vec![m])]);
+    match sub {
+        "import" | "add" => {
+            if arg.is_empty() {
+                return err("usage: learn import <zip, folder, .jsonl or .txt> (e.g. /aios/learn/package.zip)".into());
+            }
+            let (vol, path) = crate::fs::parse_path(arg);
+            let vol = if arg.contains(':') { vol } else { crate::ai::knowledge::data_vol() };
+            match local::submit(local::Req::Import { vol, path }) {
+                Ok(()) => ok(vec!["importing on the AI cores...".into()]),
+                Err(m) => err(m),
+            }
+        }
+        "use" | "start" => match local::submit(local::Req::UsePackage { id: arg.to_string() }) {
+            Ok(()) => ok(vec![format!("switching to package '{}'...", arg)]),
+            Err(m) => err(m),
+        },
+        "pause" | "stop" => {
+            school::PAUSED.store(true, core::sync::atomic::Ordering::Release);
+            local::kick();
+            ok(vec!["learning paused (progress is saved); 'learn resume' continues".into()])
+        }
+        "resume" | "continue" => {
+            school::PAUSED.store(false, core::sync::atomic::Ordering::Release);
+            local::kick();
+            ok(vec!["learning continues when the AI cores are free".into()])
+        }
+        "save" => match local::submit(local::Req::SaveJob) {
+            Ok(()) => ok(vec!["saving the learning progress...".into()]),
+            Err(m) => err(m),
+        },
+        "selftest" => match packages::selftest() {
+            Ok(()) => {
+                crate::info!("learn: package importer self-test ok");
+                ok(vec!["package importer self-test ok".into()])
+            }
+            Err(m) => {
+                crate::warn!("learn: package importer self-test FAILED: {}", m);
+                err(format!("package importer self-test FAILED: {}", m))
+            }
+        },
+        _ => {
+            let v = school::view();
+            let dv = crate::ai::knowledge::data_vol();
+            let (ids, new) = packages::listing(dv);
+            let mut l = Vec::new();
+            if v.state.is_empty() {
+                l.push(match school::active_id(dv) {
+                    Some(id) => format!("package '{}' is active; it starts when a model is loaded", id),
+                    None => "no package is being learned".into(),
+                });
+            } else {
+                l.push(format!("{}: {}{}", v.title, v.state, if v.reason.is_empty() { String::new() } else { format!(" ({})", v.reason) }));
+                if !v.phase.is_empty() {
+                    l.push(v.phase.clone());
+                }
+                l.push(format!("step {}  ·  {} / {} examples  ·  {:.1} tokens/s  ·  about {:.1} h left", v.step, v.examples_done, v.examples_total, v.tok_s, v.eta_h));
+                if v.base_score.is_finite() && v.base_score > 0.0 {
+                    l.push(format!("validation loss {:.3} at the start, best {:.3}; retention {:.3} (limit {:.3}), perplexity {:.2} (limit {:.2})", v.base_score, v.best_score, v.retention.1, v.retention.2, v.ppl.1, v.ppl.2));
+                }
+                if let Some(m) = v.saved_ago_min {
+                    l.push(format!("last saved {} min ago; versions published: {:?}", m, v.published));
+                }
+                for c in v.chapters.iter() {
+                    l.push(format!("  {:<34} {:>4}/{:<4} pass {}  loss {:.2} -> {:.2}{}", c.name, c.trained, c.total, c.pass, c.base, c.now, if c.finished { "  finished" } else { "" }));
+                }
+            }
+            if !ids.is_empty() {
+                l.push(format!("imported: {}", ids.join(", ")));
+            }
+            if !new.is_empty() {
+                l.push(format!("in /aios/learn, not imported yet: {} ('learn import /aios/learn/<name>')", new.join(", ")));
+            }
+            Outcome::Entries(vec![e(Kind::Ai, "learning", l)])
+        }
+    }
 }

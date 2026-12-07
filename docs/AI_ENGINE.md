@@ -184,6 +184,54 @@ See docs/AI_V2_DESIGN.md. In short:
   version; personal learning continues from the active adapter.
 - `tools/aios get <path>` downloads a file from the device.
 
+## Training packages (background learning, 2026-12-07)
+
+Material the user gives the AI to learn from: a ZIP, a folder, chat JSONL
+(`{"messages":[...]}`, also prompt/response and question/answer objects)
+or `Q:`/`A:` text. Copy it into `/aios/learn` (`tools/aios put pkg.zip
+/aios/learn/`) and press Import in the Learning Center (or `learn import
+<path>`).
+
+* **Import** (`ai/packages.rs`): the original stays untouched. Folders
+  named audit, source*, original*, tools and scripts are skipped; chat
+  JSONL wins over other renderings of the same material; duplicates are
+  removed; a training example that is also an evaluation example is
+  dropped; `split` (train / validation / eval / test / final, with
+  `paired_case` halves) and `chapter` are honoured, and 5 % of each
+  chapter's training examples are held out. The V2.0 example package:
+  9,037 training conversations became 8,589 training + 448 held out, 56
+  validation and 56 final evaluation; 9,261 duplicate copies removed.
+* **The job** (`ai/school.rs`) runs on the AI cores whenever no request is
+  waiting, one unit of work at a time; a question stops a training step
+  mid-way (the `Abortable` pool) and it is repeated afterwards. While the
+  machine is in use, the service core stays with the pages. Multi-turn
+  conversations are trained after the real system prompt (prefix KV) with
+  loss only on the assistant's turns (`train::encode_chat`), continuing
+  from the active adapter.
+* **Strategy:** the model's own answers to general prompts are recorded
+  first (replay, 1 step in 3) and every chapter is measured (validation
+  loss, retention, perplexity, the final set). Chapters above the average
+  loss are picked more often; a chapter is finished after a full pass once
+  its loss stops improving (at most two passes). Every 60 steps
+  (`learn_eval_steps`) an evaluation round runs; an improvement inside the
+  retention budget is published as a new version (used by the chat at
+  once, `llm rollback` undoes it); twice over budget returns to the best
+  weights with half the learning rate. The final set is only reported.
+* **Persistence:** every 20 minutes (`learn_ckpt_min`), on `learn save`,
+  before reboot, shutdown and hot deploy: the adapter in f32 and the
+  AdamW moments in bf16 (`LoraSet::save_state`, 132 MB for the 4B, written
+  in about 0.5 s, checksummed), the progress (chapter cursors, RNG, scores)
+  and the replay answers. FAT32 replacement writes the new clusters before
+  switching the directory entry, so a power cut leaves the old or the new
+  state. After boot the job continues where it was (tested in QEMU with a
+  killed VM, `tools/test_learnpkg.py`, and on the EliteDesk).
+
+Measured on the EliteDesk (Qwen3-4B Q4_K_M, 2 AI cores + service core):
+recording the replay answers 5.5 min and the baseline (152 items) 16 min,
+once per package; training about 2.3 tokens/s (15 to 60 s per example),
+so one pass over the V2.0 package takes about 90 hours of AI-core time.
+Faster training kernels are the next step.
+
 ## Commands
 
 ```
@@ -196,13 +244,16 @@ llm good | llm bad  rate the last answer (good ones become training data)
 claude <question>   ask Claude directly
 llm learn           learn the verified facts now (otherwise: when idle)
 llm versions        learning history; llm rollback
+learn import <path> import a training package; learn: status
+learn pause|resume  pause the package job; learn save; learn use <id>
 open learning       the Learning Center
 tools/aios put model.gguf /aios/models/     upload a model from the PC
 ```
 
 Config: `llm_model`, `llm_autoload` (on), `llm_ctx` (4096), `llm_temp` (0.3),
 `ai_route` (local), `home_country` (weather place names), `ai_cores`,
-`learn_auto` (on), `learn_idle_min` (10).
+`learn_auto` (on), `learn_idle_min` (10), `learn_eval_steps` (60),
+`learn_ckpt_min` (20).
 
 ## Next steps
 

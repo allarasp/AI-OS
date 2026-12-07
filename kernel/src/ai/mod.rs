@@ -30,6 +30,8 @@ pub mod claude;
 pub mod cores;
 pub mod knowledge;
 pub mod local;
+pub mod packages;
+pub mod school;
 pub mod sse;
 
 pub fn key_changed() {

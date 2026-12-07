@@ -128,7 +128,8 @@ gated LoRA learning (replay, held-out eval, retention budget, rollback),
 idle-time learning, reflexes, fact memory and the Learning Center. The order,
 by what each step unlocks:
 
-1. **Training packages with resumable background learning.** Import a ZIP,
+1. **Training packages with resumable background learning** (first
+   version done, 2026-12-07; see AI_ENGINE.md "Training packages"). Import a ZIP,
    folder, JSONL or text into `/aios/learn/<package>/` (originals kept
    unchanged, checksummed). An importer recognises messages-JSONL, Q/A text
    and plain documents, chapters, train/eval splits and metadata, removes
@@ -198,7 +199,7 @@ boundary so a discrete GPU can be added on other machines.
 | 6 | Media | Intel HDA audio, PNG/JPEG/WebP, Opus/AAC, VP9/AV1 software decode, video player, YouTube client |
 | 7 | Web | Reader browser with full CA root store, images, POST forms, cookies, history, bookmarks, password vault (done); styled view from page CSS: fonts, cascade, block/inline/float/flex/grid/table layout (done); JavaScript with a DOM and ES modules, scripts on a service core (done); SVG (done); next: `<video>` |
 | 7b | Native AI (first version done) | Own inference engine and training (LoRA), gated continual learning, memory, Learning Center ([AI_ENGINE.md](AI_ENGINE.md)); next: f16 KV cache, Q4_K kernels for 1.7B/4B models, semantic retrieval, web research into unverified facts, engine memory isolation, from-scratch pretraining |
-| 7c | Self-managing AI (planned, see decision 7) | Training packages with resumable background learning; faster training kernels; resource governor and hardware profile; engine isolation; research queue; Learning Center as control panel |
+| 7c | Self-managing AI (started, see decision 7) | Training packages with resumable background learning (done); service core yields to pages while in use (done); faster training kernels; resource governor and hardware profile; engine isolation; research queue; Learning Center as control panel |
 | 8 | Native coding agent | Claude Code-style environment over the object store and Wasm toolchain; then the Node compatibility layer |
 | 9 | Games | Small native titles on the toolkit; later a Wasm game API with audio and gamepad |
 | ∞ | Optimisation | Wasm→x86-64 compiler, interrupts instead of polling (MSI-X), per-core work placement by the AI, GPU compute (postponed: see decision 7) |

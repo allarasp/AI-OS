@@ -12,6 +12,26 @@ pub trait Pool: Sync {
     fn run(&self, f: &(dyn Fn(usize) + Sync));
 }
 
+/// A pool that stops handing out work once `stop()` is true: the
+/// computation in progress then finishes within one parallel job, with
+/// meaningless results that the caller must discard (used to give the cores
+/// back mid-way through a training step when the user needs the AI).
+pub struct Abortable<'a> {
+    pub inner: &'a dyn Pool,
+    pub stop: &'a (dyn Fn() -> bool + Sync),
+}
+
+impl Pool for Abortable<'_> {
+    fn threads(&self) -> usize {
+        self.inner.threads()
+    }
+    fn run(&self, f: &(dyn Fn(usize) + Sync)) {
+        if !(self.stop)() {
+            self.inner.run(f)
+        }
+    }
+}
+
 /// Runs everything on the calling thread.
 pub struct Serial;
 
