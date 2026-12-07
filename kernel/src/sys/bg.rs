@@ -45,6 +45,10 @@ pub fn init() {
 
 fn main_loop(_cpu: usize, _arg: u64) {
     loop {
+        // the AI's parallel kernels first: its other cores wait for us
+        if crate::ai::cores::bg_step() {
+            continue;
+        }
         crate::arch::interrupts_disable();
         let job = QUEUE.lock().pop_front();
         match job {
@@ -53,10 +57,30 @@ fn main_loop(_cpu: usize, _arg: u64) {
                 j();
                 JOBS.fetch_add(1, Ordering::Relaxed);
             }
-            // the queue was empty with interrupts off: sti;hlt is atomic,
-            // so the wake-up IPI of a later push cannot be missed
-            None => crate::arch::sti_hlt(),
+            None => match crate::ai::cores::bg_helping() {
+                // watch the AI's job counter: a store to it or an
+                // interrupt (our wake-up IPI) ends the wait
+                Some(gen) => unsafe {
+                    core::arch::asm!("monitor", in("rax") gen as *const _ as u64, in("ecx") 0, in("edx") 0, options(nostack));
+                    if gen.load(Ordering::Acquire) == crate::ai::cores::bg_seen() && QUEUE.lock().is_empty() {
+                        core::arch::asm!("sti; mwait", in("eax") 0x20u32, in("ecx") 0u32, options(nostack));
+                    } else {
+                        crate::arch::interrupts_enable();
+                    }
+                },
+                // the queue was empty with interrupts off: sti;hlt is
+                // atomic, so the wake-up IPI of a later push is not missed
+                None => crate::arch::sti_hlt(),
+            },
         }
+    }
+}
+
+/// Wake the service core (it re-checks its queue and the AI's jobs).
+pub fn wake() {
+    let a = APIC.load(Ordering::Acquire);
+    if a != u32::MAX {
+        crate::arch::apic::send_ipi(a, crate::arch::smp::VEC_WAKE as u32);
     }
 }
 

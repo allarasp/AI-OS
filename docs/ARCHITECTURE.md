@@ -72,10 +72,13 @@ otherwise idles (`hlt`, `mwait` or polling: a tunable).
   a job loop (`run_on_all`), sleeping in `mwait`/`hlt` until an IPI.
 * **Core layout** (4 cores): CPU 0 runs the UI loop; CPU 1 is the *service
   core* (`sys::bg`, claimed at boot) that runs web pages' scripts and style
-  work; the rest are the AI cores (`ai::cores`). `bg_core=off` gives the
-  service core to the AI. Measured on the EliteDesk (one DIMM, single
-  channel): generation 5.6 tok/s with 2 or 3 AI cores (memory bound),
-  prompt processing 9.9 vs 14.6 tok/s.
+  work and, between its own jobs, joins the AI's parallel kernels as an
+  extra worker (`cores::bg_step`, `bg_ai=off` stops that); the rest are the
+  AI cores (`ai::cores`). `bg_core=off` gives CPU 1 to the AI outright.
+  Measured on the EliteDesk, Qwen3 4B Q4_K_M, generation tok/s:
+  one DIMM (single channel) 5.6 with 2 or 3 cores; 8 + 4 GB DIMMs (flex
+  dual channel) 5.9 with 2 cores, 7.9 with 3, 7.8 with 2 + the shared
+  service core (prompt processing 14.7 tok/s).
 * **Service core jobs**: the browser moves a page's whole engine (scripts,
   DOM, form values, cascade) to the service core as one parcel and keeps
   drawing the last layout; clicks and keys that arrive meanwhile are queued

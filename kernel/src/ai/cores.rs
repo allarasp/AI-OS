@@ -30,6 +30,10 @@ pub static FAULTED: AtomicBool = AtomicBool::new(false);
 static FAULT_MSG: IrqLock<[u8; 256]> = IrqLock::new([0; 256]);
 static FAULT_LEN: AtomicUsize = AtomicUsize::new(0);
 static HAS_MWAIT: AtomicBool = AtomicBool::new(false);
+/// The service core's worker id while it helps the AI (0 = it does not)
+static BG_WID: AtomicUsize = AtomicUsize::new(0);
+/// the last job generation the service core has seen
+static BG_SEEN: AtomicU64 = AtomicU64::new(0);
 
 /// Parallel pool over the AI cores (only the leader calls `run`).
 pub struct CorePool;
@@ -54,6 +58,10 @@ impl Pool for CorePool {
                 // a worker died mid-job: our stack data may still be in use,
                 // so never return into the computation
                 park();
+            }
+            if BG_WID.load(Ordering::Relaxed) != 0 && crate::sys::bg::faulted() {
+                // the service core crashed while helping: same containment
+                fault("the service core crashed during an AI job");
             }
             core::hint::spin_loop();
         }
@@ -104,6 +112,41 @@ fn worker(_cpu: usize, wid: u64) {
     }
 }
 
+/// Called by the service core between its own jobs: run the AI's current
+/// parallel job if there is a new one. True when it ran one.
+pub fn bg_step() -> bool {
+    let wid = BG_WID.load(Ordering::Acquire);
+    if wid == 0 {
+        return false;
+    }
+    let g = GEN.load(Ordering::Acquire);
+    if g == BG_SEEN.load(Ordering::Acquire) {
+        return false;
+    }
+    BG_SEEN.store(g, Ordering::Release);
+    if !RUN.load(Ordering::Acquire) || FAULTED.load(Ordering::Relaxed) {
+        return false;
+    }
+    let (data, meta) = (JOB_DATA.load(Ordering::Acquire), JOB_META.load(Ordering::Acquire));
+    let f: &(dyn Fn(usize) + Sync) = unsafe { core::mem::transmute((data, meta)) };
+    f(wid);
+    DONE.fetch_add(1, Ordering::AcqRel);
+    true
+}
+
+/// The service core helps the AI: sleep watching for its next job.
+pub fn bg_helping() -> Option<&'static AtomicU64> {
+    if BG_WID.load(Ordering::Acquire) != 0 && HAS_MWAIT.load(Ordering::Relaxed) {
+        Some(&GEN)
+    } else {
+        None
+    }
+}
+
+pub fn bg_seen() -> u64 {
+    BG_SEEN.load(Ordering::Acquire)
+}
+
 /// Claim up to `want` cores and start `leader` on the first one.
 /// Returns the number of AI cores (0 = none free).
 pub fn start(want: usize, leader: fn(usize, u64)) -> usize {
@@ -119,8 +162,17 @@ pub fn start(want: usize, leader: fn(usize, u64)) -> usize {
     for (i, &c) in got.iter().enumerate().take(APIC_IDS.len()) {
         APIC_IDS[i].store(crate::arch::smp::apic_of(c), Ordering::Relaxed);
     }
-    WORKERS.store(got.len() - 1, Ordering::Relaxed);
+    // the service core helps with the parallel kernels between its own
+    // jobs (memory is fast enough that a third core pays off)
+    let bg = HAS_MWAIT.load(Ordering::Relaxed) && crate::sys::bg::available() && crate::sys::config::get("bg_ai").map(|v| v != "off").unwrap_or(true);
+    BG_SEEN.store(GEN.load(Ordering::Acquire), Ordering::Release);
+    BG_WID.store(if bg { got.len() } else { 0 }, Ordering::Release);
+    WORKERS.store(got.len() - 1 + bg as usize, Ordering::Relaxed);
     RUN.store(true, Ordering::Release);
+    if bg {
+        // it may be asleep in hlt, deaf to the job counter
+        crate::sys::bg::wake();
+    }
     for (i, &c) in got.iter().enumerate().skip(1) {
         crate::arch::smp::start_on(c, worker, i as u64);
     }
@@ -133,6 +185,7 @@ pub fn start(want: usize, leader: fn(usize, u64)) -> usize {
 /// Ask the leader and workers to finish; `reap` gives the cores back.
 pub fn stop() {
     RUN.store(false, Ordering::Release);
+    BG_WID.store(0, Ordering::Release);
     GEN.fetch_add(1, Ordering::AcqRel);
 }
 
