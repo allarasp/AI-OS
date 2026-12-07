@@ -142,6 +142,16 @@ by what each step unlocks:
    facts go to memory, skills and language go to weights. A package's own
    small eval sets (the V2.0 example has 8 per chapter) are topped up by
    holding out 5 % of each chapter, never trained on.
+   Gaps the V2.0 package's guide found in the engine, all still true:
+   `train` and `learn` cannot resume from a checkpoint; `learn` ignores
+   `--rank`; there is no messages-JSONL importer, so multi-turn
+   conversations are flattened into one quoted user message (needed: render
+   real turns with `chat::render` and mask the loss on user and tool tokens);
+   a general adapter and a tools adapter cannot be combined (needed: one
+   adapter trained on both, or continued training from the active one).
+   The package already ships what the gate needs (`replay_prompts.txt`,
+   `retention_text.txt`, a validation set for choosing checkpoints and a
+   final set kept out of selection); the importer uses them when present.
    Cost: the V2.0 example package is 9,037 conversations of about 70
    tokens, about 630k tokens per pass. A 4B step of 175 tokens took 25 s on
    the development PC (12 threads); scaled to the EliteDesk's 3 AI cores
