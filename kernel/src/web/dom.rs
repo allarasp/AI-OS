@@ -505,6 +505,12 @@ impl Builder {
         self.dom.add(cur, Kind::Text(t.to_string()));
     }
 
+    /// Comments are kept: scripts index childNodes and expect them.
+    fn comment(&mut self, t: &str) {
+        let cur = self.cur();
+        self.dom.add(cur, Kind::Comment(t.to_string()));
+    }
+
     fn start(&mut self, tag: &str, attrs: Vec<(String, String)>) -> Option<NodeId> {
         match tag {
             "html" => {
@@ -634,7 +640,9 @@ pub fn parse(src: &str) -> Dom {
             b.text(&decode_entities(&src[text_start..i]));
         }
         if src[i..].starts_with("<!--") {
-            i = src[i + 4..].find("-->").map(|p| i + 4 + p + 3).unwrap_or(bytes.len());
+            let end = src[i + 4..].find("-->").map(|p| i + 4 + p).unwrap_or(bytes.len());
+            b.comment(&src[i + 4..end]);
+            i = (end + 3).min(bytes.len());
             text_start = i;
             continue;
         }

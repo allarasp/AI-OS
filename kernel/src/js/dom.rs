@@ -395,8 +395,17 @@ pub fn install(js: &mut Js, page: &Shared) {
         let on = a.get(1).map(|v| c.truthy(*v)).unwrap_or(false);
         let mut pg = p.borrow_mut();
         let n = node(c, a, 0, &pg.dom)?;
-        pg.values.insert(n, String::from(if on { "on" } else { "off" }));
-        pg.touched(n, false);
+        // only checkboxes and radio buttons have a checked state (the
+        // values map holds text for the other controls)
+        let ty = pg.dom.elem(n).and_then(|e| e.attr("type")).unwrap_or("").to_ascii_lowercase();
+        if ty != "checkbox" && ty != "radio" {
+            return Ok(UNDEFINED);
+        }
+        let v = String::from(if on { "on" } else { "off" });
+        if pg.values.get(&n) != Some(&v) {
+            pg.values.insert(n, v);
+            pg.touched(n, false);
+        }
         Ok(UNDEFINED)
     });
     // ---- geometry from the last layout

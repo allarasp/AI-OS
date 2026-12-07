@@ -6,6 +6,7 @@
 //! Everything runs on the UI core with a time budget per call.
 
 use super::dom::{PageState, Shared};
+use super::modules::{self, Modules};
 use super::{JSValue, Js};
 use crate::net::web::{self, Url};
 use crate::sys::sync::IrqLock;
@@ -23,6 +24,9 @@ const MEM_LIMIT: usize = 256 << 20;
 const SCRIPT_MS: u64 = 4000;
 /// Time for timers per frame.
 const TIMER_MS: u64 = 30;
+/// Stack for running scripts, and how much of it the engine may use.
+const JS_STACK: usize = 8 << 20;
+const JS_STACK_USE: usize = 7 << 20;
 /// Biggest script that is run.
 const MAX_SCRIPT: usize = 12 << 20;
 
@@ -40,6 +44,8 @@ struct Job {
     /// None while downloading; Some(None) failed
     code: Option<Option<String>>,
     done: bool,
+    /// an ES module: its name in the module map
+    module: Option<String>,
 }
 
 type Fetched = Arc<IrqLock<Vec<(usize, Option<String>)>>>;
@@ -47,6 +53,9 @@ type NetDone = Arc<IrqLock<Vec<(u32, Result<web::Page, String>)>>>;
 
 /// Code typed in the shell (`jspage`) for the page on screen.
 pub static CONSOLE_IN: IrqLock<Vec<String>> = IrqLock::new(Vec::new());
+/// The page `jspage` talks to: the one opened last.
+static CONSOLE_PAGE: IrqLock<u64> = IrqLock::new(0);
+static NEXT_PAGE: IrqLock<u64> = IrqLock::new(1);
 
 /// What scripts asked of the browser.
 #[derive(Default)]
@@ -64,7 +73,12 @@ pub struct Effects {
 }
 
 pub struct PageScripts {
+    id: u64,
     js: Js,
+    /// the stack scripts run on
+    stack: Vec<u8>,
+    /// ES modules (boxed: the engine keeps a pointer to it)
+    modules: modules::Shared,
     page: Shared,
     /// globalThis[Symbol.for('aios')]
     hooks: JSValue,
@@ -85,15 +99,83 @@ pub struct PageScripts {
     in_flight: usize,
 }
 
-fn runnable(dom: &Dom, n: NodeId) -> bool {
-    let Some(e) = dom.elem(n) else { return false };
+#[derive(PartialEq)]
+enum ScriptKind {
+    Classic,
+    Module,
+    ImportMap,
+    Other,
+}
+
+fn script_kind(dom: &Dom, n: NodeId) -> ScriptKind {
+    let Some(e) = dom.elem(n) else { return ScriptKind::Other };
     if e.tag != "script" {
-        return false;
+        return ScriptKind::Other;
     }
     let ty = e.attr("type").unwrap_or("").trim().to_ascii_lowercase();
-    // no ES modules yet: run the nomodule fallbacks instead
-    let classic = ty.is_empty() || matches!(ty.as_str(), "text/javascript" | "application/javascript" | "text/ecmascript" | "application/ecmascript" | "application/x-javascript" | "text/jscript" | "javascript");
-    classic
+    match ty.as_str() {
+        "module" => ScriptKind::Module,
+        "importmap" => ScriptKind::ImportMap,
+        // modules work, so the nomodule fallbacks are skipped as browsers do
+        _ if e.attr("nomodule").is_some() => ScriptKind::Other,
+        "" | "text/javascript" | "application/javascript" | "text/ecmascript" | "application/ecmascript" | "application/x-javascript" | "text/jscript" | "javascript" => ScriptKind::Classic,
+        _ => ScriptKind::Other,
+    }
+}
+
+fn runnable(dom: &Dom, n: NodeId) -> bool {
+    matches!(script_kind(dom, n), ScriptKind::Classic | ScriptKind::Module)
+}
+
+/// The job for script element `n` (`added`: inserted by a script).
+fn make_job(dom: &Dom, n: NodeId, base: &Url, mods: &RefCell<Modules>, added: bool) -> Job {
+    let e = dom.elem(n).unwrap();
+    let src = e.attr("src").map(|s| s.trim()).filter(|s| !s.is_empty());
+    let module = script_kind(dom, n) == ScriptKind::Module;
+    let when = if module {
+        if e.attr("async").is_some() || added {
+            When::Async
+        } else {
+            When::Defer
+        }
+    } else if added {
+        When::Async
+    } else {
+        match src {
+            Some(_) if e.attr("async").is_some() => When::Async,
+            Some(_) if e.attr("defer").is_some() => When::Defer,
+            _ => When::Sync,
+        }
+    };
+    let mut job = Job { node: n, when, url: None, code: None, done: false, module: None };
+    if module {
+        let name = match src {
+            Some(s) => base.join(s).map(|u| u.to_string()),
+            // an inline module is named after its place, for relative imports
+            None => base.join(&alloc::format!("__inline_module_{}.js", n)).map(|u| u.to_string()),
+        };
+        match name {
+            Some(name) => {
+                if src.is_some() {
+                    mods.borrow_mut().want(&name);
+                } else {
+                    mods.borrow_mut().add_source(&name, dom.text_content(n));
+                }
+                job.module = Some(name);
+                job.code = Some(Some(String::new()));
+            }
+            None => job.code = Some(None),
+        }
+        return job;
+    }
+    match src {
+        Some(s) => match base.join(s) {
+            Some(u) => job.url = Some(u),
+            None => job.code = Some(None),
+        },
+        None => job.code = Some(Some(dom.text_content(n))),
+    }
+    job
 }
 
 impl PageScripts {
@@ -119,26 +201,15 @@ impl PageScripts {
             Ok(v) => v,
             Err(_) => return None,
         };
-        let fetched: Fetched = Arc::new(IrqLock::new(Vec::new()));
-        let mut jobs = Vec::new();
-        for n in scripts {
-            let e = dom.elem(n).unwrap();
-            let src = e.attr("src").map(|s| s.trim()).filter(|s| !s.is_empty());
-            let when = match src {
-                Some(_) if e.attr("async").is_some() => When::Async,
-                Some(_) if e.attr("defer").is_some() => When::Defer,
-                _ => When::Sync,
-            };
-            let mut job = Job { node: n, when, url: None, code: None, done: false };
-            match src {
-                Some(s) => match base.join(s) {
-                    Some(u) => job.url = Some(u),
-                    None => job.code = Some(None),
-                },
-                None => job.code = Some(Some(dom.text_content(n))),
+        let mods: modules::Shared = alloc::boxed::Box::new(RefCell::new(Modules::new(url.clone())));
+        modules::install(&mut js, &mods);
+        for n in dom.elements() {
+            if script_kind(dom, n) == ScriptKind::ImportMap {
+                mods.borrow_mut().add_import_map(&dom.text_content(n), base);
             }
-            jobs.push(job);
         }
+        let fetched: Fetched = Arc::new(IrqLock::new(Vec::new()));
+        let jobs: Vec<Job> = scripts.into_iter().map(|n| make_job(dom, n, base, &mods, false)).collect();
         let alive = Arc::new(IrqLock::new(true));
         let wake = Arc::new(IrqLock::new(0u64));
         // the waker: a redraw when the next timer is due
@@ -155,7 +226,7 @@ impl PageScripts {
                 }
             });
         }
-        let mut ps = PageScripts { js, page, hooks, jobs, fetched, net: Arc::new(IrqLock::new(Vec::new())), wake, alive, timer_at: 0, phase: 0, started: t0, ran: 0, errors: 0, ms: 0, in_flight: 0 };
+        let mut ps = PageScripts { id: { let mut n = NEXT_PAGE.lock(); *n += 1; *CONSOLE_PAGE.lock() = *n; *n }, js, stack: alloc::vec![0u8; JS_STACK], modules: mods, page, hooks, jobs, fetched, net: Arc::new(IrqLock::new(Vec::new())), wake, alive, timer_at: 0, phase: 0, started: t0, ran: 0, errors: 0, ms: 0, in_flight: 0 };
         for i in 0..ps.jobs.len() {
             ps.fetch(i);
         }
@@ -198,8 +269,23 @@ impl PageScripts {
             pg.viewport = view.size;
         }
         let t0 = crate::time::uptime_ms();
-        let r = f(self);
-        self.js.run_jobs();
+        let mut stack = core::mem::take(&mut self.stack);
+        let mut f = Some(f);
+        let mut out: Option<R> = None;
+        {
+            let me = &mut *self;
+            let mut run = || {
+                me.js.set_max_stack(JS_STACK_USE);
+                if let Some(f) = f.take() {
+                    out = Some(f(me));
+                }
+                me.js.run_jobs();
+                me.js.set_max_stack(256 * 1024);
+            };
+            super::on_stack(&mut stack, &mut run);
+        }
+        self.stack = stack;
+        let r = out.unwrap();
         self.ms += crate::time::uptime_ms() - t0;
         let mut pg = self.page.borrow_mut();
         *dom = core::mem::take(&mut pg.dom);
@@ -234,17 +320,8 @@ impl PageScripts {
             if self.jobs.iter().any(|j| j.node == n) || !runnable(dom, n) {
                 continue;
             }
-            let e = dom.elem(n).unwrap();
-            let src = e.attr("src").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
             let base = self.page.borrow().url.clone();
-            let mut job = Job { node: n, when: When::Async, url: None, code: None, done: false };
-            match src {
-                Some(s) => match base.join(&s) {
-                    Some(u) => job.url = Some(u),
-                    None => job.code = Some(None),
-                },
-                None => job.code = Some(Some(dom.text_content(n))),
-            }
+            let job = make_job(dom, n, &base, &self.modules, true);
             self.jobs.push(job);
             let i = self.jobs.len() - 1;
             self.fetch(i);
@@ -280,7 +357,60 @@ impl PageScripts {
         }
     }
 
+    fn job_ready(&self, i: usize) -> bool {
+        let j = &self.jobs[i];
+        match &j.module {
+            Some(m) => self.modules.borrow().ready(m),
+            None => j.code.is_some(),
+        }
+    }
+
+    fn run_module(&mut self, i: usize, name: String) {
+        self.jobs[i].done = true;
+        let page_url = self.page.borrow().url.to_string();
+        let t0 = crate::time::uptime_ms();
+        self.js.set_deadline(SCRIPT_MS);
+        let p = modules::run(&mut self.js, &page_url, &name);
+        self.js.run_jobs();
+        self.js.set_deadline(0);
+        let c = self.js.ctx;
+        let err = if p.is_exception() {
+            Some(c.take_exception())
+        } else if modules::promise_state(&c, p) == 2 {
+            let r = modules::promise_result(&c, p);
+            let mut msg = c.to_string(r);
+            if r.is_object() {
+                let st = c.get(r, "stack");
+                if !st.is_undefined() {
+                    msg.push('\n');
+                    msg.push_str(&c.to_string(st));
+                }
+                c.free(st);
+            }
+            c.free(r);
+            Some(msg)
+        } else {
+            None
+        };
+        if !p.is_exception() {
+            c.free(p);
+        }
+        if let Some(e) = err {
+            self.errors += 1;
+            crate::warn!("js: module {}: {}", name.chars().take(80).collect::<String>(), e.lines().take(3).collect::<Vec<_>>().join(" | ").chars().take(300).collect::<String>());
+        }
+        let ms = crate::time::uptime_ms() - t0;
+        if ms > 200 {
+            crate::info!("js: module {} ran {} ms", name.chars().take(80).collect::<String>(), ms);
+        }
+        self.ran += 1;
+    }
+
     fn run_script(&mut self, i: usize) {
+        if let Some(name) = self.jobs[i].module.clone() {
+            self.run_module(i, name);
+            return;
+        }
         let Some(Some(code)) = self.jobs[i].code.take() else {
             self.jobs[i].done = true;
             return;
@@ -316,7 +446,7 @@ impl PageScripts {
                 j.code = Some(code);
             }
         }
-        let typed: Vec<String> = core::mem::take(&mut *CONSOLE_IN.lock());
+        let typed: Vec<String> = if *CONSOLE_PAGE.lock() == self.id { core::mem::take(&mut *CONSOLE_IN.lock()) } else { Vec::new() };
         for code in typed {
             let (r, f2) = self.eval(dom, values, view, &code);
             match r {
@@ -332,7 +462,8 @@ impl PageScripts {
         }
         let net: Vec<_> = core::mem::take(&mut *self.net.lock());
         let timers_due = self.timer_at != 0 && crate::time::uptime_ms() >= self.timer_at;
-        let work = !net.is_empty() || self.phase < 2 || self.jobs.iter().any(|j| !j.done && j.code.is_some()) || timers_due;
+        let mods_arrived = self.modules.borrow_mut().poll() || self.modules.borrow().has_dynamic();
+        let work = mods_arrived || !net.is_empty() || self.phase < 2 || self.jobs.iter().any(|j| !j.done && j.code.is_some()) || timers_due;
         if !work {
             return fx;
         }
@@ -342,20 +473,30 @@ impl PageScripts {
             loop {
                 let next = me.jobs.iter().position(|j| !j.done && j.when == When::Sync).or_else(|| me.jobs.iter().position(|j| !j.done && j.when == When::Defer));
                 match next {
-                    Some(i) if me.jobs[i].code.is_some() => me.run_script(i),
+                    Some(i) if me.job_ready(i) => me.run_script(i),
                     _ => break,
                 }
                 if crate::time::uptime_ms() > frame_end {
                     break;
                 }
             }
-            while let Some(i) = me.jobs.iter().position(|j| !j.done && j.when == When::Async && j.code.is_some()) {
+            while let Some(i) = (0..me.jobs.len()).find(|&i| !me.jobs[i].done && me.jobs[i].when == When::Async && me.job_ready(i)) {
                 me.run_script(i);
                 if crate::time::uptime_ms() > frame_end {
                     break;
                 }
             }
-            let ordered_left = me.jobs.iter().any(|j| !j.done && j.when != When::Async);
+            if mods_arrived {
+                modules::finish_dynamic(&mut me.js, &me.modules);
+            }
+            let mut ordered_left = me.jobs.iter().any(|j| !j.done && j.when != When::Async);
+            if ordered_left && crate::time::uptime_ms() - me.started > 25_000 {
+                // a script that never arrives does not hold the page forever
+                ordered_left = false;
+                for j in me.jobs.iter_mut().filter(|j| !j.done) {
+                    j.done = true;
+                }
+            }
             if me.phase == 0 && !ordered_left {
                 me.phase = 1;
                 let s = me.js.ctx.string("interactive");
@@ -450,5 +591,6 @@ impl Drop for PageScripts {
     fn drop(&mut self) {
         *self.alive.lock() = false;
         self.js.ctx.free(self.hooks);
+        modules::release(&mut self.js, &self.modules);
     }
 }

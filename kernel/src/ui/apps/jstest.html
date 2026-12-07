@@ -24,6 +24,16 @@ window.addEventListener('load', () => { T.load = true; finish(); });
 <form id="f" action="/search"><input name="q" id="q" value="start"><input type="checkbox" id="cb" name="cb"><select id="sel"><option value="a">A</option><option value="b" selected>B</option></select><button id="btn">Go</button></form>
 <div id="box">box</div>
 <div id="result">running...</div>
+<script type="importmap">{"imports": {"mathlib": "data:text/javascript,export const triple = (n) => n * 3;"}}</script>
+<script type="module">
+import { triple } from 'mathlib';
+import def, { x } from 'data:text/javascript,export const x = 42; export default "d";';
+T.modX = x + triple(1) + def;
+T.metaUrl = import.meta.url;
+const m = await import('data:text/javascript,export default 7');
+T.dyn = m.default;
+</script>
+<script nomodule>T.nomoduleRan = true;</script>
 <script>
 // DOM reading
 check('getElementById', document.getElementById('title').textContent === 'JavaScript test');
@@ -100,6 +110,15 @@ idoc.body.innerHTML = '<form></form><form></form>';
 check('createHTMLDocument is separate', idoc.body.childNodes.length === 2 && document.getElementById('title') !== null);
 const pd = new DOMParser().parseFromString('<html><head><title>T</title></head><body><p id=z>x</p></body></html>', 'text/html');
 check('DOMParser', pd.getElementById('z').textContent === 'x' && pd.title === 'T' && !document.getElementById('z'));
+const host = document.createElement('div');
+document.body.appendChild(host);
+const sr = host.attachShadow({ mode: 'open' });
+sr.innerHTML = '<style>body { display: none }</style><b id="inshadow">x</b>';
+check('shadow root', host.shadowRoot === sr && sr.host === host && sr.querySelector('b').textContent === 'x' && !document.getElementById('inshadow') && sr.querySelector('b').getRootNode() === sr);
+const live = document.getElementById('list').childNodes, n0 = live.length;
+document.getElementById('list').appendChild(document.createElement('li'));
+check('live childNodes', live.length === n0 + 1 && live[n0].tagName === 'LI' && [...live].length === n0 + 1);
+document.getElementById('list').lastChild.remove();
 check('Intl.NumberFormat', new Intl.NumberFormat('en-US').format(1234567.891) === '1,234,567.891');
 check('Intl.DateTimeFormat', new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', year: 'numeric', month: 'long', day: 'numeric' }).format(Date.UTC(2026, 11, 7)) === 'December 7, 2026');
 check('toLocaleString', (1500).toLocaleString('en-US') === '1,500');
@@ -127,6 +146,10 @@ function finish() {
         check('MutationObserver', T.mo >= 1);
         check('fetch data: URL', T.fetchData === 'hello data');
         check('readyState complete', document.readyState === 'complete');
+        check('ES module + import map', T.modX === '45d');
+        check('import.meta.url', typeof T.metaUrl === 'string' && T.metaUrl.includes('__inline_module_'));
+        check('dynamic import + top-level await', T.dyn === 7);
+        check('nomodule skipped', T.nomoduleRan !== true);
         const r = document.getElementById('result');
         const total = T.pass + T.fail.length;
         r.className = T.fail.length ? 'bad' : 'ok';

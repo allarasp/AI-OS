@@ -6,6 +6,7 @@
 pub mod libc;
 pub mod dom;
 pub mod page;
+pub mod modules;
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
@@ -18,6 +19,10 @@ pub struct JSRuntime {
 }
 #[repr(C)]
 pub struct JSContext {
+    _p: [u8; 0],
+}
+#[repr(C)]
+pub struct JSModuleDef {
     _p: [u8; 0],
 }
 
@@ -88,6 +93,12 @@ pub type InterruptHandler = unsafe extern "C" fn(*mut JSRuntime, *mut c_void) ->
 
 pub const EVAL_GLOBAL: c_int = 0;
 pub const EVAL_STRICT: c_int = 1 << 3;
+pub const EVAL_MODULE: c_int = 1 << 0;
+pub const EVAL_COMPILE_ONLY: c_int = 1 << 5;
+
+pub type NormalizeFn = unsafe extern "C" fn(*mut JSContext, *const c_char, *const c_char, *mut c_void) -> *mut c_char;
+pub type LoaderFn = unsafe extern "C" fn(*mut JSContext, *const c_char, *mut c_void) -> *mut JSModuleDef;
+pub type DynImportFn = unsafe extern "C" fn(*mut JSContext, *const c_char, *const c_char, JSValue, JSValue, *mut c_void);
 const CFUNC_GENERIC_MAGIC: c_int = 1;
 pub const PROP_C_W_E: c_int = 1 | 2 | 4;
 
@@ -131,13 +142,21 @@ unsafe extern "C" {
     pub fn JS_Call(ctx: *mut JSContext, f: JSValue, this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue;
     pub fn JS_NewCFunction2(ctx: *mut JSContext, f: CFunctionMagic, name: *const c_char, length: c_int, cproto: c_int, magic: c_int) -> JSValue;
     fn aios_js_version() -> *const c_char;
+    pub fn JS_SetModuleLoaderFunc(rt: *mut JSRuntime, normalize: Option<NormalizeFn>, loader: Option<LoaderFn>, opaque: *mut c_void);
+    pub fn JS_SetDynamicImportFunc(rt: *mut JSRuntime, f: Option<DynImportFn>, opaque: *mut c_void);
+    pub fn JS_LoadModule(ctx: *mut JSContext, basename: *const c_char, filename: *const c_char, attributes: JSValue) -> JSValue;
+    pub fn JS_FinishDynamicImport(ctx: *mut JSContext, token: JSValue, promise: JSValue, exception: JSValue) -> c_int;
+    pub fn JS_GetImportMeta(ctx: *mut JSContext, m: *mut JSModuleDef) -> JSValue;
+    pub fn JS_PromiseState(ctx: *mut JSContext, p: JSValue) -> c_int;
+    pub fn JS_PromiseResult(ctx: *mut JSContext, p: JSValue) -> JSValue;
+    pub fn js_strdup(ctx: *mut JSContext, s: *const c_char) -> *mut c_char;
 }
 
 pub fn version() -> String {
     unsafe { cstr(aios_js_version()) }
 }
 
-unsafe fn cstr(p: *const c_char) -> String {
+pub(crate) unsafe fn cstr(p: *const c_char) -> String {
     if p.is_null() {
         return String::new();
     }
@@ -150,7 +169,7 @@ unsafe fn cstr(p: *const c_char) -> String {
     }
 }
 
-fn zstr(s: &str) -> Vec<u8> {
+pub(crate) fn zstr(s: &str) -> Vec<u8> {
     let mut v = Vec::with_capacity(s.len() + 1);
     v.extend_from_slice(s.as_bytes());
     v.push(0);
@@ -417,6 +436,20 @@ impl Js {
         }
     }
 
+    /// How deep the engine may recurse (bytes of stack below its entry).
+    pub fn set_max_stack(&self, bytes: usize) {
+        unsafe { JS_SetMaxStackSize(self.rt, bytes) }
+    }
+
+    pub fn runtime(&self) -> *mut JSRuntime {
+        self.rt
+    }
+
+    /// Mark the start of engine work (stack limit) before raw API calls.
+    pub fn enter(&self) {
+        unsafe { JS_UpdateStackTop(self.rt) }
+    }
+
     pub fn gc(&mut self) {
         unsafe { JS_RunGC(self.rt) }
     }
@@ -476,4 +509,31 @@ pub fn selftest() -> Result<(), String> {
         other => return Err(alloc::format!("TypeError expected: {:?}", other)),
     }
     Ok(())
+}
+
+unsafe extern "C" fn stack_trampoline(data: *mut c_void) {
+    let f = unsafe { &mut *(data as *mut &mut dyn FnMut()) };
+    f();
+}
+
+/// Run `f` on `stack` instead of the caller's stack (the UI core's
+/// stack is too small for the recursion of big frameworks like React).
+pub fn on_stack(stack: &mut [u8], f: &mut dyn FnMut()) {
+    let mut fref: &mut dyn FnMut() = f;
+    let data = &mut fref as *mut &mut dyn FnMut() as *mut c_void;
+    let top = ((stack.as_mut_ptr() as usize + stack.len()) & !15) as *mut u8;
+    unsafe {
+        core::arch::asm!(
+            "mov r12, rsp",
+            "mov rsp, {top}",
+            "sub rsp, 32",
+            "call {tramp}",
+            "mov rsp, r12",
+            top = in(reg) top,
+            tramp = sym stack_trampoline,
+            in("rcx") data,
+            out("r12") _,
+            clobber_abi("C"),
+        );
+    }
 }

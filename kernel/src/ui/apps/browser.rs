@@ -89,6 +89,8 @@ struct Styled {
     /// downloaded stylesheets by address (None: loading or failed)
     link_css: alloc::collections::BTreeMap<String, Option<String>>,
     base: Url,
+    /// hash of the CSS the cascade was last built from
+    sheet_hash: u64,
 }
 
 /// What to do once the password vault is unlocked.
@@ -179,7 +181,7 @@ impl Browser {
             shits: Vec::new(),
         };
         b.home();
-        for (name, r) in [("cookies", crate::net::cookies::selftest()), ("password vault", store::selftest()), ("image", crate::web::image::selftest()), ("dom", crate::web::dom::selftest()), ("css", crate::web::css::selftest()), ("style", crate::web::style::selftest()), ("font", crate::gfx::font::selftest()), ("layout", crate::web::layout::selftest()), ("javascript", crate::js::selftest())] {
+        for (name, r) in [("cookies", crate::net::cookies::selftest()), ("password vault", store::selftest()), ("image", crate::web::image::selftest()), ("dom", crate::web::dom::selftest()), ("css", crate::web::css::selftest()), ("style", crate::web::style::selftest()), ("font", crate::gfx::font::selftest()), ("layout", crate::web::layout::selftest()), ("javascript", crate::js::selftest()), ("js modules", crate::js::modules::selftest())] {
             match r {
                 Ok(()) => crate::info!("browser: {} self-test ok", name),
                 Err(e) => crate::warn!("browser: {} self-test FAILED: {}", name, e),
@@ -1064,7 +1066,7 @@ impl Browser {
         } else {
             crate::js::page::PageScripts::start(&dom, url, &base, (self.view_w.max(320) as f32, self.view_h.max(200) as f32))
         };
-        self.styled = Some(Styled { dom, sheets, waiting, since: crate::time::uptime_ms(), styles: None, page: None, values: alloc::collections::BTreeMap::new(), focus: None, laid_w: 0, relayout: true, autofilled: false, ms_style: 0, ms_layout: 0, quirks, sheet: None, js, sheet_urls, link_css: alloc::collections::BTreeMap::new(), base });
+        self.styled = Some(Styled { dom, sheets, waiting, since: crate::time::uptime_ms(), styles: None, page: None, values: alloc::collections::BTreeMap::new(), focus: None, laid_w: 0, relayout: true, autofilled: false, ms_style: 0, ms_layout: 0, quirks, sheet: None, js, sheet_urls, link_css: alloc::collections::BTreeMap::new(), base, sheet_hash: 0 });
     }
 
     fn poll_css(&mut self) {
@@ -1132,23 +1134,20 @@ impl Browser {
             return;
         }
         let t0 = crate::time::uptime_ms();
-        let mut sheet = crate::web::css::Sheet::default();
-        sheet.add(crate::web::style::UA_CSS, media);
-        if st.quirks {
-            sheet.add(crate::web::style::QUIRKS_CSS, media);
-        }
+        // the stylesheet texts in document order
+        let mut texts: Vec<String> = Vec::new();
         for n in st.dom.elements() {
             let Some(e) = st.dom.elem(n) else { continue };
             if e.attr("media").map(|m| !crate::web::css::media_matches(m, media)).unwrap_or(false) {
                 continue;
             }
             if e.tag == "style" {
-                sheet.add(&st.dom.text_content(n), media);
+                texts.push(st.dom.text_content(n));
             } else if e.tag == "link" && e.attr("rel").map(|r| r.to_ascii_lowercase().split_whitespace().any(|w| w == "stylesheet")).unwrap_or(false) && e.attr("disabled").is_none() {
                 let Some(u) = e.attr("href").and_then(|h| st.base.join(h)) else { continue };
                 let key = u.to_string();
                 match st.link_css.get(&key) {
-                    Some(Some(css)) => sheet.add(css, media),
+                    Some(Some(css)) => texts.push(css.clone()),
                     Some(None) => {}
                     None => {
                         st.link_css.insert(key.clone(), None);
@@ -1162,10 +1161,31 @@ impl Browser {
                 }
             }
         }
+        // FNV-1a over the texts: nothing new, nothing to do
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for t in texts.iter() {
+            for &b in t.as_bytes().iter().chain(b"\x00".iter()) {
+                h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        if h == st.sheet_hash {
+            st.relayout = true;
+            return;
+        }
+        st.sheet_hash = h;
+        let mut sheet = crate::web::css::Sheet::default();
+        sheet.add(crate::web::style::UA_CSS, media);
+        if st.quirks {
+            sheet.add(crate::web::style::QUIRKS_CSS, media);
+        }
+        for t in texts.iter() {
+            sheet.add(t, media);
+        }
+        let t1 = crate::time::uptime_ms();
         st.styles = Some(crate::web::layout::compute_styles(&sheet, &st.dom, media));
         st.sheet = Some(sheet);
         st.relayout = true;
-        crate::info!("browser: stylesheets changed: restyled in {} ms", crate::time::uptime_ms() - t0);
+        crate::info!("browser: stylesheets changed: parsed in {} ms, restyled in {} ms", t1 - t0, crate::time::uptime_ms() - t1);
     }
 
     /// What scripts see of the layout: element boxes, viewport, scroll.
