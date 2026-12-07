@@ -142,12 +142,13 @@ by what each step unlocks:
    facts go to memory, skills and language go to weights. A package's own
    small eval sets (the V2.0 example has 8 per chapter) are topped up by
    holding out 5 % of each chapter, never trained on.
-   Cost, measured basis: the V2.0 example package is 9,037 conversations of
-   about 70 tokens, about 630k tokens per pass. With today's training speed
-   on the EliteDesk (about 1.75 tokens/s for the 4B on 3 cores) one pass is
-   about 100 hours of idle time; with the 1.7B about 40.
+   Cost: the V2.0 example package is 9,037 conversations of about 70
+   tokens, about 630k tokens per pass. A 4B step of 175 tokens took 25 s on
+   the development PC (12 threads); scaled to the EliteDesk's 3 AI cores
+   that is about 100 s (estimate, to be measured), so one pass is about 100
+   hours of idle time with the 4B, about 40 with the 1.7B.
 2. **Faster training kernels.** A 4B LoRA step needs about 3 TFLOP per 175
-   tokens; the CPU's peak is about 0.3 TFLOP/s, so today's 100 s per step is
+   tokens; the CPU's peak is about 0.3 TFLOP/s, so the estimated 100 s per step is
    about 10x slower than the hardware allows. Packing short examples into
    one sequence, int8/Q4_K matmuls in the backward pass and a cache-blocked
    GEMM are worth more than any other single step (and are measurable).
