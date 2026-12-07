@@ -60,6 +60,57 @@ fn expand(src: &[u8], comps: usize, w: usize, h: usize) -> Result<Rgba, String> 
     Ok(Rgba { w, h, px })
 }
 
+/// Decode any supported image: the pixels and the natural size (an SVG is
+/// drawn larger than its natural size so it stays sharp).
+pub fn decode_natural(d: &[u8]) -> Result<(Rgba, (u32, u32)), String> {
+    if kind(d) == "svg" {
+        return crate::web::svg::decode(d);
+    }
+    let img = decode(d)?;
+    let nat = (img.w as u32, img.h as u32);
+    Ok((img, nat))
+}
+
+/// Scale to exactly `w` x `h` keeping alpha (area average, premultiplied).
+pub fn scale_rgba(img: &Rgba, w: usize, h: usize) -> Rgba {
+    let (w, h) = (w.clamp(1, 4096), h.clamp(1, 4096));
+    let mut px = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let (sy0, sy1) = (y * img.h / h, ((y + 1) * img.h / h).max(y * img.h / h + 1));
+        for x in 0..w {
+            let (sx0, sx1) = (x * img.w / w, ((x + 1) * img.w / w).max(x * img.w / w + 1));
+            let (mut r, mut g, mut b, mut a, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
+            for sy in sy0..sy1.min(img.h) {
+                let row = sy * img.w;
+                for sx in sx0..sx1.min(img.w) {
+                    let p = &img.px[(row + sx) * 4..(row + sx) * 4 + 4];
+                    let pa = p[3] as u32;
+                    r += p[0] as u32 * pa;
+                    g += p[1] as u32 * pa;
+                    b += p[2] as u32 * pa;
+                    a += pa;
+                    n += 1;
+                }
+            }
+            if a == 0 {
+                continue;
+            }
+            let o = (y * w + x) * 4;
+            px[o] = (r / a).min(255) as u8;
+            px[o + 1] = (g / a).min(255) as u8;
+            px[o + 2] = (b / a).min(255) as u8;
+            px[o + 3] = (a / n.max(1)).min(255) as u8;
+        }
+    }
+    Rgba { w, h, px }
+}
+
+impl core::fmt::Debug for Rgba {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "Rgba({}x{})", self.w, self.h)
+    }
+}
+
 pub fn decode(d: &[u8]) -> Result<Rgba, String> {
     match kind(d) {
         "jpeg" => {

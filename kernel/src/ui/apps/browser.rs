@@ -54,7 +54,7 @@ enum Img {
     Queued,
     Loading,
     /// decoded (shrunk) image, a scaled copy for drawing, natural size
-    Ready(crate::web::image::Rgba, Option<(i32, i32, Arc<Canvas>)>, (u32, u32)),
+    Ready(crate::web::image::Rgba, Option<(i32, i32, Arc<crate::web::image::Rgba>)>, (u32, u32)),
     Failed,
 }
 
@@ -264,7 +264,7 @@ impl Browser {
         if TESTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
             return b;
         }
-        for (name, r) in [("cookies", crate::net::cookies::selftest()), ("password vault", store::selftest()), ("image", crate::web::image::selftest()), ("dom", crate::web::dom::selftest()), ("css", crate::web::css::selftest()), ("style", crate::web::style::selftest()), ("font", crate::gfx::font::selftest()), ("layout", crate::web::layout::selftest()), ("javascript", crate::js::selftest()), ("js modules", crate::js::modules::selftest())] {
+        for (name, r) in [("cookies", crate::net::cookies::selftest()), ("password vault", store::selftest()), ("image", crate::web::image::selftest()), ("dom", crate::web::dom::selftest()), ("css", crate::web::css::selftest()), ("style", crate::web::style::selftest()), ("font", crate::gfx::font::selftest()), ("layout", crate::web::layout::selftest()), ("javascript", crate::js::selftest()), ("js modules", crate::js::modules::selftest()), ("svg", crate::web::svg::selftest())] {
             match r {
                 Ok(()) => crate::info!("browser: {} self-test ok", name),
                 Err(e) => crate::warn!("browser: {} self-test FAILED: {}", name, e),
@@ -737,10 +737,16 @@ impl Surface for Browser {
             if let Some((key, iw, link)) = &l.image {
                 if let Some(Img::Ready(rgba, cache, _)) = self.imgs.get_mut(key) {
                     if cache.as_ref().map(|c| c.0 != *iw).unwrap_or(true) {
-                        *cache = Some((*iw, 0, Arc::new(crate::web::image::to_canvas(rgba, *iw as usize, 1200, BG))));
+                        let mut w = rgba.w.min(*iw as usize).max(1);
+                        let mut h = (rgba.h * w / rgba.w.max(1)).max(1);
+                        if h > 1200 {
+                            h = 1200;
+                            w = (rgba.w * h / rgba.h.max(1)).max(1);
+                        }
+                        *cache = Some((*iw, 0, Arc::new(crate::web::image::scale_rgba(rgba, w, h))));
                     }
                     if let Some((_, _, c)) = cache {
-                        cv.blit(c, l.x, y);
+                        blit_alpha(cv, c, l.x, y, 255);
                     }
                 }
                 if let Some(lk) = link {
@@ -1090,6 +1096,21 @@ fn is_in(d: &crate::web::dom::Dom, mut n: usize, anc: usize) -> bool {
 }
 
 /// Fill with alpha blending (rounded corners when opaque).
+/// Draw straight-alpha pixels over the canvas.
+fn blit_alpha(cv: &mut Canvas, img: &crate::web::image::Rgba, x: i32, y: i32, opacity: u8) {
+    for j in 0..img.h {
+        for i in 0..img.w {
+            let p = &img.px[(j * img.w + i) * 4..(j * img.w + i) * 4 + 4];
+            let a = p[3] as u32 * opacity as u32 / 255;
+            if a == 0 {
+                continue;
+            }
+            let c = (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32;
+            cv.blend_px(x + i as i32, y + j as i32, c, a);
+        }
+    }
+}
+
 fn fill_rgba(cv: &mut Canvas, x: i32, y: i32, w: i32, h: i32, c: u32, radius: i32) {
     if w <= 0 || h <= 0 {
         return;
@@ -1541,7 +1562,7 @@ impl Browser {
             st.laid_w = w;
             st.relayout = false;
             // images the layout refers to
-            let srcs: Vec<String> = st.page.as_ref().unwrap().frag.items.iter().filter_map(|i| if let Item::Image { src, .. } = i { Some(src.clone()) } else { None }).collect();
+            let srcs: Vec<String> = st.page.as_ref().unwrap().frag.items.iter().filter_map(|i| match i { Item::Image { src, .. } | Item::Mask { src, .. } => Some(src.clone()), _ => None }).collect();
             let need_fill = !st.autofilled;
             st.autofilled = true;
             self.queue_images(srcs);
@@ -1630,12 +1651,42 @@ impl Browser {
                     let key = base.as_ref().and_then(|b| b.join(src)).map(|u| u.to_string()).unwrap_or_default();
                     if let Some(Img::Ready(rgba, cache, _)) = self.imgs.get_mut(&key) {
                         if cache.as_ref().map(|c| c.0 != *iw || c.1 != *h).unwrap_or(true) {
-                            *cache = Some((*iw, *h, Arc::new(crate::web::image::to_canvas_exact(rgba, *iw as usize, *h as usize, page.bg & 0xff_ffff))));
+                            *cache = Some((*iw, *h, Arc::new(crate::web::image::scale_rgba(rgba, *iw as usize, *h as usize))));
                         }
                         if let Some((_, _, c)) = cache {
-                            cv.blit(c, *x, y);
+                            blit_alpha(cv, c, *x, y, 255);
                         }
                     }
+                }
+                Item::Mask { x, y, w: iw, h, src, color } => {
+                    let y = y + top;
+                    if y > vy1 || y + h < vy0 || *iw <= 0 || *h <= 0 {
+                        continue;
+                    }
+                    let key = base.as_ref().and_then(|b| b.join(src)).map(|u| u.to_string()).unwrap_or_default();
+                    if let Some(Img::Ready(rgba, cache, _)) = self.imgs.get_mut(&key) {
+                        if cache.as_ref().map(|c| c.0 != *iw || c.1 != *h).unwrap_or(true) {
+                            *cache = Some((*iw, *h, Arc::new(crate::web::image::scale_rgba(rgba, *iw as usize, *h as usize))));
+                        }
+                        if let Some((_, _, c)) = cache {
+                            let (ca, rgb) = (color >> 24, color & 0xff_ffff);
+                            for j in 0..c.h {
+                                for i in 0..c.w {
+                                    let a = c.px[(j * c.w + i) * 4 + 3] as u32 * ca / 255;
+                                    if a > 0 {
+                                        cv.blend_px(x + i as i32, y + j as i32, rgb, a);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Item::Raster { x, y, w: _, h, img, opacity } => {
+                    let y = y + top;
+                    if y > vy1 || y + h < vy0 {
+                        continue;
+                    }
+                    blit_alpha(cv, img, *x, y, *opacity);
                 }
                 _ => {}
             }
@@ -1762,7 +1813,9 @@ impl Browser {
             return false;
         }
         if self.away() {
-            let focused = self.styled.as_ref().map(|s| s.focus.is_some()).unwrap_or(false);
+            // keys queue behind a queued Tab or click: they may be for the
+            // field those will focus
+            let focused = self.styled.as_ref().map(|s| s.focus.is_some() || !s.deferred.is_empty()).unwrap_or(false);
             if focused || ev.key == Key::Tab {
                 self.defer(Deferred::Key(*ev));
                 return true;
@@ -1982,10 +2035,7 @@ impl Browser {
                     Some(u) => match web::fetch_image(&u).await {
                         Ok(p) if p.status >= 400 => Err(format!("HTTP {}", p.status)),
                         Ok(p) if p.body.len() > 12 << 20 => Err(String::from("larger than 12 MB")),
-                        Ok(p) => crate::web::image::decode(&p.body).map(|img| {
-                            let nat = (img.w as u32, img.h as u32);
-                            (crate::web::image::shrink(img, IMG_MAX), nat)
-                        }),
+                        Ok(p) => crate::web::image::decode_natural(&p.body).map(|(img, nat)| (crate::web::image::shrink(img, IMG_MAX), nat)),
                         Err(e) => Err(e),
                     },
                     None => Err(String::from("bad address")),

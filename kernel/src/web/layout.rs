@@ -21,6 +21,10 @@ pub enum Item {
     Border { x: i32, y: i32, w: i32, h: i32, bw: [i32; 4], colors: [Rgba; 4], radius: i32 },
     Text { x: i32, y: i32, text: String, color: Rgba, face: Face, px: u16, underline: bool, strike: bool },
     Image { x: i32, y: i32, w: i32, h: i32, src: String },
+    /// an image used as a mask: `color` shows through its alpha
+    Mask { x: i32, y: i32, w: i32, h: i32, src: String, color: Rgba },
+    /// pixels made during layout (inline SVG), drawn with alpha
+    Raster { x: i32, y: i32, w: i32, h: i32, img: Arc<crate::web::image::Rgba>, opacity: u8 },
     ClipPush { x: i32, y: i32, w: i32, h: i32 },
     ClipPop,
 }
@@ -28,7 +32,7 @@ pub enum Item {
 impl Item {
     fn shift(&mut self, dx: i32, dy: i32) {
         match self {
-            Item::Rect { x, y, .. } | Item::Border { x, y, .. } | Item::Text { x, y, .. } | Item::Image { x, y, .. } | Item::ClipPush { x, y, .. } => {
+            Item::Rect { x, y, .. } | Item::Border { x, y, .. } | Item::Text { x, y, .. } | Item::Image { x, y, .. } | Item::Mask { x, y, .. } | Item::Raster { x, y, .. } | Item::ClipPush { x, y, .. } => {
                 *x += dx;
                 *y += dy;
             }
@@ -678,7 +682,12 @@ impl<'a> Ctx<'a> {
         // background and border now that the size is known
         let (bx, by) = ((m.l) as i32, (m.t) as i32);
         if !s.hidden {
-            if s.bg >> 24 != 0 {
+            if let Some(u) = &s.mask_image {
+                // the background colour shows only through the mask
+                if s.bg >> 24 != 0 {
+                    f.items[bg_at] = Item::Mask { x: bx, y: by, w: w as i32, h: h as i32, src: u.clone(), color: s.bg };
+                }
+            } else if s.bg >> 24 != 0 {
                 f.items[bg_at] = Item::Rect { x: bx, y: by, w: w as i32, h: h as i32, color: s.bg, radius: s.radius as i32 };
             }
             if b.l + b.r + b.t + b.b > 0.0 {
@@ -719,8 +728,9 @@ impl<'a> Ctx<'a> {
             } else {
                 for it in f.items.iter_mut().chain(f.top.iter_mut()) {
                     match it {
-                        Item::Rect { color, .. } | Item::Text { color, .. } => *color = alpha(*color, s.opacity),
+                        Item::Rect { color, .. } | Item::Text { color, .. } | Item::Mask { color, .. } => *color = alpha(*color, s.opacity),
                         Item::Border { colors, .. } => *colors = colors.map(|c| alpha(c, s.opacity)),
+                        Item::Raster { opacity, .. } => *opacity = (*opacity as f32 * s.opacity.clamp(0.0, 1.0)) as u8,
                         _ => {}
                     }
                 }
@@ -813,6 +823,13 @@ impl<'a> Ctx<'a> {
                     if w > 0.0 && h > 0.0 {
                         f.items.push(Item::Image { x: x as i32, y: y as i32, w: w as i32, h: h as i32, src });
                     }
+                }
+            }
+            "svg" => {
+                let (iw, ih) = ((w + 0.5) as usize, (h + 0.5) as usize);
+                if iw > 0 && ih > 0 && iw * ih <= 4_000_000 {
+                    let img = crate::web::svg::render(self.d, n, iw, ih, s.color | 0xff00_0000);
+                    f.items.push(Item::Raster { x: x as i32, y: y as i32, w: iw as i32, h: ih as i32, img: Arc::new(img), opacity: 255 });
                 }
             }
             "input" | "button" | "select" | "textarea" => {
@@ -2143,7 +2160,7 @@ pub fn layout(d: &Dom, st: &Styles, vw: f32, vh: f32, img: ImgSize, values: &BTr
     let mut bottom = height;
     for it in c.out.items.iter() {
         let b = match it {
-            Item::Rect { y, h, .. } | Item::Border { y, h, .. } | Item::Image { y, h, .. } => y + h,
+            Item::Rect { y, h, .. } | Item::Border { y, h, .. } | Item::Image { y, h, .. } | Item::Mask { y, h, .. } | Item::Raster { y, h, .. } => y + h,
             Item::Text { y, px, .. } => y + *px as i32 * 3 / 2,
             _ => 0,
         };

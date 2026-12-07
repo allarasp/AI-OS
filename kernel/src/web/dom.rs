@@ -685,10 +685,11 @@ pub fn parse(src: &str) -> Dom {
             continue;
         }
         let self_close = body.trim_end().ends_with('/');
+        let foreign = self_close && b.stack.iter().any(|&s| matches!(b.dom.tag(s), "svg" | "math"));
         let attrs = parse_attrs(&body[name_end..]);
         let node = b.start(&name, attrs);
         let Some(node) = node else { continue };
-        if VOID.contains(&name.as_str()) || (self_close && matches!(name.as_str(), "svg" | "path" | "circle" | "rect" | "use" | "g" | "line" | "polyline" | "polygon" | "stop")) {
+        if VOID.contains(&name.as_str()) || foreign || (self_close && matches!(name.as_str(), "svg" | "path" | "circle" | "rect" | "use" | "g" | "line" | "polyline" | "polygon" | "stop" | "ellipse" | "symbol" | "image")) {
             continue;
         }
         if RAW.contains(&name.as_str()) {

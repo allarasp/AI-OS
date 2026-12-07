@@ -122,6 +122,8 @@ pub struct Style {
     pub color: Rgba,
     pub bg: Rgba,
     pub bg_image: Option<String>,
+    /// mask-image: the box's background shows through this image's alpha
+    pub mask_image: Option<String>,
     pub family: Family,
     pub font_size: f32,
     pub bold: bool,
@@ -184,6 +186,7 @@ impl Style {
             color: 0xff20_2124,
             bg: TRANSPARENT,
             bg_image: None,
+            mask_image: None,
             family: Family::Sans,
             font_size: 16.0,
             bold: false,
@@ -961,6 +964,9 @@ fn apply(s: &mut Style, name: &str, v: &str, parent: &Style, u: Units) {
             if s.bg == TRANSPARENT && lv.contains("gradient(") {
                 s.bg = gradient_color(&lv, s.color);
             }
+        }
+        "mask-image" | "-webkit-mask-image" | "mask" | "-webkit-mask" => {
+            s.mask_image = if lv == "none" { None } else { url_of(v) };
         }
         "background-image" => {
             s.bg_image = url_of(v);

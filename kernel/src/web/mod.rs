@@ -7,3 +7,4 @@ pub mod style;
 pub mod image;
 pub mod layout;
 pub mod store;
+pub mod svg;
