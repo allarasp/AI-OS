@@ -117,6 +117,64 @@ OS. The plan has stages, each useful on its own:
    4 Kaby Lake cores, so a GPU isn't required. This can arrive before stage 2
    because it doesn't need a general JS engine.
 
+### 7. A self-managing, self-teaching AI (plan, 2026-12-07)
+
+Goal: an OS that keeps learning (from packages the user gives it, from
+research, from its own mistakes) and learns how to run its own hardware,
+with every change measured, reversible and bounded by the kernel. What
+already exists: bounded tunables and transactional experiments, claimed AI
+cores with fault containment, a service core that lends itself to the AI,
+gated LoRA learning (replay, held-out eval, retention budget, rollback),
+idle-time learning, reflexes, fact memory and the Learning Center. The order,
+by what each step unlocks:
+
+1. **Training packages with resumable background learning.** Import a ZIP,
+   folder, JSONL or text into `/aios/learn/<package>/` (originals kept
+   unchanged, checksummed). An importer recognises messages-JSONL, Q/A text
+   and plain documents, chapters, train/eval splits and metadata, removes
+   duplicates and refuses train/eval overlap. Learning runs as a *job* that
+   checkpoints to the SSD every few minutes: adapter, AdamW moments, step,
+   dataset cursor, RNG state, eval history, written as a new file and then
+   renamed, so a power cut loses minutes, never the run. It pauses within
+   one step when the user needs the machine and resumes after reboot.
+   Strategy: evaluate per chapter first, train weak chapters more, replay
+   older material, stop a chapter when held-out loss stops falling; exact
+   facts go to memory, skills and language go to weights. A package's own
+   small eval sets (the V2.0 example has 8 per chapter) are topped up by
+   holding out 5 % of each chapter, never trained on.
+   Cost, measured basis: the V2.0 example package is 9,037 conversations of
+   about 70 tokens, about 630k tokens per pass. With today's training speed
+   on the EliteDesk (about 1.75 tokens/s for the 4B on 3 cores) one pass is
+   about 100 hours of idle time; with the 1.7B about 40.
+2. **Faster training kernels.** A 4B LoRA step needs about 3 TFLOP per 175
+   tokens; the CPU's peak is about 0.3 TFLOP/s, so today's 100 s per step is
+   about 10x slower than the hardware allows. Packing short examples into
+   one sequence, int8/Q4_K matmuls in the backward pass and a cache-blocked
+   GEMM are worth more than any other single step (and are measurable).
+3. **Resource governor.** A deterministic controller in the kernel that
+   moves cores between the UI, the service core and the AI on load, input,
+   temperature and power (hysteresis, limits from `sys::tune`), plus an
+   autotuner that measures thread counts and tile sizes on the actual
+   machine and stores a hardware profile. The local model proposes policy
+   changes from long-term telemetry; the kernel keeps the final say.
+4. **Engine isolation** (page tables for the AI engine, budgets, watchdog,
+   safe cancellation) before the AI changes anything on its own initiative.
+5. **Research and self-directed learning** on the same job queue: failures
+   and low-scoring chapters become research tasks; web facts stay
+   unverified until a second source or the user confirms them.
+6. **Learning Center as the control panel:** packages, chapters, progress,
+   speed and time left, loss and eval, checkpoints, why learning is running
+   or waiting, core allocation, temperature, accepted and rejected versions.
+   Only real measurements.
+
+**GPU compute: postponed.** The HD 530 has about 0.4 TFLOP/s fp32 (0.8
+fp16), about the CPU's peak, but shares the CPU's memory bandwidth (so no
+gain for generation, which is bandwidth-bound) and its 35 W power budget;
+a compute driver for Gen9 (EU kernels, command streamer, GPU page tables)
+is months of work for at most about 2x on prompt processing and training.
+The CPU training kernels (step 2) come first; the engine keeps a backend
+boundary so a discrete GPU can be added on other machines.
+
 ## Milestones
 
 | # | Milestone | Contents |
@@ -129,9 +187,10 @@ OS. The plan has stages, each useful on its own:
 | 6 | Media | Intel HDA audio, PNG/JPEG/WebP, Opus/AAC, VP9/AV1 software decode, video player, YouTube client |
 | 7 | Web | Reader browser with full CA root store, images, POST forms, cookies, history, bookmarks, password vault (done); styled view from page CSS: fonts, cascade, block/inline/float/flex/grid/table layout (done); JavaScript with a DOM and ES modules, scripts on a service core (done); SVG (done); next: `<video>` |
 | 7b | Native AI (first version done) | Own inference engine and training (LoRA), gated continual learning, memory, Learning Center ([AI_ENGINE.md](AI_ENGINE.md)); next: f16 KV cache, Q4_K kernels for 1.7B/4B models, semantic retrieval, web research into unverified facts, engine memory isolation, from-scratch pretraining |
+| 7c | Self-managing AI (planned, see decision 7) | Training packages with resumable background learning; faster training kernels; resource governor and hardware profile; engine isolation; research queue; Learning Center as control panel |
 | 8 | Native coding agent | Claude Code-style environment over the object store and Wasm toolchain; then the Node compatibility layer |
 | 9 | Games | Small native titles on the toolkit; later a Wasm game API with audio and gamepad |
-| ∞ | Optimisation | Wasm→x86-64 compiler, interrupts instead of polling (MSI-X), per-core work placement by the AI, HD 630 GPU acceleration |
+| ∞ | Optimisation | Wasm→x86-64 compiler, interrupts instead of polling (MSI-X), per-core work placement by the AI, GPU compute (postponed: see decision 7) |
 
 Across all milestones: the AI has a live model of the system, every change is
 bounded and journaled, and each step is measured on the real EliteDesk.
