@@ -376,6 +376,7 @@ extern "sysv64" fn kernel_main() -> ! {
     }
     sys::config::load_nvram();
     sys::config::apply_all();
+    sys::bg::init();
     {
         let mut buf = [0u8; 512];
         if let Some(n) = sys::config::runtime().get_var("AiosCrash", &mut buf) {
@@ -516,7 +517,17 @@ fn run_loop(mut app: ui::App) -> ! {
     let mut live_seen = 0u64;
     let mut next_sample = 0u64;
     let mut next_caret = 0u64;
+    let mut iter_start = time::uptime_ms();
     loop {
+        // a UI loop turn over 150 ms is a visible freeze: say so
+        {
+            let now = time::uptime_ms();
+            let took = now - iter_start;
+            if took > 150 && now > 15_000 {
+                warn!("ui: the screen froze for {} ms", took);
+            }
+            iter_start = now;
+        }
         while let Some(ev) = keyboard::EVENTS.pop() {
             ai::local::LAST_INPUT_MS.store(time::uptime_ms(), Ordering::Relaxed);
             if let Some(o) = app.key(ev) {
@@ -673,6 +684,10 @@ pub fn crash(args: core::fmt::Arguments) -> ! {
     if ai::cores::on_ai_core() {
         sys::log::serial_fmt(format_args!("\n*** AI core fault (contained): {}\n", msg));
         ai::cores::fault(msg);
+    }
+    if sys::bg::on_bg_core() {
+        sys::log::serial_fmt(format_args!("\n*** service core fault (contained): {}\n", msg));
+        sys::bg::fault(msg);
     }
     sys::log::serial_fmt(format_args!("\n*** AI-OS CRASH: {}\n", msg));
     if let Some(info) = unsafe { *(&raw const CRASH_FB) } {

@@ -332,6 +332,17 @@ pub fn run(line: &str) -> Outcome {
             }
             Outcome::Entries(vec![])
         }
+        "tap" => {
+            // tap X Y: a left click at screen point (X, Y) (remote testing)
+            let mut it = rest.split_whitespace().map(|v| v.parse::<i32>());
+            match (it.next(), it.next()) {
+                (Some(Ok(x)), Some(Ok(y))) => {
+                    crate::ui::desk::request(crate::ui::desk::DeskReq::Tap(x, y));
+                    Outcome::Entries(vec![])
+                }
+                _ => Outcome::Entries(vec![Entry::new(Kind::Warn, "tap", vec![String::from("usage: tap X Y")])]),
+            }
+        }
         "get" | "curl" => {
             let Some(url) = crate::net::web::Url::parse(rest).or_else(|| crate::net::web::Url::parse(&format!("https://{}", rest))) else {
                 return Outcome::Entries(vec![e(Kind::Error, "get", vec!["usage: get <url>".into()])]);

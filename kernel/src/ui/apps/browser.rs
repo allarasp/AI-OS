@@ -17,6 +17,7 @@ use crate::ui::theme::*;
 use crate::ui::Surface;
 use crate::web::html::{self, BlockKind, Doc};
 use crate::web::store::{self, Login};
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
@@ -91,6 +92,80 @@ struct Styled {
     base: Url,
     /// hash of the CSS the cascade was last built from
     sheet_hash: u64,
+    /// the scripts, DOM, values and styles while they run on the service core
+    flight: Option<Flight>,
+    /// clicks and keys that arrived while the page was away, in order
+    deferred: Vec<Deferred>,
+    /// the cascade must be rebuilt once the page is back
+    sheet_dirty: bool,
+    /// layouts done (scripts see a new one through View::gen)
+    layout_gen: u64,
+    /// the layout the scripts last saw
+    js_layout_gen: u64,
+}
+
+/// What a page's scripts own while they run on the service core.
+struct Engine {
+    js: Option<crate::js::page::PageScripts>,
+    dom: crate::web::dom::Dom,
+    values: alloc::collections::BTreeMap<usize, String>,
+    sheet: Option<crate::web::css::Sheet>,
+    styles: Option<crate::web::layout::Styles>,
+    link_css: alloc::collections::BTreeMap<String, Option<String>>,
+    base: Url,
+    quirks: bool,
+    sheet_hash: u64,
+}
+
+/// An engine on its way to or from the service core. Only one core touches
+/// it at a time (its Rc handles never leave it), so sending it is sound.
+struct Parcel(Box<Engine>);
+unsafe impl Send for Parcel {}
+impl Parcel {
+    fn open(self) -> Box<Engine> {
+        self.0
+    }
+}
+
+/// The result of a run: the engine back, what the page asked for, whether
+/// the default action may happen, script and style ms, and stylesheets
+/// the document links that are not downloaded yet.
+struct Landed {
+    parcel: Parcel,
+    fx: crate::js::page::Effects,
+    ok: bool,
+    ms: u64,
+    style_ms: u64,
+    missing: Vec<(String, Url)>,
+}
+
+enum Op {
+    Pump,
+    Click(usize, i32, i32),
+    Input(usize, String),
+    Submit(usize),
+    Change(usize),
+    /// rebuild the cascade from the document's stylesheets
+    Restyle,
+    /// the first cascade, from these stylesheet texts
+    Initial(Vec<String>),
+}
+
+/// What to do once a run lands (when the page did not cancel it).
+enum Then {
+    Nothing,
+    Click(i32, i32),
+    Submit(usize),
+}
+
+struct Flight {
+    task: crate::sys::bg::Task<Landed>,
+    then: Then,
+}
+
+enum Deferred {
+    Click(i32, i32),
+    Key(KeyEvent),
 }
 
 /// What to do once the password vault is unlocked.
@@ -143,6 +218,8 @@ pub struct Browser {
     css_late: CssLate,
     /// reader view (F9) instead of the page's own styling
     reader: bool,
+    /// the next page loads without scripts (they crashed the service core)
+    no_js_once: bool,
     /// visible links of the styled view in screen coordinates
     shits: Vec<(i32, i32, i32, i32, String)>,
 }
@@ -177,10 +254,16 @@ impl Browser {
             styled: None,
             css_done: Arc::new(IrqLock::new(Vec::new())),
             css_late: Arc::new(IrqLock::new(Vec::new())),
+            no_js_once: false,
             reader: crate::sys::config::get("browser_view").map(|v| v == "reader").unwrap_or(false),
             shits: Vec::new(),
         };
         b.home();
+        // once per boot: they take ~200 ms of the UI core
+        static TESTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+        if TESTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+            return b;
+        }
         for (name, r) in [("cookies", crate::net::cookies::selftest()), ("password vault", store::selftest()), ("image", crate::web::image::selftest()), ("dom", crate::web::dom::selftest()), ("css", crate::web::css::selftest()), ("style", crate::web::style::selftest()), ("font", crate::gfx::font::selftest()), ("layout", crate::web::layout::selftest()), ("javascript", crate::js::selftest()), ("js modules", crate::js::modules::selftest())] {
             match r {
                 Ok(()) => crate::info!("browser: {} self-test ok", name),
@@ -284,6 +367,7 @@ impl Browser {
     fn poll(&mut self) {
         self.poll_images();
         self.poll_css();
+        self.land();
         if self.styled_ready() {
             self.pump_js();
         }
@@ -948,6 +1032,53 @@ impl Surface for Browser {
     }
 }
 
+/// The cascade from the document's current <style> and <link> elements.
+/// None when their text is unchanged since `hash`. Links not downloaded yet
+/// are marked loading in `link_css` and listed in `missing`.
+fn cascade(dom: &crate::web::dom::Dom, link_css: &mut alloc::collections::BTreeMap<String, Option<String>>, base: &Url, quirks: bool, media: crate::web::css::Media, hash: &mut u64, missing: &mut Vec<(String, Url)>) -> Option<crate::web::css::Sheet> {
+    let mut texts: Vec<String> = Vec::new();
+    for n in dom.elements() {
+        let Some(e) = dom.elem(n) else { continue };
+        if e.attr("media").map(|m| !crate::web::css::media_matches(m, media)).unwrap_or(false) {
+            continue;
+        }
+        if e.tag == "style" {
+            texts.push(dom.text_content(n));
+        } else if e.tag == "link" && e.attr("rel").map(|r| r.to_ascii_lowercase().split_whitespace().any(|w| w == "stylesheet")).unwrap_or(false) && e.attr("disabled").is_none() {
+            let Some(u) = e.attr("href").and_then(|h| base.join(h)) else { continue };
+            let key = u.to_string();
+            match link_css.get(&key) {
+                Some(Some(css)) => texts.push(css.clone()),
+                Some(None) => {}
+                None => {
+                    link_css.insert(key.clone(), None);
+                    missing.push((key, u));
+                }
+            }
+        }
+    }
+    // FNV-1a over the texts: nothing new, nothing to do
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for t in texts.iter() {
+        for &b in t.as_bytes().iter().chain(b"\x00".iter()) {
+            h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    if h == *hash {
+        return None;
+    }
+    *hash = h;
+    let mut sheet = crate::web::css::Sheet::default();
+    sheet.add(crate::web::style::UA_CSS, media);
+    if quirks {
+        sheet.add(crate::web::style::QUIRKS_CSS, media);
+    }
+    for t in texts.iter() {
+        sheet.add(t, media);
+    }
+    Some(sheet)
+}
+
 fn is_in(d: &crate::web::dom::Dom, mut n: usize, anc: usize) -> bool {
     while let Some(p) = d.parent(n) {
         if p == anc {
@@ -1061,12 +1192,12 @@ impl Browser {
             }
         }
         crate::info!("browser: dom {} nodes, {} stylesheets ({} to fetch), {} ms", dom.nodes.len(), sheets.len(), waiting, crate::time::uptime_ms() - t0);
-        let js = if crate::sys::config::get("browser_js").map(|v| v == "off").unwrap_or(false) {
+        let js = if crate::sys::config::get("browser_js").map(|v| v == "off").unwrap_or(false) || core::mem::take(&mut self.no_js_once) {
             None
         } else {
             crate::js::page::PageScripts::start(&dom, url, &base, (self.view_w.max(320) as f32, self.view_h.max(200) as f32))
         };
-        self.styled = Some(Styled { dom, sheets, waiting, since: crate::time::uptime_ms(), styles: None, page: None, values: alloc::collections::BTreeMap::new(), focus: None, laid_w: 0, relayout: true, autofilled: false, ms_style: 0, ms_layout: 0, quirks, sheet: None, js, sheet_urls, link_css: alloc::collections::BTreeMap::new(), base, sheet_hash: 0 });
+        self.styled = Some(Styled { dom, sheets, waiting, since: crate::time::uptime_ms(), styles: None, page: None, values: alloc::collections::BTreeMap::new(), focus: None, laid_w: 0, relayout: true, autofilled: false, ms_style: 0, ms_layout: 0, quirks, sheet: None, js, sheet_urls, link_css: alloc::collections::BTreeMap::new(), base, sheet_hash: 0, flight: None, deferred: Vec::new(), sheet_dirty: false, layout_gen: 0, js_layout_gen: 0 });
     }
 
     fn poll_css(&mut self) {
@@ -1084,28 +1215,14 @@ impl Browser {
                 }
             }
         }
-        if st.styles.is_none() && (st.waiting == 0 || crate::time::uptime_ms() - st.since > CSS_WAIT_MS) {
-            let t0 = crate::time::uptime_ms();
-            let media = crate::web::css::Media { width: self.view_w.max(320) as f32, height: self.view_h.max(200) as f32 };
-            let mut sheet = crate::web::css::Sheet::default();
-            sheet.add(crate::web::style::UA_CSS, media);
-            if st.quirks {
-                sheet.add(crate::web::style::QUIRKS_CSS, media);
-            }
-            for css in st.sheets.iter().flatten() {
-                sheet.add(css, media);
-            }
-            let styles = crate::web::layout::compute_styles(&sheet, &st.dom, media);
-            st.ms_style = crate::time::uptime_ms() - t0;
-            crate::info!("browser: styles: {} rules, {} ms", sheet.rules.len(), st.ms_style);
-            st.styles = Some(styles);
-            st.sheet = Some(sheet);
-            st.relayout = true;
+        if st.styles.is_none() && st.flight.is_none() && (st.waiting == 0 || crate::time::uptime_ms() - st.since > CSS_WAIT_MS) {
             for (i, u) in st.sheet_urls.iter().enumerate() {
                 if let Some(u) = u {
                     st.link_css.insert(u.clone(), st.sheets.get(i).cloned().flatten());
                 }
             }
+            let texts: Vec<String> = st.sheets.iter().flatten().cloned().collect();
+            self.launch(Op::Initial(texts), Then::Nothing);
         }
         // stylesheets scripts added
         let late: Vec<_> = core::mem::take(&mut *self.css_late.lock());
@@ -1126,66 +1243,15 @@ impl Browser {
     /// Build the cascade again from the document's current <style> and
     /// <link> elements (scripts added or changed some), then restyle.
     fn rebuild_sheet(&mut self) {
-        let media = crate::web::css::Media { width: self.view_w.max(320) as f32, height: self.view_h.max(200) as f32 };
-        let gen = self.gen;
-        let late = self.css_late.clone();
         let Some(st) = self.styled.as_mut() else { return };
+        if st.flight.is_some() {
+            st.sheet_dirty = true;
+            return;
+        }
         if st.sheet.is_none() {
             return;
         }
-        let t0 = crate::time::uptime_ms();
-        // the stylesheet texts in document order
-        let mut texts: Vec<String> = Vec::new();
-        for n in st.dom.elements() {
-            let Some(e) = st.dom.elem(n) else { continue };
-            if e.attr("media").map(|m| !crate::web::css::media_matches(m, media)).unwrap_or(false) {
-                continue;
-            }
-            if e.tag == "style" {
-                texts.push(st.dom.text_content(n));
-            } else if e.tag == "link" && e.attr("rel").map(|r| r.to_ascii_lowercase().split_whitespace().any(|w| w == "stylesheet")).unwrap_or(false) && e.attr("disabled").is_none() {
-                let Some(u) = e.attr("href").and_then(|h| st.base.join(h)) else { continue };
-                let key = u.to_string();
-                match st.link_css.get(&key) {
-                    Some(Some(css)) => texts.push(css.clone()),
-                    Some(None) => {}
-                    None => {
-                        st.link_css.insert(key.clone(), None);
-                        let late = late.clone();
-                        crate::sys::task::spawn("css", async move {
-                            let r = web::fetch_with_accept(&u, "text/css,*/*;q=0.1").await.ok().filter(|p| p.status < 400).map(|p| String::from_utf8_lossy(&p.body).into_owned());
-                            late.lock().push((gen, key, r));
-                            crate::ui::desk::request(crate::ui::desk::DeskReq::Redraw);
-                        });
-                    }
-                }
-            }
-        }
-        // FNV-1a over the texts: nothing new, nothing to do
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for t in texts.iter() {
-            for &b in t.as_bytes().iter().chain(b"\x00".iter()) {
-                h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
-            }
-        }
-        if h == st.sheet_hash {
-            st.relayout = true;
-            return;
-        }
-        st.sheet_hash = h;
-        let mut sheet = crate::web::css::Sheet::default();
-        sheet.add(crate::web::style::UA_CSS, media);
-        if st.quirks {
-            sheet.add(crate::web::style::QUIRKS_CSS, media);
-        }
-        for t in texts.iter() {
-            sheet.add(t, media);
-        }
-        let t1 = crate::time::uptime_ms();
-        st.styles = Some(crate::web::layout::compute_styles(&sheet, &st.dom, media));
-        st.sheet = Some(sheet);
-        st.relayout = true;
-        crate::info!("browser: stylesheets changed: parsed in {} ms, restyled in {} ms", t1 - t0, crate::time::uptime_ms() - t1);
+        self.launch(Op::Restyle, Then::Nothing);
     }
 
     /// What scripts see of the layout: element boxes, viewport, scroll.
@@ -1197,27 +1263,193 @@ impl Browser {
                 boxes.entry(n).or_insert((x, y, w, h));
             }
         }
-        crate::js::page::View { boxes, size: (self.view_w.max(320) as f32, self.view_h.max(200) as f32), scroll: self.scroll }
+        let gen = self.styled.as_ref().map(|s| s.layout_gen).unwrap_or(0);
+        crate::js::page::View { gen, boxes, size: (self.view_w.max(320) as f32, self.view_h.max(200) as f32), scroll: self.scroll }
     }
 
-    /// Run the page's ready scripts, timers and network answers.
+    /// Hand the page to its scripts on the service core when they have work.
     fn pump_js(&mut self) {
-        if self.styled.as_ref().map(|s| s.js.is_none()).unwrap_or(true) {
-            return;
+        // a pending layout goes first, or busy scripts would starve it
+        let work = self.styled.as_ref().map(|s| s.flight.is_none() && !s.relayout && s.js.as_ref().map(|j| j.has_work() || s.layout_gen != s.js_layout_gen).unwrap_or(false)).unwrap_or(false);
+        if let Some(st) = self.styled.as_mut() {
+            if work {
+                st.js_layout_gen = st.layout_gen;
+            }
         }
+        if work {
+            self.launch(Op::Pump, Then::Nothing);
+        }
+    }
+
+    /// Send the page (scripts, DOM, values, styles) to the service core to
+    /// run `op` and restyle what it changed. False: nothing to run it on
+    /// (a script event without scripts), or the page is away already.
+    fn launch(&mut self, op: Op, then: Then) -> bool {
         let view = self.js_view();
-        let st = self.styled.as_mut().unwrap();
-        let mut js = st.js.take().unwrap();
-        let t0 = crate::time::uptime_ms();
-        let fx = js.pump(&mut st.dom, &mut st.values, &view);
-        let ms = crate::time::uptime_ms() - t0;
-        st.js = Some(js);
-        let nre = fx.restyle.len();
-        let t1 = crate::time::uptime_ms();
+        let media = crate::web::css::Media { width: self.view_w.max(320) as f32, height: self.view_h.max(200) as f32 };
+        let Some(st) = self.styled.as_mut() else { return false };
+        let needs_js = !matches!(op, Op::Restyle | Op::Initial(_));
+        if st.flight.is_some() || (needs_js && st.js.is_none()) {
+            return false;
+        }
+        let eng = Box::new(Engine {
+            js: st.js.take(),
+            dom: core::mem::take(&mut st.dom),
+            values: core::mem::take(&mut st.values),
+            sheet: st.sheet.take(),
+            styles: st.styles.take(),
+            link_css: core::mem::take(&mut st.link_css),
+            base: st.base.clone(),
+            quirks: st.quirks,
+            sheet_hash: st.sheet_hash,
+        });
+        let parcel = Parcel(eng);
+        let task = crate::sys::bg::run(move || {
+            let mut e = parcel.open();
+            let t0 = crate::time::uptime_ms();
+            let mut missing = Vec::new();
+            let en = &mut *e;
+            let (ok, mut fx) = match (op, en.js.as_mut()) {
+                (Op::Restyle, _) => (true, crate::js::page::Effects { sheets_changed: true, ..Default::default() }),
+                (Op::Initial(texts), _) => {
+                    let mut sheet = crate::web::css::Sheet::default();
+                    sheet.add(crate::web::style::UA_CSS, media);
+                    if en.quirks {
+                        sheet.add(crate::web::style::QUIRKS_CSS, media);
+                    }
+                    for t in texts.iter() {
+                        sheet.add(t, media);
+                    }
+                    en.styles = Some(crate::web::layout::compute_styles(&sheet, &en.dom, media));
+                    crate::info!("browser: styles: {} rules, {} ms", sheet.rules.len(), crate::time::uptime_ms() - t0);
+                    en.sheet = Some(sheet);
+                    (true, crate::js::page::Effects { relayout: true, ..Default::default() })
+                }
+                (_, None) => (true, Default::default()),
+                (op, Some(js)) => {
+                    let (dom, values) = (&mut en.dom, &mut en.values);
+                    match op {
+                        Op::Pump => (true, js.pump(dom, values, &view)),
+                        Op::Click(n, x, y) => js.click(dom, values, &view, n, x, y),
+                        Op::Input(n, k) => (true, js.input(dom, values, &view, n, &k)),
+                        Op::Submit(n) => js.submit(dom, values, &view, n),
+                        Op::Change(n) => (true, js.change(dom, values, &view, n)),
+                        Op::Restyle | Op::Initial(_) => (true, Default::default()),
+                    }
+                }
+            };
+            let t1 = crate::time::uptime_ms();
+            if fx.sheets_changed {
+                if en.sheet.is_some() {
+                    if let Some(sheet) = cascade(&en.dom, &mut en.link_css, &en.base, en.quirks, media, &mut en.sheet_hash, &mut missing) {
+                        let t2 = crate::time::uptime_ms();
+                        en.styles = Some(crate::web::layout::compute_styles(&sheet, &en.dom, media));
+                        en.sheet = Some(sheet);
+                        crate::info!("browser: stylesheets changed: parsed in {} ms, restyled in {} ms", t2 - t1, crate::time::uptime_ms() - t2);
+                    }
+                }
+                fx.sheets_changed = false;
+                fx.relayout = true;
+                fx.restyle.clear();
+            } else if !fx.restyle.is_empty() {
+                if let (Some(sheet), Some(styles)) = (en.sheet.as_ref(), en.styles.as_mut()) {
+                    if !crate::web::layout::restyle(sheet, &en.dom, media, styles, &fx.restyle) {
+                        en.styles = Some(crate::web::layout::compute_styles(sheet, &en.dom, media));
+                    }
+                }
+                fx.relayout = true;
+                fx.restyle.clear();
+            }
+            Landed { parcel: Parcel(e), fx, ok, ms: t1 - t0, style_ms: crate::time::uptime_ms() - t1, missing }
+        });
+        st.flight = Some(Flight { task, then });
+        true
+    }
+
+    /// Take the page back from the service core when its run is over: do
+    /// what the scripts asked, then the default action, then queued input.
+    fn land(&mut self) {
+        let Some(st) = self.styled.as_mut() else { return };
+        let Some(f) = st.flight.as_ref() else { return };
+        let Some(Landed { parcel, fx, ok, ms, style_ms: ms2, missing }) = f.task.take() else {
+            if crate::sys::bg::faulted() {
+                // the page went down with the core: load it again, no scripts
+                let msg = crate::sys::bg::fault_message().unwrap_or_default();
+                crate::warn!("browser: page scripts crashed the service core: {}", msg);
+                self.styled = None;
+                self.no_js_once = true;
+                self.status = String::from("this page's scripts crashed: reloaded without scripts");
+                if let Some(u) = self.url.clone() {
+                    self.load(u, None);
+                }
+            }
+            return;
+        };
+        let then = st.flight.take().unwrap().then;
+        let e = *parcel.open();
+        st.js = e.js;
+        st.dom = e.dom;
+        st.values = e.values;
+        st.sheet = e.sheet;
+        st.styles = e.styles;
+        st.link_css = e.link_css;
+        st.sheet_hash = e.sheet_hash;
+        let gen = self.gen;
+        for (key, u) in missing {
+            let late = self.css_late.clone();
+            crate::sys::task::spawn("css", async move {
+                let r = web::fetch_with_accept(&u, "text/css,*/*;q=0.1").await.ok().filter(|p| p.status < 400).map(|p| String::from_utf8_lossy(&p.body).into_owned());
+                late.lock().push((gen, key, r));
+                crate::ui::desk::request(crate::ui::desk::DeskReq::Redraw);
+            });
+        }
+        if ms + ms2 > 60 || crate::sys::config::get("js_debug").map(|v| v == "on").unwrap_or(false) {
+            crate::info!("browser: scripts {} ms, restyle {} ms (service core){}", ms, ms2, if fx.relayout { ", relayout" } else { "" });
+        }
+        // history.pushState: show the page's new address (no load)
+        if let Some(u) = st.js.as_ref().map(|j| j.url()) {
+            if self.url.as_ref().map(|c| c.to_string() != u.to_string()).unwrap_or(false) {
+                if !self.editing {
+                    self.address = u.to_string().chars().collect();
+                }
+                self.url = Some(u);
+            }
+        }
         self.js_effects(fx);
-        let ms2 = crate::time::uptime_ms() - t1;
-        if ms + ms2 > 60 {
-            crate::info!("browser: scripts {} ms, restyle {} ms ({} subtrees)", ms, ms2, nre);
+        if let Some(st) = self.styled.as_mut() {
+            if core::mem::take(&mut st.sheet_dirty) {
+                self.rebuild_sheet();
+            }
+        }
+        match then {
+            Then::Click(x, y) if ok => {
+                self.click_default(x, y);
+            }
+            Then::Submit(n) if ok => self.submit_dom(n, None),
+            _ => {}
+        }
+        let queued = self.styled.as_mut().map(|s| core::mem::take(&mut s.deferred)).unwrap_or_default();
+        for ev in queued {
+            match ev {
+                Deferred::Click(x, y) => {
+                    self.styled_click(x, y);
+                }
+                Deferred::Key(k) => {
+                    self.styled_key(&k);
+                }
+            }
+        }
+    }
+
+    fn away(&self) -> bool {
+        self.styled.as_ref().map(|s| s.flight.is_some()).unwrap_or(false)
+    }
+
+    fn defer(&mut self, ev: Deferred) {
+        if let Some(st) = self.styled.as_mut() {
+            if st.deferred.len() < 64 {
+                st.deferred.push(ev);
+            }
         }
     }
 
@@ -1278,59 +1510,16 @@ impl Browser {
         p.frag.boxes.iter().filter(|b| x >= b.1 && x < b.1 + b.3 && py >= b.2 && py < b.2 + b.4).min_by_key(|b| b.3 as i64 * b.4 as i64).map(|b| b.0)
     }
 
-    /// Let the page's scripts see a click first: false = they handled it.
-    fn js_click(&mut self, x: i32, y: i32) -> bool {
-        if self.styled.as_ref().map(|s| s.js.is_none()).unwrap_or(true) {
-            return true;
-        }
-        let Some(n) = self.node_at(x, y) else { return true };
-        let view = self.js_view();
-        let st = self.styled.as_mut().unwrap();
-        let mut js = st.js.take().unwrap();
-        let (ok, fx) = js.click(&mut st.dom, &mut st.values, &view, n, x, y - BAR);
-        st.js = Some(js);
-        if !ok {
-            st.relayout = true;
-        }
-        self.js_effects(fx);
-        ok
-    }
-
-    /// Tell scripts a key went into field `n`; for Enter, false = handled.
-    fn js_key(&mut self, n: usize, key: &str) -> bool {
-        if self.styled.as_ref().map(|s| s.js.is_none()).unwrap_or(true) {
-            return true;
-        }
-        let view = self.js_view();
-        let st = self.styled.as_mut().unwrap();
-        let mut js = st.js.take().unwrap();
-        let (ok, fx) = if key == "Enter" { js.submit(&mut st.dom, &mut st.values, &view, n) } else { (true, js.input(&mut st.dom, &mut st.values, &view, n, key)) };
-        st.js = Some(js);
-        self.js_effects(fx);
-        ok
-    }
-
-    fn js_change(&mut self, n: usize) {
-        if self.styled.as_ref().map(|s| s.js.is_none()).unwrap_or(true) {
-            return;
-        }
-        let view = self.js_view();
-        let st = self.styled.as_mut().unwrap();
-        let mut js = st.js.take().unwrap();
-        let fx = js.change(&mut st.dom, &mut st.values, &view, n);
-        st.js = Some(js);
-        self.js_effects(fx);
-    }
-
     fn styled_ready(&self) -> bool {
-        self.styled.as_ref().map(|s| s.styles.is_some()).unwrap_or(false)
+        self.styled.as_ref().map(|s| s.styles.is_some() || (s.flight.is_some() && s.page.is_some())).unwrap_or(false)
     }
 
     /// Lay out (if needed) and draw the styled page into the content area.
     fn render_styled(&mut self, cv: &mut Canvas, w: i32) {
         use crate::web::layout::Item;
         let base = self.base();
-        let need = self.styled.as_ref().map(|s| s.relayout || s.laid_w != w).unwrap_or(false);
+        // while the scripts have the DOM, the last layout stays on screen
+        let need = self.styled.as_ref().map(|s| s.flight.is_none() && (s.relayout || s.laid_w != w)).unwrap_or(false);
         if need {
             let t0 = crate::time::uptime_ms();
             let imgs = &self.imgs;
@@ -1344,6 +1533,7 @@ impl Browser {
             let st = self.styled.as_mut().unwrap();
             let page = crate::web::layout::layout(&st.dom, st.styles.as_ref().unwrap(), (w - 10) as f32, self.view_h as f32, &size, &st.values, st.focus);
             st.ms_layout = crate::time::uptime_ms() - t0;
+            st.layout_gen += 1;
             if st.page.is_none() {
                 crate::info!("browser: layout {} items, {} links, height {} px, {} ms", page.frag.items.len(), page.frag.links.len(), page.height, st.ms_layout);
             }
@@ -1472,9 +1662,24 @@ impl Browser {
 
     /// Click in the styled view (client coordinates). True when handled.
     fn styled_click(&mut self, x: i32, y: i32) -> bool {
-        if !self.js_click(x, y) {
+        if self.away() {
+            self.defer(Deferred::Click(x, y));
             return true;
         }
+        // the page's scripts see the click first; the default action
+        // follows when they land without cancelling it
+        if self.styled.as_ref().map(|s| s.js.is_some()).unwrap_or(false) {
+            if let Some(n) = self.node_at(x, y) {
+                if self.launch(Op::Click(n, x, y - BAR), Then::Click(x, y)) {
+                    return true;
+                }
+            }
+        }
+        self.click_default(x, y)
+    }
+
+    /// What a click does when no script cancelled it.
+    fn click_default(&mut self, x: i32, y: i32) -> bool {
         let Some(st) = self.styled.as_ref() else { return false };
         let Some(page) = st.page.as_ref() else { return false };
         let py = y - BAR + self.scroll;
@@ -1515,7 +1720,7 @@ impl Browser {
                         let v = val(o);
                         st.values.insert(n, v);
                         st.relayout = true;
-                        self.js_change(n);
+                        self.launch(Op::Change(n), Then::Nothing);
                         return true;
                     }
                 }
@@ -1556,6 +1761,14 @@ impl Browser {
         if self.reader || !self.styled_ready() {
             return false;
         }
+        if self.away() {
+            let focused = self.styled.as_ref().map(|s| s.focus.is_some()).unwrap_or(false);
+            if focused || ev.key == Key::Tab {
+                self.defer(Deferred::Key(*ev));
+                return true;
+            }
+            return false;
+        }
         let Some(st) = self.styled.as_mut() else { return false };
         if st.focus.is_none() && ev.key == Key::Tab {
             // Tab from the page: the first text field (a login form's first)
@@ -1581,19 +1794,19 @@ impl Browser {
                 st.values.entry(n).or_insert(default).push(c);
                 st.relayout = true;
                 let mut b = [0u8; 4];
-                self.js_key(n, c.encode_utf8(&mut b));
+                self.launch(Op::Input(n, String::from(&*c.encode_utf8(&mut b))), Then::Nothing);
                 return true;
             }
             Key::Backspace => {
                 st.values.entry(n).or_insert(default).pop();
                 st.relayout = true;
-                self.js_key(n, "Backspace");
+                self.launch(Op::Input(n, String::from("Backspace")), Then::Nothing);
                 return true;
             }
             Key::Enter if st.dom.tag(n) != "textarea" => {
                 st.focus = None;
                 st.relayout = true;
-                if self.js_key(n, "Enter") {
+                if !self.launch(Op::Submit(n), Then::Submit(n)) {
                     self.submit_dom(n, None);
                 }
                 return true;
@@ -1614,6 +1827,9 @@ impl Browser {
     /// Submit the form that contains `n` (optionally via a submit button).
     fn submit_dom(&mut self, n: usize, button: Option<usize>) {
         let Some(st) = self.styled.as_ref() else { return };
+        if st.flight.is_some() {
+            return;
+        }
         let d = &st.dom;
         let mut f = n;
         loop {
@@ -1708,6 +1924,9 @@ impl Browser {
     fn autofill_dom(&mut self) {
         let host = self.url.as_ref().map(|u| u.host.clone()).unwrap_or_default();
         let Some(st) = self.styled.as_mut() else { return };
+        if st.flight.is_some() {
+            return;
+        }
         let inputs: Vec<usize> = st.dom.elements().into_iter().filter(|&n| st.dom.tag(n) == "input").collect();
         let Some(pi) = inputs.iter().position(|&n| st.dom.elem(n).and_then(|e| e.attr("type")).map(|t| t.eq_ignore_ascii_case("password")).unwrap_or(false)) else { return };
         match store::logins_for(&host) {

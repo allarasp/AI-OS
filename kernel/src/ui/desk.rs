@@ -62,6 +62,8 @@ pub enum DeskReq {
     /// something changed in the background (a page finished loading)
     Redraw,
     OpenUrl(String),
+    /// a left click at a screen point (the `tap` command)
+    Tap(i32, i32),
 }
 
 static REQUESTS: crate::sys::sync::IrqLock<Vec<DeskReq>> = crate::sys::sync::IrqLock::new(Vec::new());
@@ -357,6 +359,13 @@ impl App {
                 DeskReq::OpenFiles => self.open(AppId::Files),
                 DeskReq::OpenApp(a) => self.open(a),
                 DeskReq::Redraw => {}
+                DeskReq::Tap(x, y) => {
+                    let (sw, sh) = (self.frame.w, self.frame.h);
+                    self.cursor = (x.clamp(0, sw - 1), y.clamp(0, sh - 1));
+                    let ev = |b: u8| crate::hw::mouse::MouseEvent { dx: 0, dy: 0, wheel: 0, buttons: b };
+                    crate::hw::mouse::EVENTS.push(ev(1));
+                    crate::hw::mouse::EVENTS.push(ev(0));
+                }
                 DeskReq::OpenUrl(u) => {
                     let mut b = Browser::new();
                     b.navigate(&u);

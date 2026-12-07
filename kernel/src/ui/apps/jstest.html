@@ -134,10 +134,17 @@ requestAnimationFrame((t) => { T.raf = typeof t === 'number'; });
 const mo = new MutationObserver((recs) => { T.mo = recs.length; });
 mo.observe(box, { attributes: true });
 box.setAttribute('title', 'observed');
+// a box added by script has no size until laid out: the observer must
+// fire again once it has one
+const rbox = document.createElement('div');
+rbox.textContent = 'resize target';
+document.body.appendChild(rbox);
+T.roW = 0;
+new ResizeObserver((es) => { for (const e of es) T.roW = Math.max(T.roW, e.contentRect.width); }).observe(rbox);
 fetch('data:text/plain,hello%20data').then((r) => r.text()).then((t) => { T.fetchData = t; });
 function finish(tries = 0) {
     // the interval needs a few UI frames: wait for it (up to ~3 s) on a busy machine
-    if (T.iv < 3 && tries < 30) { setTimeout(() => finish(tries + 1), 100); return; }
+    if ((T.iv < 3 || !T.roW) && tries < 30) { setTimeout(() => finish(tries + 1), 100); return; }
     setTimeout(() => {
         check('DOMContentLoaded', T.dcl === true);
         check('microtask', T.micro === true);
@@ -152,6 +159,7 @@ function finish(tries = 0) {
         check('import.meta.url', typeof T.metaUrl === 'string' && T.metaUrl.includes('__inline_module_'));
         check('dynamic import + top-level await', T.dyn === 7);
         check('nomodule skipped', T.nomoduleRan !== true);
+        check('ResizeObserver after layout', T.roW > 0);
         const r = document.getElementById('result');
         const total = T.pass + T.fail.length;
         r.className = T.fail.length ? 'bad' : 'ok';

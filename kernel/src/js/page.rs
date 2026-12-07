@@ -97,6 +97,10 @@ pub struct PageScripts {
     pub errors: usize,
     pub ms: u64,
     in_flight: usize,
+    /// when to report dynamic imports that still wait (uptime ms)
+    dyn_report: u64,
+    /// the layout scripts last saw (View::gen)
+    seen_layout: u64,
 }
 
 #[derive(PartialEq)]
@@ -226,7 +230,7 @@ impl PageScripts {
                 }
             });
         }
-        let mut ps = PageScripts { id: { let mut n = NEXT_PAGE.lock(); *n += 1; *CONSOLE_PAGE.lock() = *n; *n }, js, stack: alloc::vec![0u8; JS_STACK], modules: mods, page, hooks, jobs, fetched, net: Arc::new(IrqLock::new(Vec::new())), wake, alive, timer_at: 0, phase: 0, started: t0, ran: 0, errors: 0, ms: 0, in_flight: 0 };
+        let mut ps = PageScripts { id: { let mut n = NEXT_PAGE.lock(); *n += 1; *CONSOLE_PAGE.lock() = *n; *n }, js, stack: alloc::vec![0u8; JS_STACK], modules: mods, page, hooks, jobs, fetched, net: Arc::new(IrqLock::new(Vec::new())), wake, alive, timer_at: 0, phase: 0, started: t0, ran: 0, errors: 0, ms: 0, in_flight: 0, dyn_report: 0, seen_layout: 0 };
         for i in 0..ps.jobs.len() {
             ps.fetch(i);
         }
@@ -312,6 +316,12 @@ impl PageScripts {
             let net = self.net.clone();
             crate::sys::task::spawn("xhr", async move {
                 let res = web::request(&r.url, &r.method, &r.headers, &r.body).await;
+                if crate::sys::config::get("js_debug").map(|v| v == "on").unwrap_or(false) {
+                    match &res {
+                        Ok(p) => crate::info!("js: {} {} -> {} ({} bytes)", r.method, r.url.to_string(), p.status, p.body.len()),
+                        Err(e) => crate::info!("js: {} {} -> error {}", r.method, r.url.to_string(), e),
+                    }
+                }
                 net.lock().push((r.id, res));
                 crate::ui::desk::request(crate::ui::desk::DeskReq::Redraw);
             });
@@ -460,10 +470,19 @@ impl PageScripts {
                 fx.navigate = f2.navigate;
             }
         }
+        if self.modules.borrow().has_dynamic() && crate::time::uptime_ms() > self.dyn_report {
+            if self.dyn_report != 0 {
+                crate::warn!("js: dynamic imports waiting: {}", self.modules.borrow().waiting_report());
+            }
+            self.dyn_report = crate::time::uptime_ms() + 10_000;
+        }
         let net: Vec<_> = core::mem::take(&mut *self.net.lock());
         let timers_due = self.timer_at != 0 && crate::time::uptime_ms() >= self.timer_at;
-        let mods_arrived = self.modules.borrow_mut().poll() || self.modules.borrow().has_dynamic();
-        let work = mods_arrived || !net.is_empty() || self.phase < 2 || self.jobs.iter().any(|j| !j.done && j.code.is_some()) || timers_due;
+        let arrived = self.modules.borrow_mut().poll();
+        let mods_arrived = (arrived || self.modules.borrow_mut().take_new_dynamic()) && self.modules.borrow().has_dynamic();
+        let laid_out = view.gen != self.seen_layout && self.phase >= 1;
+        self.seen_layout = view.gen;
+        let work = laid_out || mods_arrived || !net.is_empty() || self.phase < 2 || self.jobs.iter().any(|j| !j.done && j.code.is_some()) || timers_due || self.js.jobs_pending();
         if !work {
             return fx;
         }
@@ -530,6 +549,9 @@ impl PageScripts {
             if timers_due {
                 let _ = me.hook("runTimers", &[JSValue::int(TIMER_MS as i32)]);
             }
+            if laid_out {
+                let _ = me.hook("laidOut", &[]);
+            }
         });
         fx
     }
@@ -575,6 +597,25 @@ impl PageScripts {
         (r, fx)
     }
 
+    /// True when `pump` has something to do (scripts, answers, timers,
+    /// modules, console input): only then is the page handed over.
+    pub fn has_work(&self) -> bool {
+        self.phase < 2
+            || !self.fetched.lock().is_empty()
+            || !self.net.lock().is_empty()
+            || (self.timer_at != 0 && crate::time::uptime_ms() >= self.timer_at)
+            || self.modules.borrow().arrived()
+            || self.modules.borrow().new_dynamic()
+            || self.jobs.iter().any(|j| !j.done && j.code.is_some())
+            || self.js.jobs_pending()
+            || (*CONSOLE_PAGE.lock() == self.id && !CONSOLE_IN.lock().is_empty())
+    }
+
+    /// The page's address (history.pushState changes it without a load).
+    pub fn url(&self) -> Url {
+        self.page.borrow().url.clone()
+    }
+
     pub fn summary(&self) -> String {
         alloc::format!("{} scripts, {} run, {} errors, {} ms", self.jobs.len(), self.ran, self.errors, self.ms)
     }
@@ -582,6 +623,8 @@ impl PageScripts {
 
 /// Layout facts lent to scripts.
 pub struct View {
+    /// layouts done so far (a new one: size observers are told)
+    pub gen: u64,
     pub boxes: BTreeMap<NodeId, (i32, i32, i32, i32)>,
     pub size: (f32, f32),
     pub scroll: i32,

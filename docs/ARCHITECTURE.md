@@ -69,9 +69,19 @@ otherwise idles (`hlt`, `mwait` or polling: a tunable).
   futures are socket readiness checks, so no wakers are needed.
 * **Application processors** (`arch::smp`) come up through a real-mode →
   long-mode trampoline at 0x8000, share the GDT/IDT/page tables, and park in
-  a job loop (`run_on_all`), sleeping in `mwait`/`hlt` until an IPI. Today they
-  run parallel benchmarks; they are the substrate for offloading work from
-  the UI core.
+  a job loop (`run_on_all`), sleeping in `mwait`/`hlt` until an IPI.
+* **Core layout** (4 cores): CPU 0 runs the UI loop; CPU 1 is the *service
+  core* (`sys::bg`, claimed at boot) that runs web pages' scripts and style
+  work; the rest are the AI cores (`ai::cores`). `bg_core=off` gives the
+  service core to the AI. Measured on the EliteDesk (one DIMM, single
+  channel): generation 5.6 tok/s with 2 or 3 AI cores (memory bound),
+  prompt processing 9.9 vs 14.6 tok/s.
+* **Service core jobs**: the browser moves a page's whole engine (scripts,
+  DOM, form values, cascade) to the service core as one parcel and keeps
+  drawing the last layout; clicks and keys that arrive meanwhile are queued
+  and replayed when it lands. Only one core touches a parcel at a time, so
+  its `Rc` handles stay sound. A crash there is contained like an AI-core
+  fault: the page reloads without scripts.
 
 ## Network and AI path
 

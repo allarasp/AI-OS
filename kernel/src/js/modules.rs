@@ -19,7 +19,7 @@ use core::cell::RefCell;
 use core::ffi::{c_char, c_void};
 
 /// Most modules one page may load.
-const MAX_MODULES: usize = 600;
+const MAX_MODULES: usize = 2000;
 const MAX_SOURCE: usize = 12 << 20;
 
 pub enum Src {
@@ -37,6 +37,8 @@ pub struct Modules {
     fetched: Arc<IrqLock<Vec<(String, Option<String>)>>>,
     /// dynamic imports waiting for their graph: (base, address, token)
     dyn_pending: Vec<(String, String, JSValue)>,
+    /// a dynamic import started since the page last ran
+    dyn_new: bool,
 }
 
 /// The end of the string or template literal starting at `i`
@@ -190,7 +192,7 @@ pub fn scan(src: &str) -> (Vec<String>, Vec<String>) {
 
 impl Modules {
     pub fn new(page: Url) -> Modules {
-        Modules { cache: BTreeMap::new(), import_map: Vec::new(), page, fetched: Arc::new(IrqLock::new(Vec::new())), dyn_pending: Vec::new() }
+        Modules { cache: BTreeMap::new(), import_map: Vec::new(), page, fetched: Arc::new(IrqLock::new(Vec::new())), dyn_pending: Vec::new(), dyn_new: false }
     }
 
     /// Read a <script type="importmap"> ({"imports": {...}}).
@@ -233,7 +235,13 @@ impl Modules {
 
     /// Start downloading a module (if not known yet).
     pub fn want(&mut self, url: &str) {
-        if self.cache.contains_key(url) || self.cache.len() >= MAX_MODULES {
+        if self.cache.contains_key(url) {
+            return;
+        }
+        if self.cache.len() >= MAX_MODULES {
+            // fail it rather than leave importers waiting forever
+            crate::warn!("js: module {} not loaded: over {} modules", url, MAX_MODULES);
+            self.cache.insert(url.to_string(), Src::Failed);
             return;
         }
         if let Some(rest) = url.strip_prefix("data:") {
@@ -322,8 +330,45 @@ impl Modules {
         true
     }
 
+    /// Fetched sources wait to be taken in by `poll`.
+    pub fn arrived(&self) -> bool {
+        !self.fetched.lock().is_empty()
+    }
+
     pub fn has_dynamic(&self) -> bool {
         !self.dyn_pending.is_empty()
+    }
+
+    /// What waiting dynamic imports still lack (for the log).
+    pub fn waiting_report(&self) -> String {
+        let mut out = String::new();
+        for (_, u, _) in self.dyn_pending.iter().take(4) {
+            let mut seen: Vec<&str> = Vec::new();
+            let mut st: Vec<&str> = alloc::vec![u.as_str()];
+            let mut missing: Vec<&str> = Vec::new();
+            while let Some(x) = st.pop() {
+                if seen.contains(&x) {
+                    continue;
+                }
+                seen.push(x);
+                match self.cache.get(x) {
+                    None | Some(Src::Loading) => missing.push(x),
+                    Some(Src::Failed) => {}
+                    Some(Src::Ready(_, deps)) => st.extend(deps.iter().map(|d| d.as_str())),
+                }
+            }
+            out.push_str(&alloc::format!("{} waits for {:?}; ", u.rsplit('/').next().unwrap_or(""), missing.iter().map(|m| m.rsplit('/').next().unwrap_or("")).take(5).collect::<Vec<_>>()));
+        }
+        out
+    }
+
+    /// A dynamic import started since the last call (it may be ready now).
+    pub fn take_new_dynamic(&mut self) -> bool {
+        core::mem::take(&mut self.dyn_new)
+    }
+
+    pub fn new_dynamic(&self) -> bool {
+        self.dyn_new
     }
 
     pub fn loading(&self) -> usize {
@@ -430,6 +475,7 @@ unsafe extern "C" fn dyn_import(ctx: *mut JSContext, base: *const c_char, spec: 
             let mut mm = m.borrow_mut();
             mm.want(&u);
             mm.dyn_pending.push((base, u, token));
+            mm.dyn_new = true;
             crate::ui::desk::request(crate::ui::desk::DeskReq::Redraw);
         }
         None => {

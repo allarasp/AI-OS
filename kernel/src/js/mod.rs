@@ -111,6 +111,7 @@ unsafe extern "C" {
     pub fn JS_SetInterruptHandler(rt: *mut JSRuntime, cb: Option<InterruptHandler>, opaque: *mut c_void);
     pub fn JS_RunGC(rt: *mut JSRuntime);
     pub fn JS_ExecutePendingJob(rt: *mut JSRuntime, pctx: *mut *mut JSContext) -> c_int;
+    pub fn JS_IsJobPending(rt: *mut JSRuntime) -> bool;
     pub fn JS_NewContext(rt: *mut JSRuntime) -> *mut JSContext;
     pub fn JS_FreeContext(ctx: *mut JSContext);
     pub fn JS_GetContextOpaque(ctx: *mut JSContext) -> *mut c_void;
@@ -398,12 +399,26 @@ impl Js {
         }
     }
 
-    /// Run queued promise jobs; returns how many ran.
+    /// Promise jobs are waiting (a run stopped at its time limit).
+    pub fn jobs_pending(&self) -> bool {
+        unsafe { JS_IsJobPending(self.rt) }
+    }
+
+    /// Run queued promise jobs for at most JOBS_MS; returns how many ran.
+    /// Jobs that queue more jobs forever cannot hold the page: the rest
+    /// waits for the next turn.
     pub fn run_jobs(&mut self) -> usize {
+        const JOBS_MS: u64 = 2000;
         let mut n = 0;
+        let end = crate::time::uptime_ms() + JOBS_MS;
+        self.set_deadline(JOBS_MS);
         unsafe {
             JS_UpdateStackTop(self.rt);
             loop {
+                if n % 64 == 63 && crate::time::uptime_ms() > end {
+                    crate::warn!("js: promise jobs still running after {} ms ({} run); the rest waits", JOBS_MS, n);
+                    break;
+                }
                 let mut c: *mut JSContext = core::ptr::null_mut();
                 let r = JS_ExecutePendingJob(self.rt, &mut c);
                 if r <= 0 {

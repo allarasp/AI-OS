@@ -1557,19 +1557,32 @@ class IntersectionObserver {
     disconnect() { this._t.clear(); }
     takeRecords() { return []; }
 }
+// observers are told again after every layout whose boxes changed
+const resizeObservers = new Set();
 class ResizeObserver {
-    constructor(cb) { this._cb = cb; this._t = new Set(); }
+    constructor(cb) { this._cb = cb; this._t = new Map(); }
     observe(t) {
-        this._t.add(t);
-        setTimeout(() => {
-            if (!this._t.has(t)) return;
-            const r = t.getBoundingClientRect();
-            const sz = [{ inlineSize: r.width, blockSize: r.height }];
-            try { this._cb([{ target: t, contentRect: r, borderBoxSize: sz, contentBoxSize: sz, devicePixelContentBoxSize: sz }], this); } catch (e) { reportError(e); }
-        }, 0);
+        if (this._t.has(t)) return;
+        this._t.set(t, null);
+        resizeObservers.add(this);
+        setTimeout(() => this._check(), 0);
     }
-    unobserve(t) { this._t.delete(t); }
-    disconnect() { this._t.clear(); }
+    _check() {
+        const out = [];
+        for (const [t, last] of this._t) {
+            const r = t.getBoundingClientRect();
+            if (last && last.width === r.width && last.height === r.height) continue;
+            this._t.set(t, { width: r.width, height: r.height });
+            const sz = [{ inlineSize: r.width, blockSize: r.height }];
+            out.push({ target: t, contentRect: new DOMRect(0, 0, r.width, r.height), borderBoxSize: sz, contentBoxSize: sz, devicePixelContentBoxSize: sz });
+        }
+        if (out.length) try { this._cb(out, this); } catch (e) { reportError(e); }
+    }
+    unobserve(t) { this._t.delete(t); if (!this._t.size) resizeObservers.delete(this); }
+    disconnect() { this._t.clear(); resizeObservers.delete(this); }
+}
+function laidOut() {
+    for (const o of [...resizeObservers]) o._check();
 }
 class PerformanceObserver { constructor() {} observe() {} disconnect() {} takeRecords() { return []; } static get supportedEntryTypes() { return []; } }
 class BroadcastChannel extends EventTarget { constructor(n) { super(); this.name = n; } postMessage() {} close() {} }
@@ -1887,6 +1900,7 @@ for (const t of ['load', 'unload', 'beforeunload', 'error', 'resize', 'scroll', 
 // the browser's entry points (hidden from pages behind a symbol-keyed object)
 const aios = {
     runTimers,
+    laidOut,
     deliver,
     pendingRequests: () => pending.size,
     timerCount: () => timers.size,
