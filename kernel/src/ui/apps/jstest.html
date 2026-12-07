@@ -135,7 +135,9 @@ const mo = new MutationObserver((recs) => { T.mo = recs.length; });
 mo.observe(box, { attributes: true });
 box.setAttribute('title', 'observed');
 fetch('data:text/plain,hello%20data').then((r) => r.text()).then((t) => { T.fetchData = t; });
-function finish() {
+function finish(tries = 0) {
+    // the interval needs a few UI frames: wait for it (up to ~3 s) on a busy machine
+    if (T.iv < 3 && tries < 30) { setTimeout(() => finish(tries + 1), 100); return; }
     setTimeout(() => {
         check('DOMContentLoaded', T.dcl === true);
         check('microtask', T.micro === true);
