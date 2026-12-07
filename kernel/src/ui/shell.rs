@@ -31,6 +31,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("ls", "ls [path]: list a folder (volumes: 'ls 1:/path')"),
     ("cat", "cat <path>: show a text file"),
     ("rm", "rm <path>: delete a file"),
+    ("js", "js <code>: run JavaScript (QuickJS-ng) · js test: engine self-test"),
     ("sound", "sound [test|stop]: speakers and headphones · play <file.wav> · volume <0-100>"),
     ("mkdir", "mkdir <path>: create a folder"),
     ("write", "write <path> <text>: create or replace a text file"),
@@ -243,6 +244,33 @@ pub fn run(line: &str) -> Outcome {
                 Err(er) => card(Kind::Error, vec![er]),
             }
         }
+        "js" => {
+            // a fresh engine per command; `js test` runs the self-test
+            let card = |k: Kind, l: Vec<String>| Outcome::Entries(vec![e(k, "javascript", l)]);
+            let src = rest.trim();
+            if src.is_empty() || src == "test" {
+                let t0 = crate::time::uptime_ms();
+                return match crate::js::selftest() {
+                    Ok(()) => card(Kind::Good, vec![format!("QuickJS-ng {}: self-test ok ({} ms)", crate::js::version(), crate::time::uptime_ms() - t0)]),
+                    Err(er) => card(Kind::Error, vec![format!("self-test failed: {}", er)]),
+                };
+            }
+            let mut js = crate::js::Js::new(64 << 20);
+            let t0 = crate::time::uptime_ms();
+            let r = js.eval(src, "shell.js", 5000);
+            js.run_jobs();
+            let ms = crate::time::uptime_ms() - t0;
+            match r {
+                Ok(v) => card(Kind::Good, vec![v, format!("{} ms", ms)]),
+                Err(er) => card(Kind::Error, er.lines().map(String::from).collect()),
+            }
+        }
+        "jspage" => {
+            // evaluate in the browser's current page; the answer is logged
+            crate::js::page::CONSOLE_IN.lock().push(String::from(rest.trim()));
+            crate::ui::desk::request(crate::ui::desk::DeskReq::Redraw);
+            Outcome::Entries(vec![e(Kind::System, "javascript", vec![String::from("sent to the page (answer in the log as 'js> ...')")])])
+        }
         "rm" | "del" => {
             let (vol, path) = crate::fs::parse_path(rest);
             match crate::fs::delete(vol, &path) {
@@ -294,7 +322,7 @@ pub fn run(line: &str) -> Outcome {
                 _ => None,
             };
             // "open it", "open the file you made": language, not an address
-            let addressy = rest.contains("://") || (rest.contains('.') && !rest.contains(' ')) || rest.is_empty();
+            let addressy = rest.starts_with("about:") || rest.contains("://") || (rest.contains('.') && !rest.contains(' ')) || rest.is_empty();
             if app.is_none() && !addressy && crate::ai::local::status().model.is_some() {
                 return llm(line);
             }

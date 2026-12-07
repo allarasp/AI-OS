@@ -142,6 +142,8 @@ pub struct Page {
     pub content_type: String,
     pub body: Vec<u8>,
     pub secure: bool,
+    /// response headers (lower-case names)
+    pub headers: Vec<(String, String)>,
 }
 
 fn gunzip(d: &[u8]) -> Option<Vec<u8>> {
@@ -203,6 +205,58 @@ pub async fn fetch_image(url: &Url) -> Result<Page, String> {
     fetch_with(url, None, "image/jpeg,image/png,image/gif;q=0.9,*/*;q=0.1").await
 }
 
+/// A script's request (fetch / XMLHttpRequest): any method, its own
+/// headers and body, with cookies and redirects (303 and POST 301/302
+/// become GET, 307/308 keep the method and body).
+pub async fn request(url: &Url, method: &str, headers: &[(String, String)], body: &[u8]) -> Result<Page, String> {
+    let mut url = url.clone();
+    let mut method = method.to_ascii_uppercase();
+    let mut body = body.to_vec();
+    for _ in 0..8 {
+        let cookie = super::cookies::header_for(&url);
+        let mut hdrs: Vec<(&str, &str)> = Vec::new();
+        let has = |k: &str| headers.iter().any(|(h, _)| h.eq_ignore_ascii_case(k));
+        if !has("accept") {
+            hdrs.push(("Accept", "*/*"));
+        }
+        hdrs.push(("Accept-Encoding", "gzip, deflate"));
+        if !has("accept-language") {
+            hdrs.push(("Accept-Language", "et,en;q=0.8"));
+        }
+        for (k, v) in headers {
+            // the browser owns these
+            if matches!(k.to_ascii_lowercase().as_str(), "host" | "cookie" | "content-length" | "accept-encoding" | "connection" | "transfer-encoding") {
+                continue;
+            }
+            hdrs.push((k.as_str(), v.as_str()));
+        }
+        if let Some(c) = &cookie {
+            hdrs.push(("Cookie", c));
+        }
+        let r = if url.https {
+            https::request_with(Trust::Web, &method, &url.host, url.port, &url.path, &hdrs, &body, |_| {}).await?
+        } else {
+            https::request_plain(&method, &url.host, url.port, &url.path, &hdrs, &body, |_| {}).await?
+        };
+        super::cookies::store(&url, &r.headers);
+        if matches!(r.status, 301 | 302 | 303 | 307 | 308) {
+            if let Some(loc) = r.header("location") {
+                url = url.join(loc).ok_or_else(|| format!("cannot follow redirect to {}", loc))?;
+                if r.status == 303 || (method == "POST" && matches!(r.status, 301 | 302)) {
+                    method = String::from("GET");
+                    body.clear();
+                }
+                continue;
+            }
+        }
+        let ct = r.header("content-type").unwrap_or("").to_string();
+        let data = decode_body(&r);
+        let headers = r.headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("set-cookie")).map(|(k, v)| (k.to_ascii_lowercase(), v.clone())).collect();
+        return Ok(Page { secure: url.https, url, status: r.status, content_type: ct, body: data, headers });
+    }
+    Err(String::from("too many redirects"))
+}
+
 async fn fetch_with(url: &Url, post: Option<String>, accept: &str) -> Result<Page, String> {
     let mut url = url.clone();
     let mut post = post;
@@ -237,7 +291,8 @@ async fn fetch_with(url: &Url, post: Option<String>, accept: &str) -> Result<Pag
         }
         let ct = r.header("content-type").unwrap_or("").to_string();
         let body = decode_body(&r);
-        return Ok(Page { secure: url.https, url, status: r.status, content_type: ct, body });
+        let headers = r.headers.iter().map(|(k, v)| (k.to_ascii_lowercase(), v.clone())).collect();
+        return Ok(Page { secure: url.https, url, status: r.status, content_type: ct, body, headers });
     }
     Err(String::from("too many redirects"))
 }

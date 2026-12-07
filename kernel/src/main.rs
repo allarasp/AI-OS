@@ -26,6 +26,7 @@ mod sys;
 mod time;
 mod uefi;
 mod web;
+mod js;
 mod ui;
 
 use alloc::string::String;

@@ -24,6 +24,8 @@ pub struct Cookie {
     pub secure: bool,
     /// unix seconds; None = session cookie
     pub expires: Option<u64>,
+    /// HttpOnly: never shown to scripts (document.cookie)
+    pub http_only: bool,
 }
 
 static JAR: IrqLock<Option<Vec<Cookie>>> = IrqLock::new(None);
@@ -52,7 +54,7 @@ fn parse_file(t: &str, now: u64) -> Vec<Cookie> {
             if expires <= now {
                 return None;
             }
-            Some(Cookie { domain: p[0].into(), host_only: p[1] == "1", path: p[2].into(), secure: p[3] == "1", name: p[4].into(), expires: Some(expires), value: p[6].into() })
+            Some(Cookie { domain: p[0].into(), host_only: p[1] == "1", path: p[2].into(), secure: p[3] == "1", name: p[4].into(), expires: Some(expires), value: p[6].into(), http_only: p.get(7) == Some(&"1") })
         })
         .collect()
 }
@@ -60,7 +62,7 @@ fn parse_file(t: &str, now: u64) -> Vec<Cookie> {
 fn file_text(jar: &[Cookie], now: u64) -> String {
     let mut s = String::new();
     for c in jar.iter().filter(|c| c.expires.map(|e| e > now).unwrap_or(false)) {
-        s.push_str(&format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\n", c.domain, c.host_only as u8, c.path, c.secure as u8, c.name, c.expires.unwrap(), c.value));
+        s.push_str(&format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", c.domain, c.host_only as u8, c.path, c.secure as u8, c.name, c.expires.unwrap(), c.value, c.http_only as u8));
     }
     s
 }
@@ -93,7 +95,7 @@ pub fn parse_set_cookie(url: &Url, h: &str, now: u64) -> Option<Cookie> {
         return None;
     }
     let host = url.host.to_ascii_lowercase();
-    let mut c = Cookie { name: name.into(), value: value.trim().trim_matches('"').into(), domain: host.clone(), host_only: true, path: String::new(), secure: false, expires: None };
+    let mut c = Cookie { name: name.into(), value: value.trim().trim_matches('"').into(), domain: host.clone(), host_only: true, path: String::new(), secure: false, expires: None, http_only: false };
     let mut max_age: Option<i64> = None;
     for a in parts {
         let (k, v) = a.split_once('=').map(|(k, v)| (k.trim(), v.trim())).unwrap_or((a.trim(), ""));
@@ -113,6 +115,7 @@ pub fn parse_set_cookie(url: &Url, h: &str, now: u64) -> Option<Cookie> {
             }
             "path" if v.starts_with('/') => c.path = v.into(),
             "secure" => c.secure = true,
+            "httponly" => c.http_only = true,
             "max-age" => max_age = v.parse().ok(),
             "expires" => {
                 if c.expires.is_none() {
@@ -188,6 +191,31 @@ pub fn store(url: &Url, headers: &[(String, String)]) {
             save(jar);
         }
     });
+}
+
+/// document.cookie: the cookies for `url` that scripts may see.
+pub fn script_cookies(url: &Url) -> String {
+    let host = url.host.to_ascii_lowercase();
+    let path = req_path(url).to_string();
+    let now = crate::time::wall_now();
+    with(|jar| {
+        let mut m: Vec<&Cookie> = jar.iter().filter(|c| !c.http_only && domain_match(&host, c) && path_match(&path, &c.path) && (url.https || !c.secure) && c.expires.map(|e| e > now).unwrap_or(true)).collect();
+        m.sort_by(|a, b| b.path.len().cmp(&a.path.len()));
+        m.iter().map(|c| format!("{}={}", c.name, c.value)).collect::<Vec<_>>().join("; ")
+    })
+}
+
+/// document.cookie = "...": scripts cannot set or replace HttpOnly cookies.
+pub fn store_script(url: &Url, set: &str) {
+    let now = crate::time::wall_now();
+    let Some(c) = parse_set_cookie(url, set, now) else { return };
+    if c.http_only {
+        return;
+    }
+    let blocked = with(|jar| jar.iter().any(|o| o.http_only && o.name == c.name && o.domain == c.domain && o.path == c.path));
+    if !blocked {
+        store(url, &[(String::from("set-cookie"), String::from(set))]);
+    }
 }
 
 /// The Cookie header to send to `url`, if any.

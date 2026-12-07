@@ -55,6 +55,9 @@ pub struct Frag {
     /// (x, y, w, h, href)
     pub links: Vec<(i32, i32, i32, i32, String)>,
     pub fields: Vec<FieldBox>,
+    /// element boxes (node, x, y, w, h), children before their parents:
+    /// for scripts (getBoundingClientRect) and finding what was clicked
+    pub boxes: Vec<(NodeId, i32, i32, i32, i32)>,
 }
 
 impl Frag {
@@ -73,6 +76,10 @@ impl Frag {
             f.x += dx;
             f.y += dy;
         }
+        for b in self.boxes.iter_mut() {
+            b.1 += dx;
+            b.2 += dy;
+        }
     }
     fn append(&mut self, mut o: Frag, dx: i32, dy: i32) {
         o.shift(dx, dy);
@@ -80,6 +87,7 @@ impl Frag {
         self.top.append(&mut o.top);
         self.links.append(&mut o.links);
         self.fields.append(&mut o.fields);
+        self.boxes.append(&mut o.boxes);
     }
 }
 
@@ -99,13 +107,47 @@ pub struct Styles {
 }
 
 pub fn compute_styles(sheet: &super::css::Sheet, d: &Dom, media: super::css::Media) -> Styles {
-    let mut of: Vec<Option<Arc<Style>>> = alloc::vec![None; d.nodes.len()];
-    let mut before = BTreeMap::new();
-    let mut after = BTreeMap::new();
+    let mut styles = Styles { of: alloc::vec![None; d.nodes.len()], before: BTreeMap::new(), after: BTreeMap::new() };
     let mut root = Style::initial();
     root.display = Display::Block;
-    let root = Arc::new(root);
-    let mut st: Vec<(NodeId, Arc<Style>)> = alloc::vec![(d.html, root)];
+    style_tree(sheet, d, media, &mut styles, alloc::vec![(d.html, Arc::new(root))]);
+    styles
+}
+
+/// Restyle only the subtrees under `roots` (a script changed them).
+/// Returns false when a full restyle is needed instead.
+pub fn restyle(sheet: &super::css::Sheet, d: &Dom, media: super::css::Media, styles: &mut Styles, roots: &[NodeId]) -> bool {
+    styles.of.resize(d.nodes.len(), None);
+    let mut roots: Vec<NodeId> = roots.iter().copied().filter(|&r| r < d.nodes.len() && d.contains(d.html, r)).collect();
+    roots.sort_unstable();
+    roots.dedup();
+    // drop roots inside other roots
+    let all = roots.clone();
+    roots.retain(|&r| !all.iter().any(|&o| o != r && d.contains(o, r)));
+    if roots.len() > 400 {
+        return false;
+    }
+    for r in roots {
+        // clear the old styles of the subtree
+        let mut st = alloc::vec![r];
+        while let Some(x) = st.pop() {
+            styles.of[x] = None;
+            styles.before.remove(&x);
+            styles.after.remove(&x);
+            st.extend(d.nodes[x].children.iter().copied());
+        }
+        let Some(parent) = d.parent(r).and_then(|p| styles.of[p].clone()) else { continue };
+        match &d.nodes[r].kind {
+            Kind::Text(_) => styles.of[r] = Some(parent),
+            Kind::Element(_) => style_tree(sheet, d, media, styles, alloc::vec![(r, parent)]),
+            _ => {}
+        }
+    }
+    true
+}
+
+fn style_tree(sheet: &super::css::Sheet, d: &Dom, media: super::css::Media, styles: &mut Styles, mut st: Vec<(NodeId, Arc<Style>)>) {
+    let Styles { of, before, after } = styles;
     while let Some((n, parent)) = st.pop() {
         if d.elem(n).is_none() {
             continue;
@@ -120,7 +162,7 @@ pub fn compute_styles(sheet: &super::css::Sheet, d: &Dom, media: super::css::Med
             continue;
         }
         let s = Arc::new(s);
-        for (pe, map) in [("before", &mut before), ("after", &mut after)] {
+        for (pe, map) in [("before", &mut *before), ("after", &mut *after)] {
             let ps = super::style::compute(sheet, d, n, &s, media, Some(pe));
             if ps.content.as_ref().map(|c| !c.is_empty()).unwrap_or(false) && ps.display != Display::None {
                 map.insert(n, Arc::new(ps));
@@ -135,7 +177,6 @@ pub fn compute_styles(sheet: &super::css::Sheet, d: &Dom, media: super::css::Med
         }
         of[n] = Some(s);
     }
-    Styles { of, before, after }
 }
 
 fn face_of(s: &Style) -> Face {
@@ -700,6 +741,7 @@ impl<'a> Ctx<'a> {
         if let Some((tx, ty)) = s.translate {
             f.shift(tx.get(w, 0.0) as i32, ty.get(h, 0.0) as i32);
         }
+        f.boxes.push((n, bx, by, w as i32, h as i32));
         if let Some(e) = self.d.elem(n) {
             if e.tag == "a" {
                 if let Some(href) = e.attr("href") {
@@ -1013,7 +1055,8 @@ impl<'a> Ctx<'a> {
                 out.push(In::Break);
                 continue;
             }
-            let my_link = if e.tag == "a" { e.attr("href").map(|h| h.to_string()).or(link.clone()) } else { link.clone() };
+            // inline links carry their <a> node ("node\0href") until the end
+            let my_link = if e.tag == "a" { e.attr("href").map(|h| alloc::format!("{}\u{0}{}", c, h)).or(link.clone()) } else { link.clone() };
             let atomic = matches!(cs.display, Display::InlineBlock | Display::InlineFlex | Display::Block | Display::Flex | Display::Grid | Display::Table | Display::ListItem | Display::TableCell | Display::TableRow | Display::TableRowGroup | Display::TableCaption) || cs.float != Float::None || matches!(e.tag.as_str(), "img" | "input" | "button" | "select" | "textarea" | "video" | "svg" | "canvas" | "iframe");
             if atomic {
                 self.budget = self.budget.saturating_sub(1);
@@ -2107,7 +2150,20 @@ pub fn layout(d: &Dom, st: &Styles, vw: f32, vh: f32, img: ImgSize, values: &BTr
         bottom = bottom.max(b as f32);
     }
     let page_h = (bottom + 8.0).max(vh) as i32;
-    Page { frag: c.out, height: page_h, width: vw as i32, bg }
+    let mut frag = c.out;
+    let mut extra = Vec::new();
+    for l in frag.links.iter_mut() {
+        if let Some((n, href)) = l.4.split_once('\u{0}') {
+            if let Ok(n) = n.parse::<NodeId>() {
+                extra.push((n, l.0, l.1, l.2, l.3));
+            }
+            l.4 = href.to_string();
+        }
+    }
+    // inline boxes come before the blocks that contain them
+    extra.append(&mut frag.boxes);
+    frag.boxes = extra;
+    Page { frag, height: page_h, width: vw as i32, bg }
 }
 
 /// Self-test: a small page lays out with wrapping, flex and a table.

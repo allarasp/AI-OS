@@ -476,6 +476,48 @@ fn parse_nth(s: &str) -> Option<(i32, i32)> {
     }
 }
 
+// ------------------------------------------------------------- queries
+
+fn parse_query(sel: &str) -> Result<Vec<Complex>, String> {
+    split_top(sel, b',')
+        .iter()
+        .map(|x| {
+            let x = x.trim();
+            // a leading :scope / > anchors at the element queried from
+            let x = x.strip_prefix(":scope").map(|r| r.trim_start()).unwrap_or(x);
+            let x = x.strip_prefix('>').map(|r| r.trim_start()).unwrap_or(x);
+            parse_complex(x).map(|c| c.0).ok_or_else(|| alloc::format!("'{}' is not a valid selector", x))
+        })
+        .collect()
+}
+
+/// Elements below `root` (document order) matching a selector list
+/// (querySelector / querySelectorAll).
+pub fn select(d: &Dom, root: NodeId, sel: &str, first: bool) -> Result<Vec<NodeId>, String> {
+    let list = parse_query(sel)?;
+    let mut out = Vec::new();
+    let mut st: Vec<NodeId> = d.nodes[root].children.iter().rev().copied().collect();
+    while let Some(n) = st.pop() {
+        if d.elem(n).is_some() {
+            if list.iter().any(|c| c.pseudo_element.is_none() && matches_complex(d, n, &c.parts)) {
+                out.push(n);
+                if first {
+                    break;
+                }
+            }
+            for &c in d.nodes[n].children.iter().rev() {
+                st.push(c);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Element.matches()
+pub fn matches_selector(d: &Dom, n: NodeId, sel: &str) -> Result<bool, String> {
+    Ok(d.elem(n).is_some() && parse_query(sel)?.iter().any(|c| c.pseudo_element.is_none() && matches_complex(d, n, &c.parts)))
+}
+
 fn parse_list(s: &str) -> Vec<Complex> {
     split_top(s, b',').iter().filter_map(|x| parse_complex(x.trim()).map(|c| c.0)).collect()
 }

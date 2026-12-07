@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html><head><title>JavaScript test</title>
+<style>
+body { font-family: sans-serif; margin: 20px; }
+.ok { color: #080; } .bad { color: #b00; }
+#list li { padding: 2px; }
+.hidden { display: none; }
+#box { background: #def; padding: 10px; border: 1px solid #89a; }
+</style>
+<script>
+// runs before the body exists, like real pages' head scripts
+window.T = { pass: 0, fail: [], log: [] };
+function check(name, cond) { if (cond) T.pass++; else T.fail.push(name); }
+check('head: readyState loading', document.readyState === 'loading');
+check('head: body not parsed yet is still reachable later', typeof document.querySelector === 'function');
+document.addEventListener('DOMContentLoaded', () => { T.dcl = true; });
+window.addEventListener('load', () => { T.load = true; finish(); });
+</script>
+</head>
+<body>
+<h1 id="title">JavaScript test</h1>
+<p id="intro" class="a b">Static text <b>bold</b> and <a href="/x" id="lnk">a link</a>.</p>
+<ul id="list"><li>one</li><li class="two">two</li><li>three</li></ul>
+<form id="f" action="/search"><input name="q" id="q" value="start"><input type="checkbox" id="cb" name="cb"><select id="sel"><option value="a">A</option><option value="b" selected>B</option></select><button id="btn">Go</button></form>
+<div id="box">box</div>
+<div id="result">running...</div>
+<script>
+// DOM reading
+check('getElementById', document.getElementById('title').textContent === 'JavaScript test');
+check('querySelectorAll', document.querySelectorAll('#list li').length === 3);
+check('querySelector :nth-child', document.querySelector('#list li:nth-child(2)').className === 'two');
+check('classList', document.getElementById('intro').classList.contains('b'));
+check('children', document.getElementById('list').children.length === 3);
+check('parent/sibling', document.querySelector('.two').previousElementSibling.textContent === 'one');
+check('innerHTML read', document.getElementById('intro').innerHTML.includes('<b>bold</b>'));
+check('a.href resolved', document.getElementById('lnk').href.endsWith('/x'));
+check('input value', document.getElementById('q').value === 'start');
+check('select value', document.getElementById('sel').value === 'b');
+check('closest', document.getElementById('q').closest('form').id === 'f');
+check('matches', document.getElementById('intro').matches('p.a.b'));
+check('currentScript', document.currentScript && document.currentScript.tagName === 'SCRIPT');
+check('form.elements', document.getElementById('f').elements.q.id === 'q');
+// DOM writing
+const li = document.createElement('li');
+li.textContent = 'four (added by script)';
+document.getElementById('list').appendChild(li);
+check('appendChild', document.querySelectorAll('#list li').length === 4);
+document.querySelector('#list li').remove();
+check('remove', document.querySelector('#list li').className === 'two');
+const box = document.getElementById('box');
+box.innerHTML = '<span id="inner">made with <i>innerHTML</i></span>';
+check('innerHTML write', document.getElementById('inner').querySelector('i').textContent === 'innerHTML');
+box.style.backgroundColor = 'rgb(255, 238, 204)';
+check('style write', box.getAttribute('style').includes('background-color'));
+box.dataset.fooBar = 'x';
+check('dataset', box.getAttribute('data-foo-bar') === 'x');
+box.insertAdjacentHTML('beforeend', '<em id="adj">!</em>');
+check('insertAdjacentHTML', box.lastElementChild.id === 'adj');
+const frag = document.createDocumentFragment();
+frag.append('t1', document.createElement('br'));
+box.appendChild(frag);
+check('fragment', box.childNodes.length >= 3);
+const clone = box.cloneNode(true);
+check('cloneNode', clone.querySelector('#adj') !== null && !clone.isConnected);
+// events
+let clicks = 0, order = [];
+const btn = document.getElementById('btn');
+document.body.addEventListener('click', (e) => order.push('body-bubble'));
+document.body.addEventListener('click', (e) => order.push('body-capture'), true);
+btn.addEventListener('click', (e) => { clicks++; order.push('target'); e.preventDefault(); });
+document.getElementById('f').addEventListener('submit', (e) => { T.submitted = true; e.preventDefault(); });
+btn.click();
+check('click listener', clicks === 1);
+check('capture/bubble order', order.join() === 'body-capture,target,body-bubble');
+check('preventDefault stopped submit', !T.submitted);
+const cb = document.getElementById('cb');
+let changed = false;
+cb.addEventListener('change', () => changed = true);
+cb.click();
+check('checkbox click toggles', cb.checked && changed);
+const ce = new CustomEvent('hello', { detail: 42 });
+let got = 0; box.addEventListener('hello', (e) => got = e.detail);
+box.dispatchEvent(ce);
+check('CustomEvent', got === 42);
+document.getElementById('q').value = 'typed';
+check('value write', document.getElementById('q').value === 'typed');
+// window APIs
+check('location', location.protocol === 'https:' && location.pathname === '/jstest');
+check('URL', new URL('../a?b=1#c', 'https://x.org/p/q/r').href === 'https://x.org/p/a?b=1#c');
+check('URLSearchParams', new URLSearchParams('a=1&b=x+y').get('b') === 'x y');
+check('btoa/atob', atob(btoa('hello')) === 'hello');
+check('TextEncoder', new TextEncoder().encode('ä').length === 2 && new TextDecoder().decode(new TextEncoder().encode('õun')) === 'õun');
+localStorage.setItem('k', 'v');
+check('localStorage', localStorage.getItem('k') === 'v' && localStorage.length >= 1);
+document.cookie = 'jstest=1; path=/';
+check('JSON', JSON.stringify({ a: [1, 2] }) === '{"a":[1,2]}');
+check('navigator', navigator.userAgent.includes('Mozilla'));
+const idoc = document.implementation.createHTMLDocument('');
+idoc.body.innerHTML = '<form></form><form></form>';
+check('createHTMLDocument is separate', idoc.body.childNodes.length === 2 && document.getElementById('title') !== null);
+const pd = new DOMParser().parseFromString('<html><head><title>T</title></head><body><p id=z>x</p></body></html>', 'text/html');
+check('DOMParser', pd.getElementById('z').textContent === 'x' && pd.title === 'T' && !document.getElementById('z'));
+check('Intl.NumberFormat', new Intl.NumberFormat('en-US').format(1234567.891) === '1,234,567.891');
+check('Intl.DateTimeFormat', new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', year: 'numeric', month: 'long', day: 'numeric' }).format(Date.UTC(2026, 11, 7)) === 'December 7, 2026');
+check('toLocaleString', (1500).toLocaleString('en-US') === '1,500');
+check('matchMedia', typeof matchMedia('(min-width: 100px)').matches === 'boolean');
+// async
+let tm = 0;
+setTimeout(() => { tm++; }, 10);
+const iv = setInterval(() => { if (++T.iv >= 3) clearInterval(iv); }, 5);
+T.iv = 0;
+Promise.resolve().then(() => { T.micro = true; });
+requestAnimationFrame((t) => { T.raf = typeof t === 'number'; });
+(async () => { await null; T.asyncFn = true; })();
+const mo = new MutationObserver((recs) => { T.mo = recs.length; });
+mo.observe(box, { attributes: true });
+box.setAttribute('title', 'observed');
+fetch('data:text/plain,hello%20data').then((r) => r.text()).then((t) => { T.fetchData = t; });
+function finish() {
+    setTimeout(() => {
+        check('DOMContentLoaded', T.dcl === true);
+        check('microtask', T.micro === true);
+        check('async function', T.asyncFn === true);
+        check('setTimeout', tm === 1);
+        check('setInterval x3', T.iv === 3);
+        check('requestAnimationFrame', T.raf === true);
+        check('MutationObserver', T.mo >= 1);
+        check('fetch data: URL', T.fetchData === 'hello data');
+        check('readyState complete', document.readyState === 'complete');
+        const r = document.getElementById('result');
+        const total = T.pass + T.fail.length;
+        r.className = T.fail.length ? 'bad' : 'ok';
+        r.textContent = T.fail.length ? ('FAILED ' + T.fail.length + ' of ' + total + ': ' + T.fail.join(', ')) : ('all ' + total + ' checks passed');
+        console.log('jstest: ' + (T.fail.length ? 'FAIL ' + T.fail.join(', ') : 'ok') + ' (' + T.pass + '/' + total + ')');
+    }, 400);
+}
+</script>
+</body></html>

@@ -1,4 +1,5 @@
-//! Browser: a fast, script-free reader for the web. Pages are fetched over
+//! Browser: pages with their own CSS layout and JavaScript (QuickJS, a
+//! DOM in `js::dom`/`js::page`), or a fast, script-free reader view (F9). Pages are fetched over
 //! TLS (Mozilla roots), parsed into structure and laid out as readable text
 //! with headings, lists, links and forms (GET and POST, with cookies, so
 //! logins work on sites that do not need JavaScript). Typing words instead
@@ -58,6 +59,8 @@ enum Img {
 
 type ImgDone = Arc<IrqLock<Vec<(u64, String, Result<(crate::web::image::Rgba, (u32, u32)), String>)>>>;
 type CssDone = Arc<IrqLock<Vec<(u64, usize, Option<String>)>>>;
+/// stylesheets a script added: (generation, address, css)
+type CssLate = Arc<IrqLock<Vec<(u64, String, Option<String>)>>>;
 
 /// The styled view of the current page: DOM, its stylesheets (document
 /// order; None while a <link> is downloading), computed styles and layout.
@@ -77,6 +80,15 @@ struct Styled {
     ms_layout: u64,
     /// no <!DOCTYPE>: quirks mode
     quirks: bool,
+    /// the cascade (kept to restyle after scripts change the DOM)
+    sheet: Option<crate::web::css::Sheet>,
+    /// the page's JavaScript (None: no scripts, or scripts off)
+    js: Option<crate::js::page::PageScripts>,
+    /// stylesheet address for each entry of `sheets` (None: <style>)
+    sheet_urls: Vec<Option<String>>,
+    /// downloaded stylesheets by address (None: loading or failed)
+    link_css: alloc::collections::BTreeMap<String, Option<String>>,
+    base: Url,
 }
 
 /// What to do once the password vault is unlocked.
@@ -126,6 +138,7 @@ pub struct Browser {
     gen: u64,
     styled: Option<Styled>,
     css_done: CssDone,
+    css_late: CssLate,
     /// reader view (F9) instead of the page's own styling
     reader: bool,
     /// visible links of the styled view in screen coordinates
@@ -161,11 +174,12 @@ impl Browser {
             gen: 0,
             styled: None,
             css_done: Arc::new(IrqLock::new(Vec::new())),
+            css_late: Arc::new(IrqLock::new(Vec::new())),
             reader: crate::sys::config::get("browser_view").map(|v| v == "reader").unwrap_or(false),
             shits: Vec::new(),
         };
         b.home();
-        for (name, r) in [("cookies", crate::net::cookies::selftest()), ("password vault", store::selftest()), ("image", crate::web::image::selftest()), ("dom", crate::web::dom::selftest()), ("css", crate::web::css::selftest()), ("style", crate::web::style::selftest()), ("font", crate::gfx::font::selftest()), ("layout", crate::web::layout::selftest())] {
+        for (name, r) in [("cookies", crate::net::cookies::selftest()), ("password vault", store::selftest()), ("image", crate::web::image::selftest()), ("dom", crate::web::dom::selftest()), ("css", crate::web::css::selftest()), ("style", crate::web::style::selftest()), ("font", crate::gfx::font::selftest()), ("layout", crate::web::layout::selftest()), ("javascript", crate::js::selftest())] {
             match r {
                 Ok(()) => crate::info!("browser: {} self-test ok", name),
                 Err(e) => crate::warn!("browser: {} self-test FAILED: {}", name, e),
@@ -175,7 +189,7 @@ impl Browser {
     }
 
     fn home(&mut self) {
-        let page = "<h1>AI-OS Browser</h1><p>A fast, script-free reader for the web, built into AI-OS. Type an address or search words above.</p>\
+        let page = "<h1>AI-OS Browser</h1><p>A web browser built into AI-OS. Type an address or search words above.</p>\
             <h2>Start here</h2><ul>\
             <li><a href=\"https://en.wikipedia.org/wiki/Special:Random\">A random Wikipedia article</a></li>\
             <li><a href=\"https://et.wikipedia.org/wiki/Eesti\">Eesti (Vikipeedia)</a></li>\
@@ -186,7 +200,7 @@ impl Browser {
             <li><a href=\"https://html.duckduckgo.com/html/\">DuckDuckGo search</a></li></ul>\
             <h2>Keys</h2><ul><li>Ctrl+L: address bar · Alt+Left / Backspace: back · Alt+Right: forward · F5: reload</li>\
             <li>Space / Page Down, arrows, mouse wheel: scroll · Ctrl+K: ask Claude about this page</li></ul>\
-            <p>JavaScript does not run here, so pages show their content without ads or trackers. Sites that need scripts may look incomplete.</p>";
+            <p>Pages run their JavaScript (QuickJS). F9 switches to the script-free reader view; 'set browser_js=off' in the terminal turns scripts off. <a href=\"about:jstest\">JavaScript self-test</a></p>";
         let mut page = String::from(page);
         let bm = store::bookmarks();
         if !bm.is_empty() {
@@ -268,6 +282,9 @@ impl Browser {
     fn poll(&mut self) {
         self.poll_images();
         self.poll_css();
+        if self.styled_ready() {
+            self.pump_js();
+        }
         let Some((slot, url, t0)) = &self.loading else { return };
         let Some(r) = slot.lock().take() else { return };
         let (url, ms) = (url.clone(), crate::time::uptime_ms() - *t0);
@@ -1000,6 +1017,7 @@ impl Browser {
         let base = dom.find_tag("base").and_then(|b| dom.elem(b).and_then(|e| e.attr("href")).and_then(|h| url.join(h))).unwrap_or_else(|| url.clone());
         let media = crate::web::css::Media { width: self.view_w.max(800) as f32, height: self.view_h.max(600) as f32 };
         let mut sheets = Vec::new();
+        let mut sheet_urls: Vec<Option<String>> = Vec::new();
         let mut waiting = 0;
         for n in dom.elements() {
             let Some(e) = dom.elem(n) else { continue };
@@ -1007,10 +1025,12 @@ impl Browser {
             if e.tag == "style" && media_ok {
                 let css: String = dom.nodes[n].children.iter().filter_map(|&c| if let Kind::Text(t) = &dom.nodes[c].kind { Some(t.as_str()) } else { None }).collect();
                 sheets.push(Some(css));
+                sheet_urls.push(None);
             } else if e.tag == "link" && media_ok && e.attr("rel").map(|r| r.to_ascii_lowercase().split_whitespace().any(|w| w == "stylesheet")).unwrap_or(false) && !e.attr("rel").unwrap_or("").contains("alternate") {
                 let Some(u) = e.attr("href").and_then(|h| base.join(h)) else { continue };
                 let idx = sheets.len();
                 sheets.push(None);
+                sheet_urls.push(Some(u.to_string()));
                 waiting += 1;
                 let (done, gen) = (self.css_done.clone(), self.gen + 1);
                 crate::sys::task::spawn("css", async move {
@@ -1039,7 +1059,12 @@ impl Browser {
             }
         }
         crate::info!("browser: dom {} nodes, {} stylesheets ({} to fetch), {} ms", dom.nodes.len(), sheets.len(), waiting, crate::time::uptime_ms() - t0);
-        self.styled = Some(Styled { dom, sheets, waiting, since: crate::time::uptime_ms(), styles: None, page: None, values: alloc::collections::BTreeMap::new(), focus: None, laid_w: 0, relayout: true, autofilled: false, ms_style: 0, ms_layout: 0, quirks });
+        let js = if crate::sys::config::get("browser_js").map(|v| v == "off").unwrap_or(false) {
+            None
+        } else {
+            crate::js::page::PageScripts::start(&dom, url, &base, (self.view_w.max(320) as f32, self.view_h.max(200) as f32))
+        };
+        self.styled = Some(Styled { dom, sheets, waiting, since: crate::time::uptime_ms(), styles: None, page: None, values: alloc::collections::BTreeMap::new(), focus: None, laid_w: 0, relayout: true, autofilled: false, ms_style: 0, ms_layout: 0, quirks, sheet: None, js, sheet_urls, link_css: alloc::collections::BTreeMap::new(), base });
     }
 
     fn poll_css(&mut self) {
@@ -1072,8 +1097,209 @@ impl Browser {
             st.ms_style = crate::time::uptime_ms() - t0;
             crate::info!("browser: styles: {} rules, {} ms", sheet.rules.len(), st.ms_style);
             st.styles = Some(styles);
+            st.sheet = Some(sheet);
+            st.relayout = true;
+            for (i, u) in st.sheet_urls.iter().enumerate() {
+                if let Some(u) = u {
+                    st.link_css.insert(u.clone(), st.sheets.get(i).cloned().flatten());
+                }
+            }
+        }
+        // stylesheets scripts added
+        let late: Vec<_> = core::mem::take(&mut *self.css_late.lock());
+        let mut any = false;
+        if let Some(st) = self.styled.as_mut() {
+            for (g, u, css) in late {
+                if g == gen {
+                    st.link_css.insert(u, css);
+                    any = true;
+                }
+            }
+        }
+        if any {
+            self.rebuild_sheet();
+        }
+    }
+
+    /// Build the cascade again from the document's current <style> and
+    /// <link> elements (scripts added or changed some), then restyle.
+    fn rebuild_sheet(&mut self) {
+        let media = crate::web::css::Media { width: self.view_w.max(320) as f32, height: self.view_h.max(200) as f32 };
+        let gen = self.gen;
+        let late = self.css_late.clone();
+        let Some(st) = self.styled.as_mut() else { return };
+        if st.sheet.is_none() {
+            return;
+        }
+        let t0 = crate::time::uptime_ms();
+        let mut sheet = crate::web::css::Sheet::default();
+        sheet.add(crate::web::style::UA_CSS, media);
+        if st.quirks {
+            sheet.add(crate::web::style::QUIRKS_CSS, media);
+        }
+        for n in st.dom.elements() {
+            let Some(e) = st.dom.elem(n) else { continue };
+            if e.attr("media").map(|m| !crate::web::css::media_matches(m, media)).unwrap_or(false) {
+                continue;
+            }
+            if e.tag == "style" {
+                sheet.add(&st.dom.text_content(n), media);
+            } else if e.tag == "link" && e.attr("rel").map(|r| r.to_ascii_lowercase().split_whitespace().any(|w| w == "stylesheet")).unwrap_or(false) && e.attr("disabled").is_none() {
+                let Some(u) = e.attr("href").and_then(|h| st.base.join(h)) else { continue };
+                let key = u.to_string();
+                match st.link_css.get(&key) {
+                    Some(Some(css)) => sheet.add(css, media),
+                    Some(None) => {}
+                    None => {
+                        st.link_css.insert(key.clone(), None);
+                        let late = late.clone();
+                        crate::sys::task::spawn("css", async move {
+                            let r = web::fetch_with_accept(&u, "text/css,*/*;q=0.1").await.ok().filter(|p| p.status < 400).map(|p| String::from_utf8_lossy(&p.body).into_owned());
+                            late.lock().push((gen, key, r));
+                            crate::ui::desk::request(crate::ui::desk::DeskReq::Redraw);
+                        });
+                    }
+                }
+            }
+        }
+        st.styles = Some(crate::web::layout::compute_styles(&sheet, &st.dom, media));
+        st.sheet = Some(sheet);
+        st.relayout = true;
+        crate::info!("browser: stylesheets changed: restyled in {} ms", crate::time::uptime_ms() - t0);
+    }
+
+    /// What scripts see of the layout: element boxes, viewport, scroll.
+    fn js_view(&self) -> crate::js::page::View {
+        let mut boxes = alloc::collections::BTreeMap::new();
+        if let Some(p) = self.styled.as_ref().and_then(|s| s.page.as_ref()) {
+            for &(n, x, y, w, h) in p.frag.boxes.iter() {
+                // the first box of a node is its first (inline) fragment
+                boxes.entry(n).or_insert((x, y, w, h));
+            }
+        }
+        crate::js::page::View { boxes, size: (self.view_w.max(320) as f32, self.view_h.max(200) as f32), scroll: self.scroll }
+    }
+
+    /// Run the page's ready scripts, timers and network answers.
+    fn pump_js(&mut self) {
+        if self.styled.as_ref().map(|s| s.js.is_none()).unwrap_or(true) {
+            return;
+        }
+        let view = self.js_view();
+        let st = self.styled.as_mut().unwrap();
+        let mut js = st.js.take().unwrap();
+        let t0 = crate::time::uptime_ms();
+        let fx = js.pump(&mut st.dom, &mut st.values, &view);
+        let ms = crate::time::uptime_ms() - t0;
+        st.js = Some(js);
+        let nre = fx.restyle.len();
+        let t1 = crate::time::uptime_ms();
+        self.js_effects(fx);
+        let ms2 = crate::time::uptime_ms() - t1;
+        if ms + ms2 > 60 {
+            crate::info!("browser: scripts {} ms, restyle {} ms ({} subtrees)", ms, ms2, nre);
+        }
+    }
+
+    /// Do what scripts asked: restyle after DOM changes, navigate, scroll.
+    fn js_effects(&mut self, fx: crate::js::page::Effects) {
+        if fx.sheets_changed {
+            self.rebuild_sheet();
+        } else if !fx.restyle.is_empty() {
+            let media = crate::web::css::Media { width: self.view_w.max(320) as f32, height: self.view_h.max(200) as f32 };
+            if let Some(st) = self.styled.as_mut() {
+                if let (Some(sheet), Some(styles)) = (st.sheet.as_ref(), st.styles.as_mut()) {
+                    if !crate::web::layout::restyle(sheet, &st.dom, media, styles, &fx.restyle) {
+                        st.styles = Some(crate::web::layout::compute_styles(sheet, &st.dom, media));
+                    }
+                }
+            }
+        }
+        if fx.relayout || fx.sheets_changed || !fx.restyle.is_empty() {
+            if let Some(st) = self.styled.as_mut() {
+                st.relayout = true;
+            }
+        }
+        if let Some(y) = fx.scroll_to {
+            self.scroll = y;
+        }
+        if let Some((to, _replace)) = fx.navigate {
+            if let Some(rest) = to.strip_prefix("\u{0}submit:") {
+                let mut it = rest.split(':').map(|v| v.parse::<i64>().unwrap_or(-1));
+                let (f, b) = (it.next().unwrap_or(-1), it.next().unwrap_or(-1));
+                if f >= 0 {
+                    self.submit_dom(f as usize, if b >= 0 { Some(b as usize) } else { None });
+                }
+            } else if to == "\u{0}back" {
+                self.back();
+            } else if to == "\u{0}forward" {
+                self.forward();
+            } else if !to.starts_with("javascript:") {
+                // a same-document link (#...) does not load
+                let same = self.url.as_ref().map(|u| {
+                    let a = u.to_string();
+                    let strip = |s: &str| s.split('#').next().unwrap_or("").to_string();
+                    strip(&a) == strip(&to) && to.contains('#')
+                });
+                if same != Some(true) {
+                    self.follow_href(&to);
+                }
+            }
+        }
+    }
+
+    /// The element under client point (x, y) in the styled view.
+    fn node_at(&self, x: i32, y: i32) -> Option<usize> {
+        let p = self.styled.as_ref()?.page.as_ref()?;
+        let py = y - BAR + self.scroll;
+        if let Some(f) = p.frag.fields.iter().rev().find(|f| x >= f.x && x < f.x + f.w && py >= f.y && py < f.y + f.h) {
+            return Some(f.node);
+        }
+        p.frag.boxes.iter().filter(|b| x >= b.1 && x < b.1 + b.3 && py >= b.2 && py < b.2 + b.4).min_by_key(|b| b.3 as i64 * b.4 as i64).map(|b| b.0)
+    }
+
+    /// Let the page's scripts see a click first: false = they handled it.
+    fn js_click(&mut self, x: i32, y: i32) -> bool {
+        if self.styled.as_ref().map(|s| s.js.is_none()).unwrap_or(true) {
+            return true;
+        }
+        let Some(n) = self.node_at(x, y) else { return true };
+        let view = self.js_view();
+        let st = self.styled.as_mut().unwrap();
+        let mut js = st.js.take().unwrap();
+        let (ok, fx) = js.click(&mut st.dom, &mut st.values, &view, n, x, y - BAR);
+        st.js = Some(js);
+        if !ok {
             st.relayout = true;
         }
+        self.js_effects(fx);
+        ok
+    }
+
+    /// Tell scripts a key went into field `n`; for Enter, false = handled.
+    fn js_key(&mut self, n: usize, key: &str) -> bool {
+        if self.styled.as_ref().map(|s| s.js.is_none()).unwrap_or(true) {
+            return true;
+        }
+        let view = self.js_view();
+        let st = self.styled.as_mut().unwrap();
+        let mut js = st.js.take().unwrap();
+        let (ok, fx) = if key == "Enter" { js.submit(&mut st.dom, &mut st.values, &view, n) } else { (true, js.input(&mut st.dom, &mut st.values, &view, n, key)) };
+        st.js = Some(js);
+        self.js_effects(fx);
+        ok
+    }
+
+    fn js_change(&mut self, n: usize) {
+        if self.styled.as_ref().map(|s| s.js.is_none()).unwrap_or(true) {
+            return;
+        }
+        let view = self.js_view();
+        let st = self.styled.as_mut().unwrap();
+        let mut js = st.js.take().unwrap();
+        let fx = js.change(&mut st.dom, &mut st.values, &view, n);
+        st.js = Some(js);
+        self.js_effects(fx);
     }
 
     fn styled_ready(&self) -> bool {
@@ -1226,6 +1452,9 @@ impl Browser {
 
     /// Click in the styled view (client coordinates). True when handled.
     fn styled_click(&mut self, x: i32, y: i32) -> bool {
+        if !self.js_click(x, y) {
+            return true;
+        }
         let Some(st) = self.styled.as_ref() else { return false };
         let Some(page) = st.page.as_ref() else { return false };
         let py = y - BAR + self.scroll;
@@ -1265,6 +1494,9 @@ impl Browser {
                     if let Some(&o) = opts.get((pos + 1) % opts.len().max(1)) {
                         let v = val(o);
                         st.values.insert(n, v);
+                        st.relayout = true;
+                        self.js_change(n);
+                        return true;
                     }
                 }
                 _ => st.focus = Some(n),
@@ -1325,13 +1557,25 @@ impl Browser {
         let Some(n) = st.focus else { return false };
         let default = st.dom.elem(n).and_then(|e| e.attr("value")).unwrap_or("").to_string();
         match ev.key {
-            Key::Char(c) if !ev.ctrl => st.values.entry(n).or_insert(default).push(c),
+            Key::Char(c) if !ev.ctrl => {
+                st.values.entry(n).or_insert(default).push(c);
+                st.relayout = true;
+                let mut b = [0u8; 4];
+                self.js_key(n, c.encode_utf8(&mut b));
+                return true;
+            }
             Key::Backspace => {
                 st.values.entry(n).or_insert(default).pop();
+                st.relayout = true;
+                self.js_key(n, "Backspace");
+                return true;
             }
             Key::Enter if st.dom.tag(n) != "textarea" => {
                 st.focus = None;
-                self.submit_dom(n, None);
+                st.relayout = true;
+                if self.js_key(n, "Enter") {
+                    self.submit_dom(n, None);
+                }
                 return true;
             }
             Key::Enter => st.values.entry(n).or_insert(default).push('\n'),
@@ -1667,6 +1911,24 @@ impl Browser {
     /// The browser's own pages.
     fn about(&mut self, addr: &str) {
         let (page, q) = addr.split_once('?').unwrap_or((addr, ""));
+        if page == "about:jstest" {
+            // the JavaScript self-test page, styled and scripted
+            let url = Url::parse("https://aios.invalid/jstest").unwrap();
+            let text = include_str!("jstest.html");
+            self.styled = None;
+            self.start_styled(text, &url);
+            self.doc = html::parse(text);
+            self.url = Some(url);
+            self.start_images();
+            self.internal.clear();
+            self.address = page.chars().collect();
+            self.editing = false;
+            self.laid_w = 0;
+            self.scroll = 0;
+            self.field = None;
+            self.status = String::from("JavaScript self-test");
+            return;
+        }
         let arg = |k: &str| q.split('&').find_map(|kv| kv.strip_prefix(k).and_then(|r| r.strip_prefix('=').or(if r.is_empty() { Some("") } else { None }))).map(web::decode);
         let body = match page {
             "about:history" => {

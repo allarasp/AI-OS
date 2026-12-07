@@ -34,6 +34,7 @@ pub enum Kind {
     Document,
     Element(Element),
     Text(String),
+    Comment(String),
 }
 
 #[derive(Clone, Debug)]
@@ -157,6 +158,222 @@ impl Dom {
     }
     pub fn title(&self) -> String {
         self.find_tag("title").map(|t| collapse(&self.text_content(t))).unwrap_or_default()
+    }
+
+    // ------------------------------------------------ changes (scripts)
+
+    /// A new node not yet in the tree.
+    pub fn create(&mut self, kind: Kind) -> NodeId {
+        self.nodes.push(Node { parent: None, children: Vec::new(), kind });
+        self.nodes.len() - 1
+    }
+
+    pub fn create_element(&mut self, tag: &str) -> NodeId {
+        self.create(Kind::Element(Element { tag: tag.to_ascii_lowercase(), attrs: Vec::new() }))
+    }
+
+    /// Is `a` an ancestor of (or the same as) `n`?
+    pub fn contains(&self, a: NodeId, mut n: NodeId) -> bool {
+        loop {
+            if n == a {
+                return true;
+            }
+            match self.nodes[n].parent {
+                Some(p) => n = p,
+                None => return false,
+            }
+        }
+    }
+
+    /// Take `n` out of its parent (it stays alive, detached).
+    pub fn detach(&mut self, n: NodeId) {
+        if let Some(p) = self.nodes[n].parent.take() {
+            self.nodes[p].children.retain(|&c| c != n);
+        }
+    }
+
+    /// Insert `child` into `parent` before `before` (None: at the end).
+    pub fn insert(&mut self, parent: NodeId, child: NodeId, before: Option<NodeId>) -> Result<(), String> {
+        if child >= self.nodes.len() || parent >= self.nodes.len() {
+            return Err("no such node".into());
+        }
+        if self.contains(child, parent) {
+            return Err("HierarchyRequestError: the new child contains the parent".into());
+        }
+        if matches!(self.nodes[parent].kind, Kind::Text(_) | Kind::Comment(_)) {
+            return Err("HierarchyRequestError: this node cannot have children".into());
+        }
+        self.detach(child);
+        let pos = match before {
+            Some(b) => match self.nodes[parent].children.iter().position(|&c| c == b) {
+                Some(i) => i,
+                None => return Err("NotFoundError: the reference node is not a child of this node".into()),
+            },
+            None => self.nodes[parent].children.len(),
+        };
+        self.nodes[parent].children.insert(pos, child);
+        self.nodes[child].parent = Some(parent);
+        Ok(())
+    }
+
+    pub fn set_attr(&mut self, n: NodeId, k: &str, v: &str) {
+        if let Kind::Element(e) = &mut self.nodes[n].kind {
+            let k = k.to_ascii_lowercase();
+            match e.attrs.iter_mut().find(|(a, _)| *a == k) {
+                Some(slot) => slot.1 = v.to_string(),
+                None => e.attrs.push((k, v.to_string())),
+            }
+        }
+    }
+
+    pub fn remove_attr(&mut self, n: NodeId, k: &str) {
+        if let Kind::Element(e) = &mut self.nodes[n].kind {
+            let k = k.to_ascii_lowercase();
+            e.attrs.retain(|(a, _)| *a != k);
+        }
+    }
+
+    /// textContent = s: text/comment data, or an element's only child.
+    pub fn set_text(&mut self, n: NodeId, s: &str) {
+        match &mut self.nodes[n].kind {
+            Kind::Text(t) | Kind::Comment(t) => *t = s.to_string(),
+            _ => {
+                for c in core::mem::take(&mut self.nodes[n].children) {
+                    self.nodes[c].parent = None;
+                }
+                if !s.is_empty() {
+                    let t = self.create(Kind::Text(s.to_string()));
+                    self.nodes[n].children.push(t);
+                    self.nodes[t].parent = Some(n);
+                }
+            }
+        }
+    }
+
+    /// Copy `n` (with `deep`, its subtree) from `src` into this tree,
+    /// detached; returns the copy.
+    pub fn import(&mut self, src: &Dom, n: NodeId, deep: bool) -> NodeId {
+        let id = self.create(match &src.nodes[n].kind {
+            Kind::Document => Kind::Element(Element { tag: "template".into(), attrs: Vec::new() }),
+            k => k.clone(),
+        });
+        if deep {
+            for &c in src.nodes[n].children.iter() {
+                let cc = self.import(src, c, true);
+                self.nodes[id].children.push(cc);
+                self.nodes[cc].parent = Some(id);
+            }
+        }
+        id
+    }
+
+    /// cloneNode(deep)
+    pub fn clone_node(&mut self, n: NodeId, deep: bool) -> NodeId {
+        let id = self.create(self.nodes[n].kind.clone());
+        if deep {
+            for c in self.nodes[n].children.clone() {
+                let cc = self.clone_node(c, true);
+                self.nodes[id].children.push(cc);
+                self.nodes[cc].parent = Some(id);
+            }
+        }
+        id
+    }
+
+    /// Parse an HTML fragment (innerHTML) in the context of `context_tag`;
+    /// returns its top-level nodes, detached, in this tree.
+    pub fn parse_fragment(&mut self, html: &str, context_tag: &str) -> Vec<NodeId> {
+        // table parts need their context or <tr>/<td> would be dropped
+        let (open, close, depth) = match context_tag {
+            "table" => ("<table>", "</table>", 1),
+            "tbody" | "thead" | "tfoot" => ("<table><tbody>", "</tbody></table>", 2),
+            "tr" => ("<table><tbody><tr>", "</tr></tbody></table>", 3),
+            "select" => ("<select>", "</select>", 1),
+            _ => ("", "", 0),
+        };
+        // a leading marker keeps head-only elements (<style>, <script>) in the body
+        let src = alloc::format!("<!doctype html><html><head></head><body><aios-frag>{}{}{}</aios-frag></body></html>", open, html, close);
+        let frag = parse(&src);
+        let mut at = frag.element_children(frag.body).next().unwrap_or(frag.body);
+        for _ in 0..depth {
+            match frag.element_children(at).next() {
+                Some(c) => at = c,
+                None => break,
+            }
+        }
+        let tops: Vec<NodeId> = frag.nodes[at].children.clone();
+        tops.into_iter().map(|c| self.import(&frag, c, true)).collect()
+    }
+
+    /// Serialize `n` as HTML (outer: including the element itself).
+    pub fn serialize(&self, n: NodeId, outer: bool) -> String {
+        let mut out = String::new();
+        if outer {
+            self.ser(n, &mut out);
+        } else {
+            for &c in &self.nodes[n].children {
+                self.ser(c, &mut out);
+            }
+        }
+        out
+    }
+
+    fn ser(&self, n: NodeId, out: &mut String) {
+        match &self.nodes[n].kind {
+            Kind::Text(t) => {
+                let raw = self.nodes[n].parent.map(|p| matches!(self.tag(p), "script" | "style" | "xmp" | "noscript")).unwrap_or(false);
+                if raw {
+                    out.push_str(t);
+                } else {
+                    for c in t.chars() {
+                        match c {
+                            '&' => out.push_str("&amp;"),
+                            '<' => out.push_str("&lt;"),
+                            '>' => out.push_str("&gt;"),
+                            '\u{a0}' => out.push_str("&nbsp;"),
+                            c => out.push(c),
+                        }
+                    }
+                }
+            }
+            Kind::Comment(t) => {
+                out.push_str("<!--");
+                out.push_str(t);
+                out.push_str("-->");
+            }
+            Kind::Document => {
+                for &c in &self.nodes[n].children {
+                    self.ser(c, out);
+                }
+            }
+            Kind::Element(e) => {
+                out.push('<');
+                out.push_str(&e.tag);
+                for (k, v) in &e.attrs {
+                    out.push(' ');
+                    out.push_str(k);
+                    out.push_str("=\"");
+                    for c in v.chars() {
+                        match c {
+                            '&' => out.push_str("&amp;"),
+                            '"' => out.push_str("&quot;"),
+                            c => out.push(c),
+                        }
+                    }
+                    out.push('"');
+                }
+                out.push('>');
+                if VOID.contains(&e.tag.as_str()) {
+                    return;
+                }
+                for &c in &self.nodes[n].children {
+                    self.ser(c, out);
+                }
+                out.push_str("</");
+                out.push_str(&e.tag);
+                out.push('>');
+            }
+        }
     }
 
     fn add(&mut self, parent: NodeId, kind: Kind) -> NodeId {

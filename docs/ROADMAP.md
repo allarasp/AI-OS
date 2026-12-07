@@ -89,8 +89,17 @@ OS. The plan has stages, each useful on its own:
    reader view. Code: `kernel/src/web/{dom,css,style,layout}.rs`,
    `kernel/src/gfx/font.rs`. Not yet: SVG, WebP, web fonts, gradients,
    box shadows, scrolling inside `overflow: auto` boxes.
-2. **JavaScript:** an embedded engine (as above) with the DOM, enough for
-   ordinary interactive sites.
+2. **JavaScript (done, first version):** QuickJS-ng 0.18 (MIT, vendored in
+   `kernel/js/`, compiled with zig cc by `kernel/build.rs` against a small
+   libc in `kernel/js/libc.c` + `kernel/src/js/libc.rs`). Page scripts run in
+   order (sync, defer, async, inserted); the DOM lives in Rust
+   (`web/dom.rs`) and `kernel/src/js/{dom.rs,prelude.js}` expose it:
+   elements, events, timers, fetch/XHR, cookies (HttpOnly hidden),
+   localStorage, URL, observers, custom elements, DOMParser, a small Intl.
+   Script changes restyle incrementally (`layout::restyle`). `about:jstest`
+   is the self-test; `jspage <code>` evaluates in the page from the shell;
+   `set browser_js=off` turns scripts off. Not yet: ES modules, workers,
+   WebSocket, canvas drawing, running scripts off the UI core.
 3. **YouTube client (FreeTube-style):** talks to the video API directly, with
    no ads and no tracking. Needs AAC/Opus audio decode (Intel HDA driver) and
    software VP9/AV1 decode. dav1d-class code decodes 1080p AV1 in real time on
@@ -107,7 +116,7 @@ OS. The plan has stages, each useful on its own:
 | 4 | App runtime | Wasm interpreter + capability API (surfaces, input, storage, network); app launcher; first apps: terminal, file manager, calculator |
 | 5 | Creative and office | Text/document editor (rich text, styles, export to .docx/PDF), spreadsheet (formula engine, charts, .xlsx import/export), paint (layers, brushes, selections), all AI-addressable |
 | 6 | Media | Intel HDA audio, PNG/JPEG/WebP, Opus/AAC, VP9/AV1 software decode, video player, YouTube client |
-| 7 | Web | Reader browser with full CA root store, images, POST forms, cookies, history, bookmarks, password vault (done); styled view from page CSS: fonts, cascade, block/inline/float/flex/grid/table layout (done); next: JavaScript (QuickJS-class engine) and the DOM, SVG, then `<video>` |
+| 7 | Web | Reader browser with full CA root store, images, POST forms, cookies, history, bookmarks, password vault (done); styled view from page CSS: fonts, cascade, block/inline/float/flex/grid/table layout (done); JavaScript with a DOM (done); next: ES modules, scripts off the UI core, SVG, then `<video>` |
 | 7b | Native AI (first version done) | Own inference engine and training (LoRA), gated continual learning, memory, Learning Center ([AI_ENGINE.md](AI_ENGINE.md)); next: f16 KV cache, Q4_K kernels for 1.7B/4B models, semantic retrieval, web research into unverified facts, engine memory isolation, from-scratch pretraining |
 | 8 | Native coding agent | Claude Code-style environment over the object store and Wasm toolchain; then the Node compatibility layer |
 | 9 | Games | Small native titles on the toolkit; later a Wasm game API with audio and gamepad |
