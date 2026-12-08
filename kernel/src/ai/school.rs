@@ -42,6 +42,17 @@ const VAL_PER_CHAPTER: usize = 6;
 const LR: f32 = 5e-5;
 const WARMUP: usize = 20;
 const REPLAY_EVERY: usize = 3;
+/// Every 4th step also practises one of the facts (the user's, confirmed
+/// ones, and those taken from looked-up articles), so they are learned
+/// while a package runs.
+const FACT_EVERY: usize = 4;
+
+/// A verified fact being learned: practice questions answered by the fact.
+struct FactTrain {
+    id: u32,
+    exs: Vec<Example>,
+    trained: usize,
+}
 
 /// Counts saves (for waiting on one before a reboot).
 pub static SAVES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -274,6 +285,8 @@ pub struct Job {
     last_save: u64,
     opened: u64,
     losses: Vec<f32>,
+    facts: Vec<FactTrain>,
+    facts_seen: u64,
 }
 
 /// The pieces of the loaded model the job uses.
@@ -348,7 +361,7 @@ impl Job {
         }
         let n = pkg.convs.len();
         let replay_q: Vec<String> = include_str!("../../../engine/data/general_prompts.txt").lines().filter_map(|q| q.strip_prefix("Q: ").map(String::from)).collect();
-        let j = Job { vol, pkg, prog, exs: (0..n).map(|_| None).collect(), encoded: 0, train, val, fin, replay_q, replay: Vec::new(), held: Vec::new(), replay_ans: Vec::new(), text: Vec::new(), set: None, px: None, ready: false, round: None, last_save: ms(), opened: ms(), losses: Vec::new() };
+        let j = Job { vol, pkg, prog, exs: (0..n).map(|_| None).collect(), encoded: 0, train, val, fin, replay_q, replay: Vec::new(), held: Vec::new(), replay_ans: Vec::new(), text: Vec::new(), set: None, px: None, ready: false, round: None, last_save: ms(), opened: ms(), losses: Vec::new(), facts: Vec::new(), facts_seen: 0 };
         crate::info!("learn: package {} for {}: {} conversations, step {}", j.pkg.id, model, n, j.prog.step);
         Ok(Some(j))
     }
@@ -556,7 +569,36 @@ impl Job {
         if self.round.is_some() {
             return self.eval_tick(cx);
         }
-        // 5. training
+        // 5. new facts to learn alongside (one per tick: questions take time)
+        if ms() - self.facts_seen > 60_000 {
+            let have: Vec<u32> = self.facts.iter().map(|f| f.id).collect();
+            match kn::unlearned(&cx.m.cfg.name).into_iter().find(|f| !have.contains(&f.id)) {
+                Some(f) => {
+                    let qs = learn::questions_for(cx.pool, cx.m, &f.text, 3, 17 + f.id as u64);
+                    if stop_wanted() {
+                        return false;
+                    }
+                    let exs: Vec<Example> = qs
+                        .iter()
+                        .filter_map(|q| {
+                            let (toks, mask) = encode_chat(cx.m, &[("user".to_string(), q.clone()), ("assistant".to_string(), f.text.clone())]);
+                            (toks.len() <= MAX_TOKENS && mask.iter().any(|&b| b)).then_some(Example { toks, mask })
+                        })
+                        .collect();
+                    crate::info!("learn: fact {} joins the training ({} practice questions): {}", f.id, exs.len(), f.text.chars().take(80).collect::<String>());
+                    self.facts.push(FactTrain { id: f.id, exs, trained: 0 });
+                    self.publish_view("learning", "", "preparing new facts");
+                    return true;
+                }
+                None => {
+                    // forgotten facts leave the training
+                    let ids: Vec<u32> = kn::facts().iter().filter(|f| f.verified).map(|f| f.id).collect();
+                    self.facts.retain(|f| ids.contains(&f.id));
+                    self.facts_seen = ms();
+                }
+            }
+        }
+        // 6. training
         self.train_step(cx)
     }
 
@@ -734,8 +776,16 @@ impl Job {
         for v in vs.iter_mut().filter(|v| v.model == model && v.status == "active") {
             v.status = "kept".into();
         }
+        // facts it has learned: those of the version it continues from, and
+        // the ones practised at least twice per question since
+        let mut facts: Vec<u32> = kn::active_version(&model).map(|v| v.facts).unwrap_or_default();
+        for f in self.facts.iter().filter(|f| !f.exs.is_empty() && f.trained >= 2 * f.exs.len()) {
+            if !facts.contains(&f.id) {
+                facts.push(f.id);
+            }
+        }
         let p = &self.prog;
-        vs.push(Version { v: next, status: "active".into(), model, facts: Vec::new(), step: p.step, knowledge: (p.base_score, score), retention: (p.base_ret, ret), ppl: (p.base_ppl, ppl), minutes: p.train_ms as f32 / 60_000.0, note: format!("package {} at step {}", self.pkg.title, p.step) });
+        vs.push(Version { v: next, status: "active".into(), model: model.clone(), facts, step: p.step, knowledge: (p.base_score, score), retention: (p.base_ret, ret), ppl: (p.base_ppl, ppl), minutes: p.train_ms as f32 / 60_000.0, note: format!("package {} at step {}", self.pkg.title, p.step) });
         let _ = kn::save_versions(vs);
         let mut w = set.weights_only();
         w.reset_optimizer();
@@ -790,6 +840,16 @@ impl Job {
             let x = &self.replay[(self.prog.step / REPLAY_EVERY) % self.replay.len()];
             aios_engine::train::step(&pool, cx.m, set, &x.toks, &x.mask, true);
             toks += x.toks.len();
+        }
+        if self.prog.step % FACT_EVERY == 1 && !stop_wanted() {
+            let least = (0..self.facts.len()).filter(|&k| !self.facts[k].exs.is_empty()).min_by_key(|&k| self.facts[k].trained);
+            if let Some(k) = least {
+                let f = &mut self.facts[k];
+                let x = &f.exs[f.trained % f.exs.len()];
+                aios_engine::train::step_with(&pool, cx.m, set, px, &x.toks, &x.mask, true);
+                toks += x.toks.len();
+                f.trained += 1;
+            }
         }
         if stop_wanted() || !r.loss.is_finite() {
             // abandoned mid-way: nothing is applied, the example comes again

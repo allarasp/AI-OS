@@ -103,7 +103,16 @@ fn llm(rest: &str) -> Outcome {
             let Some((q, a)) = local::LAST_QA.lock().clone() else { return card(Kind::Warn, vec!["nothing to rate yet".into()]) };
             if cmd == "bad" {
                 crate::ai::agent::log_chat(format!("rated bad\t{}\t{}", q.replace('\n', " "), a.replace('\n', " ")));
-                return card(Kind::Ai, vec!["noted as a bad answer (kept out of training).".into(), "tell it the right answer, or 'remember <fact>', and it learns that instead".into()]);
+                let looked: Vec<u32> = core::mem::take(&mut *local::LAST_LOOKUP.lock());
+                for id in &looked {
+                    let _ = crate::ai::knowledge::forget(*id);
+                }
+                let mut lines = vec!["noted as a bad answer (kept out of training).".to_string()];
+                if !looked.is_empty() {
+                    lines.push(format!("the {} facts it saved from the article it looked up are removed", looked.len()));
+                }
+                lines.push("tell it the right answer, or 'remember <fact>', and it learns that instead".into());
+                return card(Kind::Ai, lines);
             }
             return match crate::ai::knowledge::add_example(&q, &a) {
                 Ok(n) => card(Kind::Good, vec![format!("saved as a good example ({} so far); it is trained in the next learning run", n)]),

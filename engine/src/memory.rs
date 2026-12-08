@@ -187,3 +187,53 @@ impl Memory {
         m
     }
 }
+
+/// Facts from a reference text (an encyclopedia introduction): its first
+/// `max` sentences, each made to stand alone by naming the subject. A dot
+/// after a number ("1265. aastal", Estonian ordinals) or before a lowercase
+/// letter does not end a sentence.
+pub fn source_facts(title: &str, text: &str, max: usize) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0;
+    let mut depth = 0i32;
+    while i < chars.len() && out.len() < max {
+        let c = chars[i];
+        cur.push(if c == '\n' { ' ' } else { c });
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = (depth - 1).max(0),
+            _ => {}
+        }
+        // "O.S.", "J. R.": a single letter before the dot is an abbreviation
+        let initial = i > 0 && chars[i - 1].is_alphabetic() && (i < 2 || !chars[i - 2].is_alphabetic());
+        let end = match c {
+            '\n' => true,
+            '.' | '!' | '?' if depth > 0 || initial => false,
+            '.' | '!' | '?' => {
+                let next = chars[i + 1..].iter().find(|c| !c.is_whitespace());
+                let prev_digit = i > 0 && chars[i - 1].is_ascii_digit();
+                let spaced = chars.get(i + 1).map(|c| c.is_whitespace()).unwrap_or(true);
+                spaced && !prev_digit && next.map(|n| n.is_uppercase() || n.is_ascii_digit()).unwrap_or(true)
+            }
+            _ => false,
+        };
+        if end {
+            depth = 0;
+        }
+        if end || i + 1 == chars.len() {
+            let s = cur.split_whitespace().collect::<Vec<_>>().join(" ");
+            cur.clear();
+            let n = s.chars().count();
+            if (25..=320).contains(&n) && !s.ends_with(':') && !s.contains("...") && !s.contains('…') {
+                let lower = s.to_lowercase();
+                // the title's last word (a person's surname) names the subject
+                let key = title.split('(').next().unwrap_or(title).split(|c: char| c == ' ' || c == ',').filter(|w| !w.is_empty()).last().unwrap_or(title).to_lowercase();
+                out.push(if lower.contains(&key.chars().take(4).collect::<String>()) { s } else { format!("{}: {}", title, s) });
+            }
+        }
+        i += 1;
+    }
+    out
+}

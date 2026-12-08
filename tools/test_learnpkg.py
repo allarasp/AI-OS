@@ -90,6 +90,9 @@ if not imp or "2 chapters" not in imp[0] or "44 training" not in imp[0]:
     fails.append("import counts")
 if not wait(vm, r"learn: baseline: [^\n]*", 900):
     fails.append("baseline")
+vm.type("remember The test machine's favourite colour is teal.\n")
+if not wait(vm, r"learn: fact \d+ joins the training", 600):
+    fails.append("fact joins the package training")
 steps = wait(vm, r"learn: step (\d+) chapter", 900)
 for _ in range(600):
     steps = [int(s) for s in re.findall(r"learn: step (\d+) chapter", vm.log())]

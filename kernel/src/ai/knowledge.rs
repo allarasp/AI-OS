@@ -72,6 +72,30 @@ pub fn propose(text: &str) -> Result<u32, String> {
     Ok(id)
 }
 
+/// Facts taken from a reference source (an encyclopedia article looked up
+/// for a question): kept as verified facts with the source named, so they
+/// are used in later answers (also offline) and trained like the user's
+/// own. Already known texts are not added twice; at most 300 such facts.
+pub fn add_from_source(texts: &[String], source: &str) -> Vec<u32> {
+    let n = with_mem(|m| m.facts.iter().filter(|f| f.source.starts_with("Wikipedia")).count());
+    if n >= 300 || texts.is_empty() {
+        return Vec::new();
+    }
+    let ids: Vec<u32> = with_mem(|m| {
+        let before = m.facts.len();
+        let ids = texts.iter().map(|t| m.add(t, source, true)).collect::<Vec<_>>();
+        if m.facts.len() == before {
+            Vec::new()
+        } else {
+            ids
+        }
+    });
+    if !ids.is_empty() {
+        let _ = save_mem();
+    }
+    ids
+}
+
 /// The user confirms a fact (it becomes training material).
 pub fn confirm(id: u32) -> Result<bool, String> {
     let r = with_mem(|m| match m.facts.iter_mut().find(|f| f.id == id) {

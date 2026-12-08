@@ -248,6 +248,20 @@ search is retried without Estonian case endings and with the names alone.
 Nothing found: the model answers as before. `set ai_lookup=off` turns it
 off.
 
+**It learns from what it looks up.** The article's first three sentences
+(`memory::source_facts`, each made to stand alone by naming the subject)
+are saved as verified facts with the source named ("Wikipedia: Paide"):
+used in later answers at once, also without the network, and trained into
+the model. The model's own answer is not saved: it may contain mistakes.
+`llm bad` after such an answer removes the facts from that lookup; `facts`
+lists them and `forget <n>` removes one. At most 300 facts from articles.
+
+While a training package runs, the facts are learned inside the package
+job: each new verified fact gets three practice questions and every 4th
+step also trains one of them (least practised first); a published version
+records the facts practised at least twice per question. Without a package
+job, the idle learning run learns them as before.
+
 ## Commands
 
 ```

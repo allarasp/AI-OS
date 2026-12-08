@@ -772,6 +772,9 @@ fn reflex(l: &mut Loaded, title: &str, question: &str, rx: aios_engine::reflex::
     true
 }
 
+/// Facts saved from the last answer's lookup ('llm bad' removes them).
+pub static LAST_LOOKUP: IrqLock<Vec<u32>> = IrqLock::new(Vec::new());
+
 /// The last question and answer, for 'llm good' / 'llm bad'.
 pub static LAST_QA: IrqLock<Option<(String, String)>> = IrqLock::new(None);
 
@@ -787,6 +790,7 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
     // it is stored that way so the next turn's prompt shares the prefix
     let question = _msgs.last().map(|m| m.content.clone()).unwrap_or_default();
     HISTORY.lock().push(Msg::new("user", &question));
+    LAST_LOOKUP.lock().clear();
     // routine requests: act at once, no model
     if crate::sys::config::get("ai_reflex").map(|v| v != "off").unwrap_or(true) {
         if let Some(rx) = aios_engine::reflex::reflex(&question) {
@@ -841,6 +845,17 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
             if r.is_empty() || r.starts_with("error") {
                 facts
             } else {
+                // learn from it: the article's first sentences become facts
+                // (the answer below is not stored: it may contain mistakes)
+                if let Some((head, text)) = r.split_once("\": ") {
+                    let title = head.split_once(", \"").map(|x| x.1).unwrap_or("");
+                    let new = aios_engine::memory::source_facts(title, text, 3);
+                    let ids = super::knowledge::add_from_source(&new, &format!("Wikipedia: {}", title));
+                    if !ids.is_empty() {
+                        crate::info!("llm: learned {} facts from Wikipedia \"{}\" (facts {:?})", ids.len(), title, ids);
+                    }
+                    *LAST_LOOKUP.lock() = ids;
+                }
                 format!("{}{}{} -- answer from this text; do not add facts that are not in it.", facts, if facts.is_empty() { "" } else { "\n" }, r)
             }
         }

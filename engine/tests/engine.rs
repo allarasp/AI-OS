@@ -295,3 +295,20 @@ fn encyclopedia_lookup_topics() {
         assert_eq!(lookup_topic(q), None, "{}", q);
     }
 }
+
+#[test]
+fn facts_from_a_reference_text() {
+    use aios_engine::memory::source_facts;
+    let t = "Paide on linn Kesk-Eestis, Järva maakonna ja Paide linna nimelise omavalitsusüksuse keskus.\n2019. aasta alguse seisuga elas linnas 7905 inimest. 2000. aasta rahvaloenduse andmetel oli Paide elanikest eestlasi 90,1%, venelasi 5,3%.\nAsulakohta on kirjalikes allikates esmamainitud 1265. aastal. Paide sai linnaõigused 1291. aastal.";
+    let f = source_facts("Paide", t, 3);
+    assert_eq!(f.len(), 3, "{:?}", f);
+    assert_eq!(f[0], "Paide on linn Kesk-Eestis, Järva maakonna ja Paide linna nimelise omavalitsusüksuse keskus.");
+    assert_eq!(f[1], "Paide: 2019. aasta alguse seisuga elas linnas 7905 inimest.");
+    assert!(f[2].starts_with("2000. aasta rahvaloenduse") || f[2].starts_with("Paide: 2000."), "{}", f[2]);
+    let k = source_facts("Lydia Koidula", "Lydia Emilie Florentine Jannsen (24 December [O.S. 12 December] 1843 – 11 August [O.S. 30 July] 1886), known by her pen name Lydia Koidula, was an Estonian poet. Her father was J. V. Jannsen, a journalist.", 3);
+    assert_eq!(k.len(), 2, "{:?}", k);
+    assert!(k[0].ends_with("was an Estonian poet."), "{}", k[0]);
+    assert!(k[1].ends_with("J. V. Jannsen, a journalist."), "{}", k[1]);
+    let e = source_facts("Lydia Koidula", "Lydia Koidula (24 December 1843 – 11 August 1886) was an Estonian poet. Her sobriquet means Lydia of the Dawn.", 3);
+    assert_eq!(e, vec!["Lydia Koidula (24 December 1843 – 11 August 1886) was an Estonian poet.".to_string(), "Lydia Koidula: Her sobriquet means Lydia of the Dawn.".to_string()]);
+}
