@@ -717,12 +717,14 @@ pub fn cpu() -> Entry {
 pub fn mem() -> Entry {
     let m = machine();
     let p = crate::mm::regions::PHYS.lock();
-    let (free, total, ext, largest) = (p.free_bytes, p.total_bytes, p.extents(), p.largest());
+    let (free, total, ext, largest, lost) = (p.free_bytes, p.total_bytes, p.extents(), p.largest(), p.lost_bytes);
     drop(p);
     let mut v = vec![
         format!("usable RAM        {}", mb(total)),
         format!("free              {}  in {} extents (largest {})", mb(free), ext, mb(largest)),
         format!("heap live         {}  ({} allocations so far)", mb(crate::mm::heap::ALLOCATED.load(core::sync::atomic::Ordering::Relaxed)), crate::mm::heap::ALLOCS.load(core::sync::atomic::Ordering::Relaxed)),
+        format!("small-object slabs {}", mb(crate::mm::heap::SLAB_BYTES.load(core::sync::atomic::Ordering::Relaxed))),
+        format!("lost (table full) {}", mb(lost)),
         format!("firmware runtime  {}", mb(m.mem.runtime_services)),
         format!("ACPI              {}", mb(m.mem.acpi)),
         format!("top of RAM        {:#x}", m.mem.top_of_ram),

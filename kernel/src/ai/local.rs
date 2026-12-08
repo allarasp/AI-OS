@@ -830,6 +830,22 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
     } else {
         facts
     };
+    // a knowledge question about a name or a concept: look it up first (a
+    // small model rarely knows what it does not know, and invents)
+    let facts = match aios_engine::reflex::lookup_topic(&question).filter(|_| crate::sys::config::get("ai_lookup").map(|v| v != "off").unwrap_or(true)) {
+        Some(topic) => {
+            super::set_live(Some(Entry::new(Kind::Ai, &title, vec!["looking it up...".into()])));
+            let lang = if aios_engine::reflex::is_estonian(&question) { "et" } else { "en" };
+            let args = format!("{{\"query\":\"{}\",\"lang\":\"{}\"}}", topic.replace(['"', '\\'], ""), lang);
+            let r = super::agent::call("encyclopedia", &args, &stop);
+            if r.is_empty() || r.starts_with("error") {
+                facts
+            } else {
+                format!("{}{}{} -- answer from this text; do not add facts that are not in it.", facts, if facts.is_empty() { "" } else { "\n" }, r)
+            }
+        }
+        None => facts,
+    };
     let now = super::agent::now_text().unwrap_or_else(|| "unknown".into());
     {
         // a 4B model often answers Estonian questions in English

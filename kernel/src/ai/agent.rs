@@ -40,6 +40,7 @@ pub fn activity(name: &str) -> &'static str {
         "remember" => "remembering",
         "make_note" => "saving a note",
         "ask_claude" => "asking Claude",
+        "encyclopedia" => "looking it up",
         "calculate" => "calculating",
         _ => "using a tool",
     }
@@ -114,6 +115,10 @@ pub fn poll() {
         "web_search" => {
             let q = s("query");
             crate::sys::task::spawn("llm-search", async move { reply(c.id, web_search(&q).await) });
+        }
+        "encyclopedia" => {
+            let (q, lang) = (s("query"), s("lang"));
+            crate::sys::task::spawn("llm-wiki", async move { reply(c.id, encyclopedia(&q, &lang).await) });
         }
         "read_web_page" => {
             let u = s("url");
@@ -325,6 +330,70 @@ async fn web_search(q: &str) -> String {
         }
         Err(e) => format!("error: {}", e),
     }
+}
+
+/// The introduction of the best-matching Wikipedia article: Estonian
+/// Wikipedia first for Estonian questions, then English. Empty when
+/// nothing matches (the model then answers without it).
+async fn encyclopedia(q: &str, lang: &str) -> String {
+    if q.is_empty() || !crate::net::is_up() {
+        return String::new();
+    }
+    // the article's title must contain every search word (first 4 letters),
+    // so an unrelated full-text hit is never presented as the answer
+    let fits = |query: &str, title: &str| {
+        let t = title.to_lowercase();
+        query.split(' ').all(|w| t.contains(w.to_lowercase().chars().take(4).collect::<String>().as_str()))
+    };
+    // Estonian case endings ("Tartu ülikoolist" -> "Tartu ülikooli")
+    let stripped: String = q
+        .split(' ')
+        .map(|w| {
+            for e in ["sse", "st", "lt", "ga", "ks", "le", "ni", "na", "ta"] {
+                if w.chars().count() > 5 && w.ends_with(e) {
+                    return &w[..w.len() - e.len()];
+                }
+            }
+            w
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut queries = vec![q.to_string()];
+    if stripped != q {
+        queries.push(stripped);
+    }
+    // only the names, if a stray word kept the others from matching
+    let names = q.split(' ').filter(|w| w.chars().next().map(|c| c.is_uppercase()).unwrap_or(false)).collect::<Vec<_>>().join(" ");
+    if !names.is_empty() && !queries.contains(&names) {
+        queries.push(names);
+    }
+    let langs: &[&str] = if lang == "et" { &["et", "en"] } else { &["en"] };
+    for l in langs {
+        for query in &queries {
+            let url = format!(
+                "https://{}.wikipedia.org/w/api.php?action=query&format=json&generator=search&gsrsearch={}&gsrlimit=3&prop=extracts&exintro=1&explaintext=1&exchars=1200&exlimit=3&redirects=1",
+                l,
+                pct_encode(query)
+            );
+            let Ok((_, n)) = get_json(&url).await else { continue };
+            let Some(pages) = n.get("query").and_then(|q| q.get("pages")) else { continue };
+            // the search order is in "index"
+            let mut hits: Vec<(f64, &str, &str)> = pages
+                .obj()
+                .iter()
+                .map(|(_, pg)| (pg.get("index").and_then(|i| i.num()).unwrap_or(9.0), pg.get("title").and_then(|t| t.str()).unwrap_or(""), pg.get("extract").and_then(|t| t.str()).unwrap_or("").trim()))
+                .collect();
+            hits.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(core::cmp::Ordering::Equal));
+            for (_, title, text) in hits {
+                if fits(query, title) && text.len() > 40 && !text.contains("may refer to") && !text.contains("võib tähendada") {
+                    crate::info!("llm: encyclopedia: {} ({}.wikipedia, query \"{}\")", title, l, query);
+                    return format!("Wikipedia ({}), \"{}\": {}", l, title, text);
+                }
+            }
+        }
+    }
+    crate::info!("llm: encyclopedia: nothing that matches \"{}\"", q);
+    String::new()
 }
 
 async fn read_page(raw: &str, max: usize) -> String {

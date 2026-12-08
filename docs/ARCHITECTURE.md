@@ -52,9 +52,15 @@ everything else uncached. There are no per-process page tables. Isolation comes
 from Rust's type and memory safety. Future third-party code will run in a
 sandboxed interpreter/VM, not in hardware rings.
 
-* `mm::regions`: sorted free-extent list; supports big physically contiguous
-  allocations (DMA rings, frame buffers) because virtual == physical.
-* `mm::heap`: segregated free lists (16 B to 4 KiB) carved from 64 KiB slabs;
+* `mm::regions`: sorted free-extent list (up to 16384 pieces, binary
+  search); supports big physically contiguous allocations (DMA rings, frame
+  buffers) because virtual == physical. A full table would lose memory: that
+  is counted (`mem`: "lost") and a boot self-test fragments a private table
+  into thousands of pieces and checks that all of it comes back. (The limit
+  was 512 until 2026-12-08; on-device training passed it within an hour and
+  7.7 GB of freed memory was dropped.)
+* `mm::heap`: segregated free lists (16 B to 4 KiB) carved from 64 KiB slabs,
+  which are cut from 2 MB chunks so they do not break up free memory;
   larger allocations are whole extents. No per-object headers.
 
 ## Execution model

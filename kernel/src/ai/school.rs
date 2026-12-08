@@ -822,7 +822,11 @@ impl Job {
         if ms() - self.last_save >= ckpt_min.max(1) * 60_000 {
             self.save(cx);
         }
-        crate::info!("learn: step {} chapter {} loss {:.3} ({} tokens, {} ms)", self.prog.step, c, r.loss, toks, ms() - t0);
+        let (free, ext) = {
+            let p = crate::mm::regions::PHYS.lock();
+            (p.free_bytes >> 20, p.extents())
+        };
+        crate::info!("learn: step {} chapter {} loss {:.3} ({} tokens, {} ms; {} MB free in {} pieces)", self.prog.step, c, r.loss, toks, ms() - t0, free, ext);
         self.publish_view("learning", "", "training");
         true
     }

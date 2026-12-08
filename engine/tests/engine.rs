@@ -282,3 +282,16 @@ fn abortable_pool_stops_work() {
     });
     assert_eq!(n.load(Ordering::Relaxed), 1000);
 }
+
+#[test]
+fn encyclopedia_lookup_topics() {
+    use aios_engine::reflex::lookup_topic;
+    assert_eq!(lookup_topic("Mis sa oskad Paide kohta öelda?").as_deref(), Some("Paide"));
+    assert_eq!(lookup_topic("who was Lydia Koidula?").as_deref(), Some("Lydia Koidula"));
+    assert_eq!(lookup_topic("mis on fotosüntees").as_deref(), Some("fotosüntees"));
+    assert_eq!(lookup_topic("Räägi mulle Tartu ülikoolist").as_deref(), Some("Tartu ülikoolist"));
+    assert_eq!(lookup_topic("Kus asub Saaremaa?").as_deref(), Some("Saaremaa"));
+    for q in ["mis kell on?", "kui palju mälu on?", "ava notes", "kirjuta luuletus", "what is 17*23", "mis ilm Tallinnas on?", "mis on sinu nimi?", "tere", "what is in my documents folder?", "kas sa mäletad mida ma eile küsisin?", "mis on AI-OS?"] {
+        assert_eq!(lookup_topic(q), None, "{}", q);
+    }
+}

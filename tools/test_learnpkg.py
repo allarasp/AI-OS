@@ -138,6 +138,8 @@ vm.type("open learning\n")
 time.sleep(2)
 vm.shot("learning-center")
 log = vm.log()
+if "allocator self-test ok" not in log1:
+    fails.append("allocator self-test")
 if "self-test FAILED" in log1 or "AI core fault" in log1 + log or "AI-OS CRASH" in log1 + log:
     fails.append("fault or self-test")
 vm.quit()

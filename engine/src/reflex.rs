@@ -274,3 +274,43 @@ pub fn wants_recall(q: &str) -> bool {
     let l = q.to_lowercase();
     ["earlier", "yesterday", "last time", "before", "remember when", "do you remember", "did i ask", "did i say", "we talked", "eile", "varem", "eelmine kord", "mäletad", "kas sa mäletad", "küsisin", "rääkisime", "ütlesin"].iter().any(|w| l.contains(w))
 }
+
+/// A knowledge question about a named thing or a concept ("Mis sa oskad
+/// Paide kohta öelda?", "who was Lydia Koidula", "mis on fotosüntees"):
+/// returns the search words for an encyclopedia lookup. A small model does
+/// not know what it does not know, so these are looked up before it answers
+/// instead of relying on it to call web_search.
+pub fn lookup_topic(q: &str) -> Option<String> {
+    let l = q.trim().to_lowercase();
+    if l.is_empty() || l.len() > 200 || wants_recall(q) {
+        return None;
+    }
+    // about this machine, the user or the conversation: not encyclopedic
+    const LOCAL: [&str; 34] = [
+        "ai-os", "arvuti", "computer", "this machine", "protsessor", "cpu", "mälu", "memory", "ram", "disk", "ketas", "fail", "file", "kaust", "folder", "temperatuur", "temperature", "ilm", "weather", "kell", "time is it", "kuupäev", "date", "sinu nimi", "your name", "minu", "my ", "mind", "me ", "sa ise", "yourself", "märge", "note", "network",
+    ];
+    if LOCAL.iter().any(|w| l.contains(w)) {
+        return None;
+    }
+    let words: Vec<&str> = q.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '\'')).filter(|w| !w.is_empty()).collect();
+    if words.is_empty() || words.len() > 14 || words.iter().any(|w| w.chars().all(|c| c.is_ascii_digit())) {
+        return None;
+    }
+    // a name: a capitalised word that does not start the sentence
+    let named = words.iter().skip(1).any(|w| w.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) && w.chars().count() > 1 && !["I", "AI", "OK"].contains(w));
+    const ASK: [&str; 26] = [
+        "mis on ", "kes on ", "kes oli ", "kus asub ", "kus on ", "millal ", "what is ", "what was ", "who is ", "who was ", "where is ", "when did ", "when was ", "tell me about ", "räägi ", "mida tead ", "mida sa tead ", "mis sa tead ", "mis sa oskad ", "what do you know ", "kohta", " about ", "explain ", "selgita ", "what are ", "mis olid ",
+    ];
+    let asks = ASK.iter().any(|p| l.starts_with(p) || (p.starts_with(' ') || *p == "kohta") && l.contains(p.trim_end()));
+    if !(asks || named && q.trim_end().ends_with('?')) {
+        return None;
+    }
+    const STOP: [&str; 64] = [
+        "mis", "on", "kes", "oli", "kus", "asub", "millal", "what", "is", "was", "who", "where", "when", "did", "tell", "me", "about", "räägi", "mulle", "mida", "tead", "sa", "sina", "oskad", "öelda", "kohta", "you", "know", "do", "the", "a", "an", "of", "palun", "please", "explain", "selgita", "are", "olid", "ja", "and", "lühidalt", "briefly", "midagi", "something", "can", "kas", "mind", "sellest", "see", "seda", "it", "how", "kuidas", "miks", "why", "in", "eesti", "keeles", "say", "rohkem", "more", "veidi", "natuke",
+    ];
+    let keep: Vec<&str> = words.iter().copied().filter(|w| !STOP.contains(&w.to_lowercase().as_str())).collect();
+    if keep.is_empty() || keep.len() > 6 {
+        return None;
+    }
+    Some(keep.join(" "))
+}

@@ -232,6 +232,22 @@ once per package; training about 2.3 tokens/s (15 to 60 s per example),
 so one pass over the V2.0 package takes about 90 hours of AI-core time.
 Faster training kernels are the next step.
 
+## Encyclopedia lookup (2026-12-08)
+
+A 4B model rarely knows what it does not know: asked about Paide it
+invented that the town lies "next to Pärnu and Tartu" instead of calling
+`web_search`. Knowledge questions about a name or a concept are therefore
+looked up before the model answers (`reflex::lookup_topic` picks the
+questions and the search words; questions about this computer, the user,
+the time, the weather or earlier chats are left alone). The UI core fetches
+the introduction of the best Wikipedia article (Estonian Wikipedia first for
+Estonian questions, then English) and the text goes into the question's
+context with the instruction to answer from it. The article's title must
+contain every search word, so an unrelated full-text hit is never used; the
+search is retried without Estonian case endings and with the names alone.
+Nothing found: the model answers as before. `set ai_lookup=off` turns it
+off.
+
 ## Commands
 
 ```

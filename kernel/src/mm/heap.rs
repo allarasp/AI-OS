@@ -8,9 +8,14 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 const CLASSES: [usize; 9] = [16, 32, 64, 128, 256, 512, 1024, 2048, 4096];
 const SLAB: u64 = 64 * 1024;
+/// Slabs are cut from 2 MB chunks so that the (never returned) small-object
+/// slabs do not sit between large blocks and break up free memory.
+const CHUNK: u64 = 2 << 20;
 
 struct Lists {
     free: [usize; CLASSES.len()],
+    chunk: u64,
+    chunk_end: u64,
 }
 
 pub struct Heap {
@@ -22,7 +27,7 @@ pub static SLAB_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static ALLOCS: AtomicU64 = AtomicU64::new(0);
 
 #[global_allocator]
-pub static HEAP: Heap = Heap { lists: IrqLock::new(Lists { free: [0; CLASSES.len()] }) };
+pub static HEAP: Heap = Heap { lists: IrqLock::new(Lists { free: [0; CLASSES.len()], chunk: 0, chunk_end: 0 }) };
 
 fn class(l: &Layout) -> Option<usize> {
     let s = l.size().max(l.align());
@@ -36,9 +41,16 @@ unsafe impl GlobalAlloc for Heap {
             Some(c) => {
                 let mut g = self.lists.lock();
                 if g.free[c] == 0 {
-                    let Some(slab) = PHYS.lock().alloc(SLAB, 4096, u64::MAX) else {
-                        return core::ptr::null_mut();
-                    };
+                    if g.chunk + SLAB > g.chunk_end {
+                        let got = PHYS.lock().alloc(CHUNK, CHUNK, u64::MAX).map(|a| (a, CHUNK)).or_else(|| PHYS.lock().alloc(SLAB, 4096, u64::MAX).map(|a| (a, SLAB)));
+                        let Some((a, n)) = got else {
+                            return core::ptr::null_mut();
+                        };
+                        g.chunk = a;
+                        g.chunk_end = a + n;
+                    }
+                    let slab = g.chunk;
+                    g.chunk += SLAB;
                     SLAB_BYTES.fetch_add(SLAB, Ordering::Relaxed);
                     let sz = CLASSES[c] as u64;
                     let n = SLAB / sz;

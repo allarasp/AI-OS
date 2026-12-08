@@ -438,6 +438,10 @@ extern "sysv64" fn kernel_main() -> ! {
             app.run_pending();
         }
     }
+    match mm::regions::selftest() {
+        Ok(()) => info!("mem: allocator self-test ok"),
+        Err(e) => warn!("mem: allocator self-test FAILED: {}", e),
+    }
     sys::log::serial_fmt(format_args!("AIOS-READY\n"));
     run_loop(app)
 }
