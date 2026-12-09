@@ -10,6 +10,12 @@ pub trait Pool: Sync {
     /// Run `f(worker)` once on every worker in parallel and return when all
     /// have finished.
     fn run(&self, f: &(dyn Fn(usize) + Sync));
+    /// Asked between chunks: should `worker` stop taking chunks? (An
+    /// optional helper, such as a UI core lending idle time, leaves when
+    /// it is needed again; the others finish its share.)
+    fn leave(&self, _worker: usize) -> bool {
+        false
+    }
 }
 
 /// A pool that stops handing out work once `stop()` is true: the
@@ -29,6 +35,9 @@ impl Pool for Abortable<'_> {
         if !(self.stop)() {
             self.inner.run(f)
         }
+    }
+    fn leave(&self, worker: usize) -> bool {
+        self.inner.leave(worker)
     }
 }
 
@@ -53,7 +62,10 @@ pub fn par_for(pool: &dyn Pool, n: usize, chunk: usize, f: &(dyn Fn(Range<usize>
         return;
     }
     let next = AtomicUsize::new(0);
-    pool.run(&|_| loop {
+    pool.run(&|w| loop {
+        if pool.leave(w) {
+            break;
+        }
         let s = next.fetch_add(chunk, Ordering::Relaxed);
         if s >= n {
             break;

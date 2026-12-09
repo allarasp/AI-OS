@@ -359,3 +359,31 @@ fn vector_exp_and_silu_are_accurate() {
     }
     assert!(ws < 1e-5, "silu worst error {}", ws);
 }
+
+#[test]
+fn par_for_covers_everything_when_a_helper_leaves() {
+    use aios_engine::pool::{par_for, Pool};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // worker 1 runs first and leaves after a few chunks; worker 0 finishes
+    struct Leaver(AtomicUsize);
+    impl Pool for Leaver {
+        fn threads(&self) -> usize {
+            2
+        }
+        fn run(&self, f: &(dyn Fn(usize) + Sync)) {
+            f(1);
+            f(0);
+        }
+        fn leave(&self, w: usize) -> bool {
+            w == 1 && self.0.fetch_add(1, Ordering::Relaxed) >= 3
+        }
+    }
+    let p = Leaver(AtomicUsize::new(0));
+    let hits: Vec<AtomicUsize> = (0..1000).map(|_| AtomicUsize::new(0)).collect();
+    par_for(&p, 1000, 7, &|r| {
+        for i in r {
+            hits[i].fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1));
+}

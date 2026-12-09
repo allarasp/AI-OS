@@ -5,7 +5,7 @@
 //!  │   ┌ window ─────────────○○┐  ┌ window ──────────○○┐           │
 //!  │   │ surface (own canvas)  │  │                    │           │
 //!  │   └───────────────────────┘  └────────────────────┘           │
-//!  │                 ┌ dock: Claude · Monitor · Calculator ┐       │
+//!  │                 ┌ dock: Juku · Browser · Files ...    ┐       │
 //!  └───────────────────────────────────────────────────────────────┘
 //!
 //! Every window renders into its own canvas; the compositor stacks them on
@@ -15,7 +15,7 @@
 
 use super::apps::{browser::Browser, calc::Calc, circuits::Circuits, editor::Editor, files::Files, learning::Learning, monitor::Monitor, paint::Paint, settings::Settings, sheet::Sheet};
 use super::theme::*;
-use super::{shell, Console, Entry, Surface};
+use super::{shell, Console, Entry, FileDrag, Surface};
 use crate::gfx::{mix, rgb, Canvas, Color, Screen, Size};
 use crate::hw::keyboard::{Key, KeyEvent};
 use crate::hw::machine;
@@ -48,13 +48,15 @@ pub enum AppId {
     Learning,
 }
 
-const DOCK: [(AppId, &str); 11] = [(AppId::Console, "Claude"), (AppId::Browser, "Browser"), (AppId::Files, "Files"), (AppId::Notes, "Notes"), (AppId::Sheets, "Sheets"), (AppId::Paint, "Paint"), (AppId::Calc, "Calculator"), (AppId::Circuits, "Circuits (game)"), (AppId::Monitor, "Monitor"), (AppId::Learning, "Learning Center"), (AppId::Settings, "Settings")];
+const DOCK: [(AppId, &str); 11] = [(AppId::Console, "Juku"), (AppId::Browser, "Browser"), (AppId::Files, "Files"), (AppId::Notes, "Notes"), (AppId::Sheets, "Sheets"), (AppId::Paint, "Paint"), (AppId::Calc, "Calculator"), (AppId::Circuits, "Circuits (game)"), (AppId::Monitor, "Monitor"), (AppId::Learning, "Learning Center"), (AppId::Settings, "Settings")];
 
 /// Requests from apps to the desktop (open another app, ...).
 pub enum DeskReq {
     OpenEditor { vol: usize, path: Option<String>, text: String },
     NewNote { vol: usize, dir: String },
     OpenFiles,
+    /// a new Files window showing this folder
+    OpenFilesAt { vol: usize, path: String },
     FilesChanged,
     OpenImage { vol: usize, path: String, data: Vec<u8> },
     OpenSheet { vol: usize, path: String, data: Vec<u8> },
@@ -64,6 +66,8 @@ pub enum DeskReq {
     OpenUrl(String),
     /// a left click at a screen point (the `tap` command)
     Tap(i32, i32),
+    /// a left-button drag between two screen points (the `drag` command)
+    DragTo(i32, i32, i32, i32),
 }
 
 static REQUESTS: crate::sys::sync::IrqLock<Vec<DeskReq>> = crate::sys::sync::IrqLock::new(Vec::new());
@@ -111,7 +115,15 @@ enum Drag {
     Client,
     Move { dx: i32, dy: i32 },
     Resize { ox: i32, oy: i32, w: i32, h: i32 },
+    /// a desktop icon pressed at (ox, oy)
+    DeskIcon { ox: i32, oy: i32, idx: usize },
 }
+
+/// The desktop shows this folder's contents as icons.
+const DESK_VOL: usize = 0;
+const DESK_DIR: &str = "/Desktop";
+const CELL_W: i32 = 88;
+const CELL_H: i32 = 84;
 
 pub struct App {
     pub console: Console,
@@ -128,6 +140,11 @@ pub struct App {
     last_click: (u64, i32, i32),
     menu: Option<Menu>,
     next_id: u32,
+    /// files being dragged (from a window or a desktop icon)
+    dnd: Option<FileDrag>,
+    desk_items: Vec<crate::fs::Entry>,
+    desk_loaded: bool,
+    desk_sel: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -140,6 +157,8 @@ enum MenuTarget {
     Reboot,
     Shutdown,
     NewNote,
+    DeskOpen(usize),
+    DeskFolder,
 }
 
 struct Menu {
@@ -160,15 +179,17 @@ fn wallpaper(w: i32, h: i32) -> Canvas {
         let col = mix(top, bottom, (y * 255 / h.max(1)) as u32);
         c.fill(0, y, w, 1, col);
     }
-    // a soft glow and the AI-OS mark, very faint
-    let (cx, cy) = (w / 2, h / 2 + 10);
+    // a soft green glow behind the Juku / AI-OS mark
+    let k = (h as f32 * 0.30 / 180.0).clamp(0.7, 2.4);
+    let mark_h = (180.0 * k) as i32;
+    let (cx, top_y) = (w / 2, (h - mark_h) / 2 - h / 16);
+    let gy = top_y + (40.0 * k) as i32;
     for r in (0..h / 2).step_by(6) {
         let a = (r * 255 / (h / 2).max(1)) as u32;
-        let col = mix(rgb(0x1f, 0x1d, 0x3d), top, a.min(255));
-        c.circle(cx, cy - h / 8, (h / 2 - r) / 2, col);
+        let col = mix(top, rgb(0x14, 0x2c, 0x2e), (a * a / 255).min(255));
+        c.circle(cx, gy, (h / 2 - r) / 2, col);
     }
-    c.diamond(cx, cy - h / 8, 46, rgb(0x2a, 0x2e, 0x55));
-    c.diamond(cx, cy - h / 8, 22, rgb(0x3a, 0x33, 0x6a));
+    crate::gfx::logo::full(&mut c, cx, top_y, k, 170);
     c
 }
 
@@ -213,6 +234,10 @@ impl App {
             last_click: (0, 0, 0),
             menu: None,
             next_id: 0,
+            dnd: None,
+            desk_items: Vec::new(),
+            desk_loaded: false,
+            desk_sel: None,
         };
         a.open(AppId::Console);
         if w >= 1000 {
@@ -357,6 +382,7 @@ impl App {
                     self.open_with(AppId::Notes, Content::App(Box::new(e)));
                 }
                 DeskReq::OpenFiles => self.open(AppId::Files),
+                DeskReq::OpenFilesAt { vol, path } => self.open_with(AppId::Files, Content::App(Box::new(Files::at(vol, &path)))),
                 DeskReq::OpenApp(a) => self.open(a),
                 DeskReq::Redraw => {}
                 DeskReq::Tap(x, y) => {
@@ -365,6 +391,27 @@ impl App {
                     let ev = |b: u8| crate::hw::mouse::MouseEvent { dx: 0, dy: 0, wheel: 0, buttons: b };
                     crate::hw::mouse::EVENTS.push(ev(1));
                     crate::hw::mouse::EVENTS.push(ev(0));
+                }
+                DeskReq::DragTo(x0, y0, x1, y1) => {
+                    let (sw, sh) = (self.frame.w, self.frame.h);
+                    self.cursor = (x0.clamp(0, sw - 1), y0.clamp(0, sh - 1));
+                    let ev = |dx: i32, dy: i32, b: u8| crate::hw::mouse::MouseEvent { dx, dy, wheel: 0, buttons: b };
+                    crate::hw::mouse::EVENTS.push(ev(0, 0, 1));
+                    // steps small enough to skip pointer acceleration
+                    let sp = mouse_speed() as i32;
+                    let (mut cx, mut cy) = (x0, y0);
+                    while (cx, cy) != (x1, y1) {
+                        let dx = (x1 - cx).clamp(-6 * sp / 2, 6 * sp / 2);
+                        let dy = (y1 - cy).clamp(-6 * sp / 2, 6 * sp / 2);
+                        let (mx, my) = (dx * 2 / sp, dy * 2 / sp);
+                        if mx == 0 && my == 0 {
+                            break;
+                        }
+                        crate::hw::mouse::EVENTS.push(ev(mx, my, 1));
+                        cx += mx * sp / 2;
+                        cy += my * sp / 2;
+                    }
+                    crate::hw::mouse::EVENTS.push(ev(0, 0, 0));
                 }
                 DeskReq::OpenUrl(u) => {
                     let mut b = Browser::new();
@@ -377,6 +424,7 @@ impl App {
                     Err(e) => self.console.push(Entry::new(super::Kind::Warn, "Paint", vec![e])),
                 },
                 DeskReq::FilesChanged => {
+                    self.desk_loaded = false;
                     for w in self.wins.iter_mut() {
                         if let Content::App(a) = &mut w.content {
                             a.files_changed();
@@ -482,7 +530,16 @@ impl App {
         self.buttons = ev.buttons;
         let mut out = None;
 
-        if let Some(d) = &self.drag {
+        if let Some(Drag::DeskIcon { ox, oy, idx }) = self.drag {
+            if self.dnd.is_none() && (x - ox).abs() + (y - oy).abs() > 6 {
+                if let Some(e) = self.desk_items.get(idx) {
+                    self.dnd = Some(FileDrag { vol: DESK_VOL, paths: vec![format!("{}/{}", DESK_DIR, e.name)] });
+                }
+            }
+            if self.dnd.is_some() {
+                self.dirty = true;
+            }
+        } else if let Some(d) = &self.drag {
             if let Some(i) = self.wins.len().checked_sub(1) {
                 match *d {
                     Drag::Move { dx, dy } => {
@@ -495,11 +552,13 @@ impl App {
                         self.wins[i].max = false;
                         self.set_rect(i, wx, wy, w + x - ox, h + y - oy);
                     }
+                    Drag::DeskIcon { .. } => {}
                     Drag::Client => {
                         if ev.dx != 0 || ev.dy != 0 {
                             let (cx, cy, _, _) = self.wins[i].client();
                             if let Content::App(a) = &mut self.wins[i].content {
                                 a.drag(x - cx, y - cy);
+                                self.dnd = a.drag_payload();
                             }
                             self.dirty = true;
                         }
@@ -508,14 +567,21 @@ impl App {
             }
         }
         if released & 1 != 0 {
+            let dnd = self.dnd.take();
+            let mut source = None;
             if let (Some(Drag::Client), Some(i)) = (&self.drag, self.wins.len().checked_sub(1)) {
                 let (cx, cy, _, _) = self.wins[i].client();
+                source = Some(self.wins[i].id);
                 if let Content::App(a) = &mut self.wins[i].content {
                     out = a.release(x - cx, y - cy);
                 }
                 self.dirty = true;
             }
             self.drag = None;
+            if let Some(d) = dnd {
+                self.drop_files(d, source, x, y);
+                self.dirty = true;
+            }
         }
         // dock hover tooltip
         let hover = self.dock_rects().iter().position(|r| x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3);
@@ -582,8 +648,15 @@ impl App {
         if pressed != 0 {
             if let Some(d) = hover {
                 if pressed & 1 != 0 {
-                    self.open(DOCK[d].0);
+                    if DOCK[d].0 == AppId::Files && self.wins.last().map(|w| w.app) == Some(AppId::Files) {
+                        // Files is in front already: another window
+                        self.open_with(AppId::Files, Content::App(Box::new(Files::new())));
+                    } else {
+                        self.open(DOCK[d].0);
+                    }
                 }
+            } else if self.hit_window(x, y).is_none() && y >= TOP && pressed & 1 != 0 {
+                self.desk_click(x, y);
             } else if let Some(i) = self.hit_window(x, y) {
                 self.raise(i);
                 let i = self.wins.len() - 1;
@@ -656,7 +729,15 @@ impl App {
     fn right_click_menu(&mut self, x: i32, y: i32) -> Vec<(String, MenuTarget)> {
         let Some(i) = self.hit_window(x, y) else {
             // the desktop itself
+            if let Some(k) = self.desk_hit(x, y) {
+                self.desk_sel = Some(k);
+                return vec![
+                    (String::from("Open"), MenuTarget::DeskOpen(k)),
+                    (String::from("Show in Files"), MenuTarget::DeskFolder),
+                ];
+            }
             return vec![
+                (String::from("Desktop folder"), MenuTarget::DeskFolder),
                 (String::from("New note"), MenuTarget::NewNote),
                 (String::from("Files"), MenuTarget::Open(AppId::Files)),
                 (String::from("Settings"), MenuTarget::Open(AppId::Settings)),
@@ -694,6 +775,15 @@ impl App {
             }
             MenuTarget::NewNote => {
                 self.open(AppId::Notes);
+                None
+            }
+            MenuTarget::DeskOpen(k) => {
+                self.desk_open(k);
+                None
+            }
+            MenuTarget::DeskFolder => {
+                let _ = crate::fs::mkdir(DESK_VOL, DESK_DIR);
+                self.open_with(AppId::Files, Content::App(Box::new(Files::at(DESK_VOL, DESK_DIR))));
                 None
             }
             MenuTarget::Reboot => Some(shell::Outcome::Reboot),
@@ -756,6 +846,146 @@ impl App {
         }
     }
 
+    // ------------------------------------------------- desktop icons, drag
+
+    fn desk_refresh(&mut self) {
+        if !self.desk_loaded {
+            self.desk_items = crate::fs::list(DESK_VOL, DESK_DIR).map(|v| v.into_iter().filter(|e| !e.name.starts_with('.')).collect()).unwrap_or_default();
+            self.desk_loaded = true;
+            self.desk_sel = self.desk_sel.filter(|&k| k < self.desk_items.len());
+        }
+    }
+
+    /// Icon cells, in columns from the top-right corner.
+    fn desk_rects(&self) -> Vec<(i32, i32)> {
+        let (_, ay, aw, ah) = self.area();
+        let per_col = ((ah - 16) / CELL_H).max(1) as usize;
+        (0..self.desk_items.len()).map(|k| (aw - 12 - CELL_W * (1 + (k / per_col) as i32), ay + 10 + CELL_H * (k % per_col) as i32)).collect()
+    }
+
+    fn desk_hit(&self, x: i32, y: i32) -> Option<usize> {
+        self.desk_rects().iter().position(|&(cx, cy)| x >= cx && x < cx + CELL_W && y >= cy && y < cy + CELL_H)
+    }
+
+    fn desk_click(&mut self, x: i32, y: i32) {
+        self.dirty = true;
+        let Some(k) = self.desk_hit(x, y) else {
+            self.desk_sel = None;
+            return;
+        };
+        let now = crate::time::uptime_ms();
+        let (t, px, py) = self.last_click;
+        self.last_click = (now, x, y);
+        if self.desk_sel == Some(k) && now - t < 450 && (px - x).abs() < 6 && (py - y).abs() < 6 {
+            self.desk_open(k);
+            return;
+        }
+        self.desk_sel = Some(k);
+        self.drag = Some(Drag::DeskIcon { ox: x, oy: y, idx: k });
+    }
+
+    fn desk_open(&mut self, k: usize) {
+        let Some(e) = self.desk_items.get(k).cloned() else { return };
+        let path = format!("{}/{}", DESK_DIR, e.name);
+        if e.dir {
+            self.open_with(AppId::Files, Content::App(Box::new(Files::at(DESK_VOL, &path))));
+        } else if let Err(er) = super::apps::files::open_file(DESK_VOL, path, &e.name, e.size as u64) {
+            self.console.push(Entry::new(super::Kind::Warn, "Desktop", vec![er]));
+        }
+    }
+
+    /// Files dropped at a screen point: on another window, a desktop
+    /// folder icon, or the desktop (its folder). Always a move.
+    fn drop_files(&mut self, d: FileDrag, source: Option<u32>, x: i32, y: i32) {
+        if let Some(j) = self.hit_window(x, y) {
+            if Some(self.wins[j].id) == source {
+                return; // the source window handled its own drop
+            }
+            let (cx, cy, _, _) = self.wins[j].client();
+            let took = match &mut self.wins[j].content {
+                Content::App(a) => a.drop_files(&d, x - cx, y - cy),
+                Content::Console => false,
+            };
+            if took {
+                self.raise(j);
+            }
+            return;
+        }
+        if y < TOP || y >= self.frame.h - DOCK_H + 4 {
+            return;
+        }
+        let dir = match self.desk_hit(x, y).and_then(|k| self.desk_items.get(k)) {
+            Some(e) if e.dir && !(d.vol == DESK_VOL && d.paths.iter().any(|p| p.rsplit('/').next() == Some(e.name.as_str()) && p.starts_with(DESK_DIR))) => format!("{}/{}", DESK_DIR, e.name),
+            _ => String::from(DESK_DIR),
+        };
+        // icons dragged around the desktop itself stay where they are
+        if d.vol == DESK_VOL && d.paths.iter().all(|p| p.rsplit_once('/').map(|x| x.0) == Some(dir.as_str())) {
+            return;
+        }
+        let _ = crate::fs::mkdir(DESK_VOL, DESK_DIR);
+        let (n, err) = super::apps::files::transfer(d.vol, &d.paths, DESK_VOL, &dir, true);
+        if let Some(e) = err {
+            self.console.push(Entry::new(super::Kind::Warn, "could not move to the desktop", vec![e]));
+        }
+        if n > 0 {
+            request(DeskReq::FilesChanged);
+        }
+        self.desk_loaded = false;
+    }
+
+    fn draw_desktop(&mut self) {
+        self.desk_refresh();
+        let rects = self.desk_rects();
+        let dragging: Option<usize> = match (&self.drag, &self.dnd) {
+            (Some(Drag::DeskIcon { idx, .. }), Some(_)) => Some(*idx),
+            _ => None,
+        };
+        let target = if self.dnd.is_some() && self.hit_window(self.cursor.0, self.cursor.1).is_none() { self.desk_hit(self.cursor.0, self.cursor.1) } else { None };
+        let cv = &mut self.frame;
+        for (k, e) in self.desk_items.iter().enumerate() {
+            let (x, y) = rects[k];
+            let (cx, iy) = (x + CELL_W / 2, y + 6);
+            if self.desk_sel == Some(k) || (target == Some(k) && e.dir) {
+                cv.round_rect(x + 4, y + 2, CELL_W - 8, CELL_H - 4, 10, mix(BG, if target == Some(k) { GOOD } else { ACCENT }, 70));
+            }
+            let fade = dragging == Some(k);
+            if e.dir {
+                let c = if fade { DIM } else { WARN };
+                cv.round_rect(cx - 20, iy + 6, 40, 30, 4, c);
+                cv.round_rect(cx - 20, iy + 2, 16, 8, 2, c);
+                cv.round_rect(cx - 20, iy + 11, 40, 25, 4, mix(c, TEXT, 60));
+            } else {
+                let c = if fade { DIM } else { TEXT };
+                cv.round_rect(cx - 15, iy, 30, 38, 3, c);
+                for l in 0..4 {
+                    cv.fill(cx - 10, iy + 9 + l * 6, if l == 3 { 12 } else { 20 }, 2, BORDER);
+                }
+            }
+            let mut name: String = e.name.clone();
+            while Canvas::text_width(&name, Size::S16) > CELL_W - 8 && name.chars().count() > 3 {
+                name.pop();
+                if !name.ends_with('…') {
+                    name.pop();
+                    name.push('…');
+                }
+            }
+            let tw = Canvas::text_width(&name, Size::S16);
+            cv.text(cx - tw / 2 + 1, iy + 47, &name, rgb(0, 0, 0), Size::S16, false);
+            cv.text(cx - tw / 2, iy + 46, &name, TEXT, Size::S16, false);
+        }
+    }
+
+    /// The label that follows the pointer while files are dragged.
+    fn draw_ghost(&mut self) {
+        let Some(d) = &self.dnd else { return };
+        let label = if d.paths.len() == 1 { format!("move {}", d.paths[0].rsplit('/').next().unwrap_or("")) } else { format!("move {} items", d.paths.len()) };
+        let (x, y) = (self.cursor.0 + 16, self.cursor.1 + 18);
+        let tw = Canvas::text_width(&label, Size::S16) + 16;
+        let cv = &mut self.frame;
+        cv.round_rect(x, y, tw, 24, 8, mix(PANEL_HI, ACCENT, 70));
+        cv.text(x + 8, y + 4, &label, TEXT, Size::S16, false);
+    }
+
     // ------------------------------------------------------------ drawing
 
     fn draw_top(&mut self) {
@@ -763,8 +993,7 @@ impl App {
         let cv = &mut self.frame;
         cv.vgradient(0, 0, w, TOP, BG_TOP, BG);
         cv.fill(0, TOP - 1, w, 1, BORDER);
-        cv.diamond(PAD_X + 8, TOP / 2, 8, ACCENT);
-        cv.diamond(PAD_X + 8, TOP / 2, 4, AI);
+        crate::gfx::logo::icon(cv, PAD_X - 2, TOP / 2 - crate::gfx::logo::icon_h(22) / 2, 22, crate::gfx::logo::GREEN, 255);
         let x = cv.text(PAD_X + 24, 10, "AI-OS", TEXT, Size::S20, true);
         let _ = cv.text(x + 10, 13, env!("CARGO_PKG_VERSION"), DIM, Size::S16, false);
         let s = telemetry::last();
@@ -823,8 +1052,8 @@ impl App {
             let (cx, cy) = (x + w / 2, y + h / 2);
             match app {
                 AppId::Console => {
-                    cv.diamond(cx, cy, 14, ACCENT);
-                    cv.diamond(cx, cy, 7, AI);
+                    let s = 34;
+                    crate::gfx::logo::icon(cv, cx - s / 2, cy - crate::gfx::logo::icon_h(s) / 2, s, crate::gfx::logo::GREEN, 255);
                 }
                 AppId::Monitor => {
                     for (k, bh) in [10, 18, 13, 24].iter().enumerate() {
@@ -947,7 +1176,13 @@ impl App {
             cv.round_rect(x + 1, y + 1, w - 2, TITLE_H + 8, 9, if focused { PANEL_HI } else { PANEL });
             let tc = if focused { TEXT } else { DIM };
             cv.set_clip(x + 12, y, w - 70, TITLE_H);
-            cv.text(x + 14, y + 7, &title, tc, Size::S16, focused);
+            let tx = if win.app == AppId::Console {
+                crate::gfx::logo::icon(cv, x + 13, y + TITLE_H / 2 - crate::gfx::logo::icon_h(18) / 2, 18, if focused { crate::gfx::logo::GREEN } else { DIM }, 255);
+                x + 38
+            } else {
+                x + 14
+            };
+            cv.text(tx, y + 7, &title, tc, Size::S16, focused);
             cv.reset_clip();
             let (cx_close, cx_max, cyb) = (x + w - 20, x + w - 44, y + TITLE_H / 2);
             cv.circle(cx_close, cyb, 6, if focused { BAD } else { FAINT });
@@ -965,10 +1200,12 @@ impl App {
         let t0 = crate::arch::rdtsc();
         self.frame.px.copy_from_slice(&self.wall.px);
         self.frame.reset_clip();
+        self.draw_desktop();
         self.draw_windows();
         self.draw_top();
         self.draw_dock();
         self.draw_menu();
+        self.draw_ghost();
         self.screen.present_all(&self.frame);
         self.cursor_on_fb = None;
         self.draw_cursor();

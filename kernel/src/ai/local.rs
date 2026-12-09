@@ -20,7 +20,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// System prompt for local chat; training uses the same one so learned
 /// answers appear in the same setting.
-pub const SYSTEM: &str = "You are the built-in assistant of AI-OS, an operating system written from scratch in Rust. You run locally on this machine's CPU. Answer concisely.";
+pub const SYSTEM: &str = "You are Juku, the built-in AI of AI-OS, an operating system written from scratch in Rust. You run locally on this machine's CPU. Answer concisely.";
 const GENERAL_PROMPTS: &str = include_str!("../../../engine/data/general_prompts.txt");
 const GENERAL_TEXT: &str = include_str!("../../../engine/data/general_text.txt");
 
@@ -46,6 +46,8 @@ pub enum Req {
     Bench,
     /// matrix kernel speeds (forward int8, backward f32) on the AI cores
     KBench,
+    /// fault injection: panic inside the UI core's share of a job
+    UiCrashTest,
     /// import a training package (ZIP, folder, JSONL, text) and learn it
     Import { vol: usize, path: String },
     /// learn this imported package from now on
@@ -167,14 +169,14 @@ pub fn submit(r: Req) -> Result<(), String> {
         let want = crate::sys::config::get("ai_cores").and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
         let n = cores::start(want, leader);
         if n == 0 {
-            return Err("no free CPU cores for the AI (it never runs on the UI core)".into());
+            return Err("no free CPU cores for the AI (it only borrows the UI core when the machine is idle)".into());
         }
         set(|s| {
             s.state = "starting".into();
             s.cores = n;
         });
     }
-    if matches!(r, Req::Chat { .. } | Req::Raw { .. } | Req::Bench | Req::KBench) && super::knowledge::LEARN.lock().active {
+    if matches!(r, Req::Chat { .. } | Req::Raw { .. } | Req::Bench | Req::KBench | Req::UiCrashTest) && super::knowledge::LEARN.lock().active {
         PREEMPT.store(true, Ordering::Release);
     }
     QUEUE.lock().push_back(r);
@@ -417,6 +419,16 @@ fn leader(_cpu: usize, _arg: u64) {
                 Some(l) => bench(&pool, l),
                 None => post(Entry::new(Kind::Warn, "local AI", vec!["no model loaded".into()])),
             },
+            Req::UiCrashTest => {
+                // the next job the UI core joins panics inside its share;
+                // short jobs for up to 10 s in case nothing else is running
+                super::cores::arm_ui_crash_test();
+                let end = ms() + 10_000;
+                while ms() < end && super::cores::ui_crash_test_armed() {
+                    aios_engine::pool::par_for(&pool, 64, 1, &|_| crate::time::spin_us(200));
+                }
+                crate::info!("llm: uicrash: the UI core did not join in 10 s");
+            }
             Req::KBench => match cur.as_ref() {
                 Some(l) => {
                     let now = || {
@@ -571,13 +583,23 @@ fn lines_of(text: &str, footer: Option<String>) -> Vec<String> {
     v
 }
 
+/// "Huihui Qwen3 4B Instruct 2507 Abliterated" -> "Qwen3 4B"
+fn short_model(name: &str) -> String {
+    let w: Vec<&str> = name.split_whitespace().collect();
+    match w.iter().position(|x| x.chars().any(|c| c.is_ascii_digit()) && x.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false)) {
+        Some(i) if i + 1 < w.len() && w[i + 1].ends_with(['B', 'b', 'M']) => format!("{} {}", w[i], w[i + 1]),
+        Some(i) => String::from(w[i]),
+        None => String::from(name),
+    }
+}
+
 /// The chat system prompt: who it is, where it runs, how to use the tools.
 /// Constant for a boot, so the KV cache of the prefix is reused.
 fn chat_system(model: &str) -> String {
     let m = crate::hw::machine();
     let gb = (crate::mm::regions::PHYS.lock().total_bytes + (1 << 29)) >> 30;
     let base = format!(
-        "You are {}, an open-weight language model, working as the built-in assistant of AI-OS, an operating system written from scratch in Rust that runs directly on this computer ({}, {}, {} GB RAM); there is no Linux or Windows underneath. You run locally on this computer's own CPU, privately, and you are not the operating system itself. \
+        "You are Juku, the built-in AI of AI-OS, an operating system written from scratch in Rust that runs directly on this computer ({1}, {2}, {3} GB RAM); there is no Linux or Windows underneath. Your name comes from JUKU, the Estonian school computer of the 1980s, and the proverb 'Mida Juku ei õpi, seda Juhan ei tea': you keep learning on this machine. Underneath you run on {0}, an open-weight language model, locally on this computer's own CPU, privately; you are not the operating system itself. \
 Use your tools: open apps when the user asks, use system_info for facts about this computer, and use web_search, read_web_page or get_weather for anything current (weather, news, prices, recent events) or anything you are unsure of. \
 Never make up current information or details about this computer: if it did not come from a tool, the conversation or the memory facts, say that you don't know. \
 When the user tells you a lasting fact about themselves or this computer, or corrects you, call remember. For very hard tasks you may call ask_claude. \
@@ -795,7 +817,7 @@ pub static LAST_LOOKUP: IrqLock<Vec<u32>> = IrqLock::new(Vec::new());
 pub static LAST_QA: IrqLock<Option<(String, String)>> = IrqLock::new(None);
 
 fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens: usize) {
-    let title = format!("{} (local)", l.m.cfg.name);
+    let title = format!("Juku  ({}, local)", short_model(&l.m.cfg.name));
     set(|s| {
         s.state = "busy".into();
         s.detail = "reading the prompt".into();

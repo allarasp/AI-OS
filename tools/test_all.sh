@@ -10,6 +10,7 @@ run bash tools/test_remote.sh
 run bash tools/test_persist.sh
 run python3 tools/test_desktop.py
 run python3 tools/test_apps.py
+run python3 tools/test_dnd.py
 run python3 tools/test_paint.py
 run python3 tools/test_sheet.py
 run python3 tools/test_menus.py

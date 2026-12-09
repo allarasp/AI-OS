@@ -89,6 +89,7 @@ fn llm(rest: &str) -> Outcome {
         }
         "bench" => local::submit(local::Req::Bench).map(|_| "benchmarking the local model...".to_string()),
         "kbench" => local::submit(local::Req::KBench).map(|_| "measuring the matrix kernels...".to_string()),
+        "uicrash" => local::submit(local::Req::UiCrashTest).map(|_| "fault injection: a panic in the UI core's share of an AI job".to_string()),
         "learn" => local::submit(local::Req::Learn { auto: false }).map(|_| "learning the verified facts on the AI cores (progress: 'open learning')...".to_string()),
         "rollback" => local::submit(local::Req::Rollback).map(|_| "rolling back the last learned version...".to_string()),
         "install" => {
@@ -330,8 +331,24 @@ pub fn run(line: &str) -> Outcome {
                 "settings" => Some(AppId::Settings),
                 "circuits" | "game" => Some(AppId::Circuits),
                 "learning" | "learning center" | "learn" => Some(AppId::Learning),
+                "juku" | "console" => Some(AppId::Console),
                 _ => None,
             };
+            // a folder: a Files window there; a file: open it like Files does
+            if rest.starts_with('/') || rest.as_bytes().get(1..3) == Some(b":/") {
+                let (vol, path) = crate::fs::parse_path(rest);
+                if crate::fs::list(vol, &path).is_ok() {
+                    request(DeskReq::OpenFilesAt { vol, path });
+                    return Outcome::Entries(vec![]);
+                }
+                if let Ok(sz) = crate::fs::size(vol, &path) {
+                    let name = path.rsplit('/').next().unwrap_or("").to_string();
+                    return match crate::ui::apps::files::open_file(vol, path, &name, sz) {
+                        Ok(()) => Outcome::Entries(vec![]),
+                        Err(er) => Outcome::Entries(vec![e(Kind::Warn, "open", vec![er])]),
+                    };
+                }
+            }
             // "open it", "open the file you made": language, not an address
             let addressy = rest.starts_with("about:") || rest.contains("://") || (rest.contains('.') && !rest.contains(' ')) || rest.is_empty();
             if app.is_none() && !addressy && crate::ai::local::status().model.is_some() {
@@ -352,6 +369,16 @@ pub fn run(line: &str) -> Outcome {
                     Outcome::Entries(vec![])
                 }
                 _ => Outcome::Entries(vec![Entry::new(Kind::Warn, "tap", vec![String::from("usage: tap X Y")])]),
+            }
+        }
+        "drag" => {
+            // drag X1 Y1 X2 Y2: press at one point, move, release at another (remote testing)
+            let v: Vec<i32> = rest.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+            if v.len() == 4 {
+                crate::ui::desk::request(crate::ui::desk::DeskReq::DragTo(v[0], v[1], v[2], v[3]));
+                Outcome::Entries(vec![])
+            } else {
+                Outcome::Entries(vec![Entry::new(Kind::Warn, "drag", vec![String::from("usage: drag X1 Y1 X2 Y2")])])
             }
         }
         "get" | "curl" => {

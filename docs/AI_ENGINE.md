@@ -24,7 +24,10 @@ checked against llama.cpp on the same machine and the same file.
 ## Isolation from the kernel
 
 * The UI, drivers and network stay on CPU 0; the AI service claims the
-  other cores and the UI never waits for it.
+  other cores and the UI never waits for it. When nobody has used the
+  machine for 5 minutes, CPU 0 helps with the AI's parallel jobs and leaves
+  within one chunk of work when input arrives; a crash in that borrowed
+  share unwinds back to the UI (see ARCHITECTURE.md, "Idle UI core").
 * A panic or CPU exception on an AI core is caught in `crash()`: the core is
   parked, the service stops, the rest of AI-OS keeps running (this happened
   for real during development, with a `#GP` from an optional `mwait` hint
@@ -318,7 +321,12 @@ Config: `llm_model`, `llm_autoload` (on), `llm_ctx` (4096), `llm_temp` (0.3),
 `ai_route` (local), `home_country` (weather place names), `ai_cores`,
 `learn_auto` (on), `learn_idle_min` (10), `learn_eval_min` (45; or
 `learn_eval_steps` for a fixed step count), `learn_ckpt_min` (20),
-`learn_prof` (off).
+`learn_prof` (off), `ui_ai` (on: the idle UI core helps), `ui_ai_idle_min` (5).
+
+The local AI's name is **Juku**, whatever model runs underneath: the chat
+system prompt introduces it (and the model under it), answers are titled
+"Juku (model, local)". Changing the prompt changes the prefix the training
+job caches; it is re-encoded on the next start.
 
 ## Next steps
 

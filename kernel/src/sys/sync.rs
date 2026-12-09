@@ -96,6 +96,9 @@ impl<T: Copy, const N: usize> Ring<T, N> {
         self.head.store(h.wrapping_add(1), Ordering::Release);
         true
     }
+    pub fn is_empty(&self) -> bool {
+        self.head.load(Ordering::Acquire) == self.tail.load(Ordering::Acquire)
+    }
     pub fn pop(&self) -> Option<T> {
         let t = self.tail.load(Ordering::Relaxed);
         let h = self.head.load(Ordering::Acquire);

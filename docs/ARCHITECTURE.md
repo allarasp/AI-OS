@@ -85,6 +85,19 @@ otherwise idles (`hlt`, `mwait` or polling: a tunable).
   one DIMM (single channel) 5.6 with 2 or 3 cores; 8 + 4 GB DIMMs (flex
   dual channel) 5.9 with 2 cores, 7.9 with 3, 7.8 with 2 + the shared
   service core (prompt processing 14.7 tok/s).
+* **Idle UI core** (`cores::ui_step`): after `ui_ai_idle_min` minutes
+  (default 5) without keyboard or mouse input, with nothing to draw, the UI
+  loop joins the AI's parallel jobs as one more worker, claiming each job
+  like the service core does (the AI cores never wait for an unclaimed
+  job). `par_for` asks `Pool::leave` between chunks; the UI core polls USB
+  there (about every 0.5 ms) and leaves as soon as input is waiting, or
+  after 100 ms in one job, so the loop keeps serving the clock, network and
+  remote tools. Its share runs through an assembly trampoline
+  (`aios_ui_try_call`): a panic or CPU exception inside it is recorded as an
+  AI fault (the AI cores park as usual) and unwinds back to the UI loop
+  (`llm uicrash` injects one; the training-package test checks it).
+  `ui_ai=off` disables it. The gain on the EliteDesk is not measured yet
+  (expected: one more core of four for training at night).
 * **Service core jobs**: the browser moves a page's whole engine (scripts,
   DOM, form values, cascade) to the service core as one parcel and keeps
   drawing the last layout; clicks and keys that arrive meanwhile are queued

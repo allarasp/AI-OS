@@ -10,9 +10,14 @@ The core idea: the AI is part of the operating system, not an app on top of
 it. The kernel keeps a complete, machine-readable model of itself (hardware,
 live telemetry, every tunable knob with its bounds). Two AIs use it:
 
-- a **local AI** that runs on the machine itself, in AI-OS's own inference
-  engine on dedicated CPU cores, and learns on the device;
-- **Claude** (optional, with an API key), for harder questions.
+- **Juku**, the local AI: it runs on the machine itself, in AI-OS's own
+  inference engine on dedicated CPU cores, and learns on the device. Juku is
+  the AI's identity whatever language model runs underneath (today Qwen3 4B).
+  The name comes from JUKU, the Estonian school computer of the 1980s, and
+  the proverb *"Mida Juku ei õpi, seda Juhan ei tea"* (what little Juku does
+  not learn, grown-up Juhan will not know);
+- **Claude** (optional, with an API key), for harder questions, reachable
+  from the same Juku window.
 
 Either can reason about the machine and change it, but only through bounded,
 journaled, benchmark-verified transactions that the kernel enforces.
@@ -27,7 +32,7 @@ journaled, benchmark-verified transactions that the kernel enforces.
 |---|---|
 | Boot | Single-image UEFI boot (`BOOTX64.EFI`), hybrid ISO for USB/DVD, installer (alongside another OS or on an erased disk) |
 | CPU and memory | Own GDT/TSS/IDT, LAPIC/x2APIC + IOAPIC, calibrated TSC, all cores via INIT-SIPI, identity-mapped address space, extent allocator and slab heap |
-| Core layout | CPU 0 runs the UI; CPU 1 is a **service core** for web pages' scripts and style work that also helps the AI when it has nothing to do; CPUs 2-3 are **AI cores**. A fault on a service or AI core is contained: the UI keeps running |
+| Core layout | CPU 0 runs the UI; CPU 1 is a **service core** for web pages' scripts and style work that also helps the AI when it has nothing to do; CPUs 2-3 are **AI cores**. After 5 minutes without input the UI core lends its time to the AI too and leaves within a chunk of work (about a millisecond) when input arrives. A fault on a service or AI core, or in the UI core's borrowed share, is contained: the UI keeps running |
 | Discovery | CPUID, ACPI (MADT, MCFG, FADT, HPET, `\_S5`), PCIe (ECAM), SMBIOS (model, BIOS, DIMMs) |
 | Self-model | JSON description of the whole machine (`model` command): what the AIs see |
 | Tunables | Bounded, journaled knobs: timer rate, idle strategy (hlt/mwait/poll), turbo, P-states, Speed Shift (HWP/EPP), hardware prefetchers |
@@ -43,7 +48,10 @@ journaled, benchmark-verified transactions that the kernel enforces.
 ### Desktop and apps
 
 Compositor with windows (drag, resize, maximize, Alt+Tab), dock, right-click
-menus, clipboard, power menu. Apps: **Browser**, **Files**, **Notes** (text
+menus, clipboard, power menu, desktop icons (the `/Desktop` folder) and
+drag-and-drop: dragging files between Files windows, folders and the desktop
+moves them. Apps: **Juku** (the AI and command window), **Browser**, **Files**
+(any number of windows, multi-select with Ctrl/Shift), **Notes** (text
 editor), **Sheets** (spreadsheet with formulas and CSV), **Paint**,
 **Calculator**, **System monitor**, **Learning Center**, **Settings**, and
 **Circuits** (an original wiring puzzle game). Ctrl+K in Notes, Sheets and the
@@ -83,10 +91,10 @@ Tools: self-model, telemetry, benchmarks, experiments, tunables, logs, files
 
 ## Roadmap
 
-Next: `<video>` and a YouTube client, then WiFi. Also: faster training
-kernels (one pass over a large package takes days on this CPU today), a
-resource manager that moves cores between the UI, services and
-the AI as the load changes, and memory isolation for the AI engine. See
+Next: native Wi-Fi, then the web browser: `<video>` and a YouTube client.
+Also: a resource manager that moves cores between the UI, services and the
+AI as the load changes (the idle UI core already helps), and memory
+isolation for the AI engine. See
 [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Try it

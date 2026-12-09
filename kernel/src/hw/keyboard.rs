@@ -401,3 +401,8 @@ fn scancode(sc: u8) {
         press(usage);
     }
 }
+
+/// Modifier keys held right now: (ctrl, shift).
+pub fn mods() -> (bool, bool) {
+    (CTRL.load(Ordering::Relaxed), SHIFT.load(Ordering::Relaxed))
+}

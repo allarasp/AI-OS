@@ -11,6 +11,8 @@ use alloc::vec::Vec;
 
 pub struct Learning {
     scroll: i32,
+    /// how far the content can scroll (content height - view height)
+    max_scroll: i32,
     /// clickable areas: (x, y, w, h, shell command)
     hits: Vec<(i32, i32, i32, i32, String)>,
     /// files in /aios/learn not imported yet (refreshed every few seconds)
@@ -20,7 +22,7 @@ pub struct Learning {
 
 impl Learning {
     pub fn new() -> Self {
-        Learning { scroll: 0, hits: Vec::new(), new_files: Vec::new(), listed_ms: 0 }
+        Learning { scroll: 0, max_scroll: 1600, hits: Vec::new(), new_files: Vec::new(), listed_ms: 0 }
     }
 
     fn button(&mut self, cv: &mut Canvas, x: i32, y: i32, label: &str, cmd: &str) -> i32 {
@@ -177,7 +179,8 @@ impl Surface for Learning {
     }
 
     fn wheel(&mut self, lines: i32) {
-        self.scroll = (self.scroll + lines * 16).clamp(0, 1600);
+        // wheel up (positive) shows what is above, like every other app
+        self.scroll = (self.scroll - lines * 16).clamp(0, self.max_scroll);
     }
 
     fn render(&mut self, cv: &mut Canvas) {
@@ -300,12 +303,15 @@ impl Surface for Learning {
         section(cv, &mut y, "RESOURCES");
         cv.round_rect(x, y, w, 50, 10, PANEL);
         let ai = cores::cores();
-        let cl = if ai.is_empty() { "no AI cores claimed".to_string() } else { format!("AI cores: CPU {} (UI stays on CPU 0)", ai.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(", ")) };
+        let cl = if ai.is_empty() { "no AI cores claimed".to_string() } else { format!("AI cores: CPU {}  ·  CPU 0 (UI) {}", ai.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(", "), if cores::ui_helping() { "is helping (idle)" } else { "helps after 5 idle minutes" }) };
         cv.text(x + 12, y + 8, &fit(&cl, w - 24), TEXT, Size::S16, false);
         let mem = st.model.as_ref().map(|m| format!("model {} MB + KV cache {} MB  ·  {}", m.file_mb, m.kv_mb, aios_engine::cpu::describe())).unwrap_or_else(|| aios_engine::cpu::describe().to_string());
         cv.text(x + 12, y + 28, &fit(&mem, w - 24), DIM, Size::S16, false);
         if let Some(f) = cores::fault_message() {
             cv.text(x + 12, y + 56, &fit(&format!("AI fault (contained): {}", f), w - 24), BAD, Size::S16, true);
         }
+        let content_h = y + 80 + self.scroll;
+        self.max_scroll = (content_h - cv.h).max(0);
+        self.scroll = self.scroll.min(self.max_scroll);
     }
 }

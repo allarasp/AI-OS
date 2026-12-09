@@ -137,6 +137,22 @@ for _ in range(600):
     time.sleep(1)
 if not more or min(more) != at + 1:
     fails.append(f"continued at {min(more) if more else None}, expected {at + 1}")
+# the UI core lends its idle time (no wait for the test) ...
+vm.type("set ui_ai_idle_min=0\n")
+vm.type("set learn_prof=on\n")
+if not wait(vm, r"helpers (?:service and UI cores help|UI core helps)", 600):
+    fails.append("UI core never helped")
+# ... and a crash in its share stops only the AI, never the UI
+vm.type("llm uicrash\n")
+if not wait(vm, r"AI job fault on the UI core \(contained\)", 300):
+    fails.append("UI-core fault not contained")
+time.sleep(2)
+a = vm.shot("after-ui-fault")
+vm.type("help\n")
+time.sleep(2)
+b = vm.shot("ui-alive")
+if open(a, "rb").read() == open(b, "rb").read() or "AI-OS CRASH" in vm.log():
+    fails.append("UI dead after the contained fault")
 vm.type("open learning\n")
 time.sleep(2)
 vm.shot("learning-center")

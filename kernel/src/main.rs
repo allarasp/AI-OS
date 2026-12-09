@@ -609,8 +609,35 @@ fn run_loop(mut app: ui::App) -> ! {
             app.render();
             continue;
         }
+        // nothing to draw and nobody at the machine for a while: lend the
+        // UI core to the AI until the next input
+        let help = ui_help_wanted(now);
+        ai::cores::set_ui_help(help);
+        if help {
+            if !ai::cores::ui_step() {
+                ai::cores::ui_wait();
+            }
+            continue;
+        }
         idle();
     }
+}
+
+/// Should the UI core help the AI now? (`ui_ai=off` never; otherwise after
+/// `ui_ai_idle_min` minutes without keyboard or mouse input, default 5.)
+fn ui_help_wanted(now: u64) -> bool {
+    static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    static IDLE_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+    if now >= NEXT.load(Ordering::Relaxed) {
+        NEXT.store(now + 5000, Ordering::Relaxed);
+        let ms = if sys::config::get("ui_ai").map(|v| v == "off").unwrap_or(false) {
+            u64::MAX
+        } else {
+            sys::config::get("ui_ai_idle_min").and_then(|v| v.parse::<u64>().ok()).unwrap_or(5).max(1) * 60_000
+        };
+        IDLE_MS.store(ms, Ordering::Relaxed);
+    }
+    ai::cores::running() && now.saturating_sub(ai::local::LAST_INPUT_MS.load(Ordering::Relaxed)) >= IDLE_MS.load(Ordering::Relaxed)
 }
 
 fn idle() {
@@ -687,6 +714,11 @@ pub fn crash(args: core::fmt::Arguments) -> ! {
     let mut fb = FixedBuf { buf: [0; 512], len: 0 };
     let _ = fb.write_fmt(args);
     let msg = core::str::from_utf8(&fb.buf[..fb.len]).unwrap_or("(unprintable)");
+    // the UI core lending idle time to the AI: the AI's fault, back to the UI
+    if ai::cores::ui_in_job() {
+        sys::log::serial_fmt(format_args!("\n*** AI job fault on the UI core (contained): {}\n", msg));
+        ai::cores::ui_job_crashed(msg);
+    }
     // a fault on an AI core stops only the AI service, not the machine
     if ai::cores::on_ai_core() {
         sys::log::serial_fmt(format_args!("\n*** AI core fault (contained): {}\n", msg));

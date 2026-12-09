@@ -121,6 +121,23 @@ pub trait Surface {
     }
     /// Files on disk changed (refresh listings).
     fn files_changed(&mut self) {}
+    /// Files being dragged out of this surface (the desktop shows them
+    /// under the pointer and can drop them on another window).
+    fn drag_payload(&self) -> Option<FileDrag> {
+        None
+    }
+    /// Files from elsewhere were dropped at client coordinates; true if
+    /// the surface took them.
+    fn drop_files(&mut self, _d: &FileDrag, _x: i32, _y: i32) -> bool {
+        false
+    }
+}
+
+/// Files dragged between windows and the desktop (always a move).
+#[derive(Clone)]
+pub struct FileDrag {
+    pub vol: usize,
+    pub paths: Vec<String>,
 }
 
 pub struct Console {
@@ -172,7 +189,7 @@ impl Console {
             "Ask me things in plain language, or type 'help'. Try:  optimize  ·  status  ·  hw  ·  model".to_string(),
         ];
         lines.push(crate::ai::status_line());
-        self.entries.push(Entry::new(Kind::Ai, "Hello. This machine is now AI-native.", lines));
+        self.entries.push(Entry::new(Kind::Ai, "Tere! I am Juku, the AI of this machine.", lines));
     }
 
     pub fn push(&mut self, e: Entry) {
@@ -479,7 +496,7 @@ impl Console {
 
 impl Surface for Console {
     fn title(&self) -> String {
-        String::from(if crate::ai::ready() { "Claude · console" } else { "Console" })
+        String::from(if crate::ai::ready() { "Juku · Claude connected" } else { "Juku" })
     }
     fn render(&mut self, cv: &mut Canvas) {
         self.render_into(cv);

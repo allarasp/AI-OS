@@ -2,6 +2,7 @@
 //! write-combining framebuffer.
 
 pub mod font;
+pub mod logo;
 
 use alloc::vec;
 use alloc::vec::Vec;

@@ -936,7 +936,12 @@ impl Job {
         crate::info!("learn: step {} chapter {} loss {:.3} ({} tokens, {} ms; {} MB free in {} pieces)", self.prog.step, c, r.loss, toks, ms() - t0, free, ext);
         if prof {
             let v: Vec<u64> = aios_engine::train::PROF.iter().map(|p| p.load(Ordering::Relaxed) / 1_000_000).collect();
-            crate::info!("learn: phases ms: fwd mm {} attn {} head {} | bwd mm {} attn {} | adapters {} other {} | helpers {}", v[0], v[1], v[2], v[3], v[4], v[5], v[6], if crate::ai::cores::bg_helping_now() { "service core helps" } else { "AI cores only" });
+            crate::info!("learn: phases ms: fwd mm {} attn {} head {} | bwd mm {} attn {} | adapters {} other {} | helpers {}", v[0], v[1], v[2], v[3], v[4], v[5], v[6], match (crate::ai::cores::bg_helping_now(), crate::ai::cores::ui_helping()) {
+                (true, true) => "service and UI cores help",
+                (true, false) => "service core helps",
+                (false, true) => "UI core helps",
+                _ => "AI cores only",
+            });
         }
         self.publish_view("learning", "", "training");
         true
