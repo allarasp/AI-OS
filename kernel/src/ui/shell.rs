@@ -66,6 +66,7 @@ fn llm(rest: &str) -> Outcome {
     let card = |k: Kind, l: Vec<String>| Outcome::Entries(vec![e(k, "local AI", l)]);
     let res = match cmd {
         "" | "status" => return card(Kind::Ai, local::describe()),
+        "episodes" | "energy" => return Outcome::Entries(vec![e(Kind::Ai, "Juku's episodes", crate::ai::episodes::describe())]),
         "load" => {
             let (vol, path) = if arg.is_empty() {
                 match local::preferred_model() {
@@ -102,6 +103,7 @@ fn llm(rest: &str) -> Outcome {
         }
         "good" | "bad" => {
             let Some((q, a)) = local::LAST_QA.lock().clone() else { return card(Kind::Warn, vec!["nothing to rate yet".into()]) };
+            crate::ai::episodes::rate_last(cmd == "good");
             if cmd == "bad" {
                 crate::ai::agent::log_chat(format!("rated bad\t{}\t{}", q.replace('\n', " "), a.replace('\n', " ")));
                 let looked: Vec<u32> = core::mem::take(&mut *local::LAST_LOOKUP.lock());

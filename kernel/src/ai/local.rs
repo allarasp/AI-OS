@@ -817,6 +817,8 @@ pub static LAST_LOOKUP: IrqLock<Vec<u32>> = IrqLock::new(Vec::new());
 pub static LAST_QA: IrqLock<Option<(String, String)>> = IrqLock::new(None);
 
 fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens: usize) {
+    let meter = super::episodes::start();
+    let model_name = l.m.cfg.name.clone();
     let title = format!("Juku  ({}, local)", short_model(&l.m.cfg.name));
     set(|s| {
         s.state = "busy".into();
@@ -833,6 +835,7 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
     if crate::sys::config::get("ai_reflex").map(|v| v != "off").unwrap_or(true) {
         if let Some(rx) = aios_engine::reflex::reflex(&question) {
             if reflex(l, &title, &question, rx, think, &stop) {
+                super::episodes::record(meter, super::episodes::Done { tier: "reflex", juhan: "general", model: &model_name, tools: &[], memory: false, tok_in: 0, tok_out: 0, outcome: "answered", question: &question });
                 return;
             }
         }
@@ -845,6 +848,8 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
         let q = l.m.embed(pool, &question);
         super::knowledge::search_hybrid(&question, &q, &l.embs, 3)
     };
+    let used_memory = !facts.trim().is_empty();
+    let mut looked_up = false;
     // asked about earlier conversations: the matching exchanges from the log
     let facts = if aios_engine::reflex::wants_recall(&question) {
         let r = super::agent::recall(&question, 3);
@@ -872,6 +877,7 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
             if r.is_empty() || r.starts_with("error") {
                 facts
             } else {
+                looked_up = true;
                 // learn from it: the article's first sentences become facts
                 // (the answer below is not stored: it may contain mistakes)
                 if let Some((head, text)) = r.split_once("\": ") {
@@ -944,6 +950,7 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
             super::set_live(None);
             reset();
             post(Entry::new(Kind::Warn, &title, vec![format!("that message does not fit the {}-token context", l.s.ctx)]));
+            super::episodes::record(meter, super::episodes::Done { tier: "model", juhan: "general", model: &model_name, tools: &tools_used, memory: used_memory, tok_in: new_prompt, tok_out: n, outcome: "error", question: &question });
             return;
         };
         let common = l.s.tokens.iter().zip(ids.iter()).take_while(|(a, b)| a == b).count().min(ids.len().saturating_sub(1));
@@ -954,6 +961,7 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
             Err(e) => {
                 super::set_live(None);
                 post(Entry::new(Kind::Error, &title, vec![e]));
+                super::episodes::record(meter, super::episodes::Done { tier: "model", juhan: "general", model: &model_name, tools: &tools_used, memory: used_memory, tok_in: new_prompt, tok_out: n, outcome: "error", question: &question });
                 return;
             }
         };
@@ -1116,6 +1124,16 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
     });
     super::set_live(None);
     super::agent::log_chat(format!("{}\tassistant\t{}{}", now, answer.replace('\n', " "), if tools_used.is_empty() { String::new() } else { format!("\t[tools: {}]", tools_used.join(", ")) }));
+    {
+        let mut tools = tools_used.clone();
+        if looked_up {
+            tools.insert(0, "encyclopedia".into());
+        }
+        tools.dedup();
+        let outcome = if !stopped.is_empty() { "stopped" } else if answer.is_empty() { "no answer" } else { "answered" };
+        let tier = if tools.is_empty() { "model" } else { "model+tools" };
+        super::episodes::record(meter, super::episodes::Done { tier, juhan: "general", model: &model_name, tools: &tools, memory: used_memory, tok_in: new_prompt, tok_out: n, outcome, question: &question });
+    }
     *LAST_QA.lock() = Some((question, answer.clone()));
     let mut footer = format!(
         "{} tokens at {:.1} tok/s, prompt {} new tokens at {:.0} tok/s{}{}",

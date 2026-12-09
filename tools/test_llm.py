@@ -75,6 +75,21 @@ else:
 vm.shot("llm")
 if "AI core fault" in log:
     fails.append("AI core fault")
+# episodes: every request is recorded with its path, time and outcome
+vm.type("set llm_max_tokens=24\n")
+time.sleep(0.5)
+vm.type("mis kell on?\n")
+if vm.wait_for(": reflex ", 120) != "ok":
+    fails.append("reflex episode")
+vm.type("please say hello in one word\n")
+if vm.wait_for(": model", 300) != "ok":
+    fails.append("model episode")
+time.sleep(0.5)
+vm.type("llm good\n")
+time.sleep(0.5)
+vm.type("llm episodes\n")
+time.sleep(2)
+print("\n".join(l for l in vm.log().splitlines() if "episode " in l))
 # network upload of a second copy, then load that copy (PUTB/PUTC/PUTE)
 env = dict(os.environ, AIOS_CONFIG=os.path.join(OUT, "devices.json"), AIOS_HOST="127.0.0.1", AIOS_PORT=str(PORT))
 if vm.wait_for("devd: remote", 60) == "ok":
@@ -134,6 +149,9 @@ reg = subprocess.run(["mtype", "-i", models, "::/aios/adapters/registry.tsv"], c
 if not reg.startswith("1\t"):
     fails.append("registry on disk")
 mem = subprocess.run(["mtype", "-i", models, "::/aios/memory/facts.tsv"], capture_output=True, text=True).stdout
+eps = subprocess.run(["mtype", "-i", models, "::/aios/memory/episodes.tsv"], capture_output=True, text=True).stdout
+if "\treflex\t" not in eps or "\tmodel" not in eps or not re.search(r"^R\t\d+\tgood$", eps, re.M):
+    fails.append("episodes on disk")
 if "Kiri" not in mem:
     fails.append("memory on disk")
 if "\tactive\t" in reg:

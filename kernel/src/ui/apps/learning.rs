@@ -299,6 +299,29 @@ impl Surface for Learning {
         }
         y += vr * 20 + 28;
 
+        // ---- efficiency: what each request cost (Juku's episodes)
+        let es = crate::ai::episodes::stats();
+        section(cv, &mut y, &format!("EFFICIENCY  ·  {} requests recorded", es.total()));
+        let rows = es.tiers.len().max(1) as i32;
+        cv.round_rect(x, y, w, 52 + rows * 20, 10, PANEL);
+        if es.total() == 0 {
+            cv.text(x + 12, y + 8, &fit("no requests yet: every question to Juku is measured here", w - 24), DIM, Size::S16, false);
+        } else {
+            let head = format!("{:.0} % answered without the language model  ·  rated good {}, bad {}", es.without_model() * 100.0, es.good, es.bad);
+            cv.text(x + 12, y + 8, &fit(&head, w - 24), TEXT, Size::S16, true);
+            for (i, t) in es.tiers.iter().enumerate() {
+                let energy = if t.measured > 0 { format!("  ·  {} each", crate::ai::episodes::wh(t.mj / t.measured as u64)) } else { String::new() };
+                let line = format!("{:<12} {:>5} requests  {:>5} ok  ·  {} each{}", t.name, t.n, t.ok, crate::ai::episodes::secs(t.ms / t.n.max(1) as u64), energy);
+                cv.text(x + 12, y + 30 + i as i32 * 20, &fit(&line, w - 24), DIM, Size::S16, false);
+            }
+            let foot = match es.wh_per_success() {
+                Some(wh) => format!("{:.3} Wh per successful request (whole CPU package, idle included)", wh),
+                None => "energy not measured here (no trusted RAPL counter)".into(),
+            };
+            cv.text(x + 12, y + 30 + rows * 20, &fit(&foot, w - 24), AI, Size::S16, false);
+        }
+        y += 64 + rows * 20;
+
         // ---- resources
         section(cv, &mut y, "RESOURCES");
         cv.round_rect(x, y, w, 50, 10, PANEL);

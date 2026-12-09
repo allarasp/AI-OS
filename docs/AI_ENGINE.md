@@ -302,6 +302,7 @@ llm think <q>       Qwen3 thinking mode
 llm bench           prompt/generation speed on this machine
 remember <fact>     add a verified fact; forget <n>; facts; facts ok <n>
 llm good | llm bad  rate the last answer (good ones become training data)
+llm episodes        what each request cost: path, time, energy, outcome
 llm learn           learn the verified facts now (otherwise: when idle)
 llm versions        learning history; llm rollback
 learn import <path> import a training package; learn: status
@@ -335,3 +336,21 @@ job caches; it is re-encoded on the next start.
 6. Pretraining small custom models from scratch (`engine/src/synth.rs`
    already builds new Qwen3-shaped models; the backward pass needs full
    weight gradients in addition to LoRA).
+
+## Episodes: what each request costs (phase A, 2026-12-10)
+
+Every request to Juku becomes an episode in `/aios/memory/episodes.tsv`
+(`ai/episodes.rs`): when, the path that answered it (`reflex`, `model`,
+`model+tools`), the Juhan (`general` until phase C), the model, tools used
+(`encyclopedia` when Wikipedia was consulted), whether memory facts were in
+the prompt, prompt and generated tokens, time, package energy and the
+outcome (`answered`, `no answer`, `stopped`, `error`; a later `llm good` or
+`llm bad` adds a rating line). Energy is the difference of the CPU's RAPL
+package counter over the request, accumulated across the counter's
+wrap-around (`sys::telemetry::energy_uj`); it covers the whole package,
+idle and the UI included, and is absent under a hypervisor. Records are
+made on the AI cores and written by the UI core; the file keeps its newest
+~1.5 MB. `llm episodes` and the Learning Center's EFFICIENCY panel show the
+share answered without the model, time and energy per request by path, and
+Wh per successful request. These numbers decide the later phases.
+

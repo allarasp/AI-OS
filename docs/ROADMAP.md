@@ -31,7 +31,9 @@ One list; everything else waits. Each step is measured, and on the
 EliteDesk where the hardware matters.
 
 **Now (QEMU and host tests):**
-1. Juku's measurement record (phase A of decision 10).
+1. Juku's measurement record (phase A of decision 10): first version done
+   2026-12-10 (episodes, `llm episodes`, Learning Center); real watts need
+   the EliteDesk.
 2. Memory first: facts answered from retrieval, an answer cache, searchable
    past conversations (phase B).
 3. Juhans: about 10 specialist profiles with test sets, native routing and

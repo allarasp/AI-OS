@@ -93,6 +93,7 @@ pub fn log_chat(line: String) {
 
 /// Main loop (UI core): execute a pending tool call, flush the chat log.
 pub fn poll() {
+    super::episodes::flush();
     let lines = core::mem::take(&mut *LOG.lock());
     if !lines.is_empty() {
         let vol = super::knowledge::data_vol();

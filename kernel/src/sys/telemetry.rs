@@ -29,6 +29,10 @@ pub struct Telemetry {
     last_aperf: Option<(u64, u64)>,
     last_energy: Option<u64>,
     energy_unit_uj: Option<f32>,
+    /// cumulative package energy (raw units) and the counter's last value,
+    /// for per-request energy (the 32-bit counter wraps every few hours)
+    acc: u64,
+    acc_last: Option<u64>,
     tj_max: Option<u32>,
     pub samples: u64,
 }
@@ -44,6 +48,8 @@ pub static TELEMETRY: IrqLock<Telemetry> = IrqLock::new(Telemetry {
     last_aperf: None,
     last_energy: None,
     energy_unit_uj: None,
+    acc: 0,
+    acc_last: None,
     tj_max: None,
     samples: 0,
 });
@@ -63,6 +69,7 @@ pub fn init() {
         1_000_000.0 / (1u64 << esu) as f32
     });
     t.last_energy = msr::read_safe(msr::MSR_PKG_ENERGY_STATUS).map(|v| v & 0xffff_ffff);
+    t.acc_last = t.last_energy;
     t.last_aperf = aperf_mperf();
 }
 
@@ -70,8 +77,26 @@ fn aperf_mperf() -> Option<(u64, u64)> {
     Some((msr::read_safe(msr::IA32_APERF)?, msr::read_safe(msr::IA32_MPERF)?))
 }
 
+fn accumulate(t: &mut Telemetry) -> Option<f64> {
+    let unit = t.energy_unit_uj?;
+    let last = t.acc_last?;
+    let e = msr::read_safe(msr::MSR_PKG_ENERGY_STATUS)? & 0xffff_ffff;
+    t.acc += if e >= last { e - last } else { e + (1u64 << 32) - last };
+    t.acc_last = Some(e);
+    Some(t.acc as f64 * unit as f64)
+}
+
+/// Package energy used since boot, in microjoules (None when the CPU's
+/// RAPL counter is unavailable or untrusted, e.g. under a hypervisor).
+/// Callable from any core; the difference of two readings is the energy
+/// of what ran in between (the whole package, idle included).
+pub fn energy_uj() -> Option<f64> {
+    accumulate(&mut TELEMETRY.lock())
+}
+
 pub fn sample() {
     let mut t = TELEMETRY.lock();
+    let _ = accumulate(&mut t);
     let now = crate::arch::rdtsc();
     let idle = IDLE_CYCLES.load(Ordering::Relaxed);
     let dt = now.saturating_sub(t.last_tsc).max(1);
