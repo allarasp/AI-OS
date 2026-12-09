@@ -88,6 +88,7 @@ fn llm(rest: &str) -> Outcome {
             Ok("conversation cleared".into())
         }
         "bench" => local::submit(local::Req::Bench).map(|_| "benchmarking the local model...".to_string()),
+        "kbench" => local::submit(local::Req::KBench).map(|_| "measuring the matrix kernels...".to_string()),
         "learn" => local::submit(local::Req::Learn { auto: false }).map(|_| "learning the verified facts on the AI cores (progress: 'open learning')...".to_string()),
         "rollback" => local::submit(local::Req::Rollback).map(|_| "rolling back the last learned version...".to_string()),
         "install" => {

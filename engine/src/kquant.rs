@@ -248,9 +248,21 @@ pub fn dot_q4k_q8k(w: &[u8], a: &[(&[i8], &[f32], &[i16])], out: &mut [f32]) {
 
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn dot_q4k_q8k_avx2(w: &[u8], a: &[(&[i8], &[f32], &[i16])], out: &mut [f32]) {
-    let n = a.len();
+    match a.len() {
+        4 => dot_q4k_q8k_n::<4>(w, a, out),
+        3 => dot_q4k_q8k_n::<3>(w, a, out),
+        2 => dot_q4k_q8k_n::<2>(w, a, out),
+        _ => dot_q4k_q8k_n::<1>(w, a, out),
+    }
+}
+
+/// Q4_K row x NT Q8_K rows (NT constant: the sums stay in registers).
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_q4k_q8k_n<const NT: usize>(w: &[u8], a: &[(&[i8], &[f32], &[i16])], out: &mut [f32]) {
+    let n = NT;
+    let xs: [*const i8; NT] = core::array::from_fn(|t| a[t].0.as_ptr());
     let m4 = _mm256_set1_epi8(0x0F);
-    let mut acc = [_mm256_setzero_ps(); 4];
+    let mut acc = [_mm256_setzero_ps(); NT];
     for bi in 0..a[0].1.len() {
         let b = w.as_ptr().add(bi * 144);
         let dd = _mm_cvtph_ps(_mm_cvtsi32_si128((b as *const i32).read_unaligned()));
@@ -258,14 +270,14 @@ unsafe fn dot_q4k_q8k_avx2(w: &[u8], a: &[(&[i8], &[f32], &[i16])], out: &mut [f
         let (sc, mn) = unpack_scales(core::slice::from_raw_parts(b.add(4), 12));
         // mins: one 16 x i16 multiply-add per token instead of 8 scalar ones
         let mn16 = mins16(&mn);
-        let mut sumi = [_mm256_setzero_si256(); 4];
+        let mut sumi = [_mm256_setzero_si256(); NT];
         for j in 0..4 {
             let qv = _mm256_loadu_si256(b.add(16 + j * 32) as *const __m256i);
             let lo = _mm256_and_si256(qv, m4);
             let hi = _mm256_and_si256(_mm256_srli_epi16(qv, 4), m4);
             let (s0, s1) = (_mm256_set1_epi16(sc[2 * j] as i16), _mm256_set1_epi16(sc[2 * j + 1] as i16));
             for t in 0..n {
-                let xp = a[t].0.as_ptr().add(bi * 256 + j * 64) as *const __m256i;
+                let xp = xs[t].add(bi * 256 + j * 64) as *const __m256i;
                 let p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(lo, _mm256_loadu_si256(xp)), s0);
                 let p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(hi, _mm256_loadu_si256(xp.add(1))), s1);
                 sumi[t] = _mm256_add_epi32(sumi[t], _mm256_add_epi32(p0, p1));
@@ -317,16 +329,29 @@ pub fn dot_q6k_q8k(w: &[u8], a: &[(&[i8], &[f32], &[i16])], out: &mut [f32]) {
     }
 }
 
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn dot_q6k_q8k_avx2(w: &[u8], a: &[(&[i8], &[f32], &[i16])], out: &mut [f32]) {
-    let nt = a.len();
+    match a.len() {
+        4 => dot_q6k_q8k_n::<4>(w, a, out),
+        3 => dot_q6k_q8k_n::<3>(w, a, out),
+        2 => dot_q6k_q8k_n::<2>(w, a, out),
+        _ => dot_q6k_q8k_n::<1>(w, a, out),
+    }
+}
+
+/// Q6_K row x NT Q8_K rows; NT is a constant so the per-token sums stay
+/// in registers.
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_q6k_q8k_n<const NT: usize>(w: &[u8], a: &[(&[i8], &[f32], &[i16])], out: &mut [f32]) {
+    let nt = NT;
+    let xs: [*const i8; NT] = core::array::from_fn(|t| a[t].0.as_ptr());
     let m4 = _mm256_set1_epi8(0x0F);
     let m2 = _mm256_set1_epi8(3);
-    let mut acc = [_mm256_setzero_ps(); 4];
+    let mut acc = [_mm256_setzero_ps(); NT];
     for bi in 0..a[0].1.len() {
         let b = w.as_ptr().add(bi * 210);
-        let dw = f16_to_f32(u16::from_le_bytes([*b.add(208), *b.add(209)]));
-        let mut sumi = [_mm256_setzero_si256(); 4];
+        let dw = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((b.add(208) as *const u16).read_unaligned() as i32)));
+        let mut sumi = [_mm256_setzero_si256(); NT];
         for n in 0..2 {
             let ql_a = _mm256_loadu_si256(b.add(n * 64) as *const __m256i);
             let ql_b = _mm256_loadu_si256(b.add(n * 64 + 32) as *const __m256i);
@@ -341,7 +366,7 @@ unsafe fn dot_q6k_q8k_avx2(w: &[u8], a: &[(&[i8], &[f32], &[i16])], out: &mut [f
             for (r, qr) in q.iter().enumerate() {
                 let s = _mm256_set_m128i(_mm_set1_epi16(*sc.add(2 * r + 1) as i16), _mm_set1_epi16(*sc.add(2 * r) as i16));
                 for t in 0..nt {
-                    let x = _mm256_loadu_si256(a[t].0.as_ptr().add(bi * 256 + n * 128 + r * 32) as *const __m256i);
+                    let x = _mm256_loadu_si256(xs[t].add(bi * 256 + n * 128 + r * 32) as *const __m256i);
                     sumi[t] = _mm256_add_epi32(sumi[t], _mm256_madd_epi16(_mm256_maddubs_epi16(*qr, x), s));
                 }
             }

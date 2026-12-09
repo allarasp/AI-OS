@@ -441,6 +441,46 @@ fn main() {
             std::fs::write(&a[3], &out).unwrap();
             println!("wrote {} ({} bytes)", a[3], out.len());
         }
+        "kbench" => {
+            // aiengine kbench <model> [--b 120] [-t threads]
+            static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            let m = load(&a[2]);
+            let now = || START.get_or_init(Instant::now).elapsed().as_nanos() as u64;
+            for l in aios_engine::kbench::run(&pool, &m, arg(&a, "--b", 120), &now) {
+                println!("{}", l);
+            }
+        }
+        "l1bench" => {
+            // kernel speed with weights and activations in L1 (8 rows, 4 tokens)
+            let m = load(&a[2]);
+            let w = &m.layers[12].gate;
+            let x: Vec<f32> = (0..4 * w.cols).map(|i| ((i * 7919) % 1000) as f32 / 1000.0 - 0.5).collect();
+            let qa = aios_engine::kquant::Q8K::new(&x, 4, w.cols);
+            let rows: Vec<&[u8]> = (0..8).map(|r| w.row(r)).collect();
+            let act: [(&[i8], &[f32], &[i16]); 4] = core::array::from_fn(|i| qa.row(i));
+            let mut res = [0f32; 4];
+            let reps = 20000;
+            let t = Instant::now();
+            let mut sink = 0f32;
+            for i in 0..reps {
+                aios_engine::kquant::dot_q4k_q8k(rows[i % 8], &act, &mut res);
+                sink += res[0];
+            }
+            let s = t.elapsed().as_secs_f64();
+            println!("Q4K in L1: {:.1} GMAC/s ({})", (reps * 4 * w.cols) as f64 / s / 1e9, sink);
+            let w = &m.layers[12].down;
+            let x: Vec<f32> = (0..4 * w.cols).map(|i| ((i * 7919) % 1000) as f32 / 1000.0 - 0.5).collect();
+            let qa = aios_engine::kquant::Q8K::new(&x, 4, w.cols);
+            let rows: Vec<&[u8]> = (0..2).map(|r| w.row(r)).collect();
+            let act: [(&[i8], &[f32], &[i16]); 4] = core::array::from_fn(|i| qa.row(i));
+            let t = Instant::now();
+            for i in 0..reps / 4 {
+                aios_engine::kquant::dot_q6k_q8k(rows[i % 2], &act, &mut res);
+                sink += res[0];
+            }
+            let s = t.elapsed().as_secs_f64();
+            println!("Q6K in L1: {:.1} GMAC/s ({})", (reps / 4 * 4 * w.cols) as f64 / s / 1e9, sink);
+        }
         "dqbench" => {
             // aiengine dqbench <model>: single-thread dequantization speed per type
             let m = load(&a[2]);

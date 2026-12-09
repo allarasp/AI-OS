@@ -336,3 +336,26 @@ fn gemm_matches_naive() {
         }
     }
 }
+
+#[test]
+fn vector_exp_and_silu_are_accurate() {
+    let xs: Vec<f32> = (0..20001).map(|i| -80.0 + i as f32 * 0.008).collect();
+    let mut e = xs.clone();
+    aios_engine::kernels::exp_shift_sum(&mut e, 0.0);
+    let mut worst = 0f32;
+    for (i, &x) in xs.iter().enumerate() {
+        let r = libm::expf(x);
+        worst = worst.max(((e[i] - r) / r).abs());
+    }
+    assert!(worst < 1e-6, "exp8 worst relative error {}", worst);
+    let g: Vec<f32> = (0..4001).map(|i| -20.0 + i as f32 * 0.01).collect();
+    let u = vec![1.0f32; g.len()];
+    let mut a = g.clone();
+    aios_engine::kernels::silu_mul(&mut a, &u);
+    let mut ws = 0f32;
+    for (i, &x) in g.iter().enumerate() {
+        let r = x / (1.0 + libm::expf(-x));
+        ws = ws.max((a[i] - r).abs() / r.abs().max(1e-3));
+    }
+    assert!(ws < 1e-5, "silu worst error {}", ws);
+}

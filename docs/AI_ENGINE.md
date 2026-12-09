@@ -243,6 +243,23 @@ step after the 1314-token system prompt on 3 threads went from 57 s to
 | adapters | 2.6 s | 0.5 s | LoRA forward/backward as parallel GEMMs (generation keeps the direct path) |
 | forward matmul | 6.2 s | ~5 s | 8 weight rows per group reuse 4 tokens' activations from L1 (prompt processing on the EliteDesk 9.9 -> 10.8 tok/s) |
 
+**Second round (same day).** `llm kbench` (and `aiengine kbench`) measure
+the matrix kernels on the machine itself. On the EliteDesk it showed the
+Q6_K forward kernel (half of the layers' V and FFN-down weights and the
+output layer in Q4_K_M) at 17 GMAC/s against 52 for Q4_K: its token count
+was a run-time value, so the per-token sums lived in memory, and its block
+scale went through a software f16 conversion. With the token count as a
+const generic and F16C: 43-44 GMAC/s; the whole forward 27 -> 47 GMAC/s
+(identical perplexity and tokens). Chat prompt processing on the EliteDesk:
+9.9 -> 18.7 tok/s. The per-token loops of the training step (norms, RoPE,
+q/k-norm backward, SiLU and its backward, residuals, the loss softmax) now
+run on all AI cores with the vector `exp8` and without per-head
+allocations (1.75 s -> 0.3 s per step). Training on the EliteDesk: 6.0-6.3
+tokens/s with the service core helping (2.1 at first). Note: the int8
+activation rounding makes the forward sensitive to any change in the order
+of additions; loss and gradient move by up to a few percent between
+equally valid versions (the gradient checks stay exact).
+
 Evaluation rounds (~14 min for ~100 items) now run after 45 minutes of
 training (`learn_eval_min`) instead of every 60 steps, and the Learning
 Center shows the speed of the last 30 steps. Next: the backward and forward

@@ -44,6 +44,8 @@ pub enum Req {
     /// greedy completion of raw text (no chat template); tokens are logged
     Raw { text: String, n: usize },
     Bench,
+    /// matrix kernel speeds (forward int8, backward f32) on the AI cores
+    KBench,
     /// import a training package (ZIP, folder, JSONL, text) and learn it
     Import { vol: usize, path: String },
     /// learn this imported package from now on
@@ -172,7 +174,7 @@ pub fn submit(r: Req) -> Result<(), String> {
             s.cores = n;
         });
     }
-    if matches!(r, Req::Chat { .. } | Req::Raw { .. } | Req::Bench) && super::knowledge::LEARN.lock().active {
+    if matches!(r, Req::Chat { .. } | Req::Raw { .. } | Req::Bench | Req::KBench) && super::knowledge::LEARN.lock().active {
         PREEMPT.store(true, Ordering::Release);
     }
     QUEUE.lock().push_back(r);
@@ -413,6 +415,20 @@ fn leader(_cpu: usize, _arg: u64) {
             },
             Req::Bench => match cur.as_mut() {
                 Some(l) => bench(&pool, l),
+                None => post(Entry::new(Kind::Warn, "local AI", vec!["no model loaded".into()])),
+            },
+            Req::KBench => match cur.as_ref() {
+                Some(l) => {
+                    let now = || {
+                        let hz = crate::time::tsc_hz().max(1);
+                        (crate::arch::rdtsc() as u128 * 1_000_000_000 / hz as u128) as u64
+                    };
+                    let lines = aios_engine::kbench::run(&pool, &l.m, 120, &now);
+                    for x in &lines {
+                        crate::info!("kbench: {}", x);
+                    }
+                    post(Entry::new(Kind::Good, "matrix kernels", lines));
+                }
                 None => post(Entry::new(Kind::Warn, "local AI", vec!["no model loaded".into()])),
             },
             Req::Import { vol, path } => {

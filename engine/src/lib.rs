@@ -8,6 +8,7 @@
 
 extern crate alloc;
 
+pub mod kbench;
 pub mod cpu;
 pub mod f16;
 pub mod gguf;

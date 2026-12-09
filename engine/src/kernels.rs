@@ -902,3 +902,125 @@ unsafe fn gemm_kern<const MR: usize, const NV: usize>(k: usize, a: *const f32, l
         }
     }
 }
+
+// ------------------------------------------- vector helpers for training
+
+/// x *= s; returns max(x).
+pub fn scale_max(x: &mut [f32], s: f32) -> f32 {
+    if cpu::avx2() {
+        unsafe { scale_max_avx2(x, s) }
+    } else {
+        x.iter_mut().fold(f32::NEG_INFINITY, |m, v| {
+            *v *= s;
+            m.max(*v)
+        })
+    }
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn scale_max_avx2(x: &mut [f32], s: f32) -> f32 {
+    let n = x.len();
+    let sv = _mm256_set1_ps(s);
+    let mut mv = _mm256_set1_ps(f32::NEG_INFINITY);
+    let mut i = 0;
+    while i + 8 <= n {
+        let v = _mm256_mul_ps(_mm256_loadu_ps(x.as_ptr().add(i)), sv);
+        _mm256_storeu_ps(x.as_mut_ptr().add(i), v);
+        mv = _mm256_max_ps(mv, v);
+        i += 8;
+    }
+    let mut lanes = [0f32; 8];
+    _mm256_storeu_ps(lanes.as_mut_ptr(), mv);
+    let mut m = lanes.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+    while i < n {
+        x[i] *= s;
+        m = m.max(x[i]);
+        i += 1;
+    }
+    m
+}
+
+/// x = e^(x - shift); returns the sum.
+pub fn exp_shift_sum(x: &mut [f32], shift: f32) -> f32 {
+    if cpu::avx2() {
+        unsafe { exp_affine_avx2(x, None, 1.0, shift) }
+    } else {
+        x.iter_mut().fold(0.0, |s, v| {
+            *v = libm::expf(*v - shift);
+            s + *v
+        })
+    }
+}
+
+/// p = e^(p * scale - shift); returns sum(p * d).
+pub fn exp_affine_dot(p: &mut [f32], d: &[f32], scale: f32, shift: f32) -> f32 {
+    if cpu::avx2() {
+        unsafe { exp_affine_avx2(p, Some(d), scale, shift) }
+    } else {
+        let mut s = 0f32;
+        for (v, &g) in p.iter_mut().zip(d) {
+            *v = libm::expf(*v * scale - shift);
+            s += *v * g;
+        }
+        s
+    }
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn exp_affine_avx2(x: &mut [f32], d: Option<&[f32]>, scale: f32, shift: f32) -> f32 {
+    let n = x.len();
+    let (sv, hv) = (_mm256_set1_ps(scale), _mm256_set1_ps(shift));
+    let mut acc = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 8 <= n {
+        let e = exp8(_mm256_fmsub_ps(_mm256_loadu_ps(x.as_ptr().add(i)), sv, hv));
+        _mm256_storeu_ps(x.as_mut_ptr().add(i), e);
+        acc = match d {
+            Some(d) => _mm256_fmadd_ps(e, _mm256_loadu_ps(d.as_ptr().add(i)), acc),
+            None => _mm256_add_ps(acc, e),
+        };
+        i += 8;
+    }
+    let mut s = hsum(acc);
+    while i < n {
+        x[i] = libm::expf(x[i] * scale - shift);
+        s += x[i] * d.map(|d| d[i]).unwrap_or(1.0);
+        i += 1;
+    }
+    s
+}
+
+/// act = silu(g) * u
+pub fn silu_mul_to(g: &[f32], u: &[f32], act: &mut [f32]) {
+    act.copy_from_slice(g);
+    silu_mul(act, u);
+}
+
+/// Backward of act = silu(g) * u: du = dact * silu(g), dg = dact * u * silu'(g).
+pub fn silu_back(g: &[f32], u: &[f32], dact: &[f32], dg: &mut [f32], du: &mut [f32]) {
+    let n = g.len();
+    let mut i = 0;
+    if cpu::avx2() {
+        unsafe {
+            let one = _mm256_set1_ps(1.0);
+            let neg = _mm256_set1_ps(-0.0);
+            while i + 8 <= n {
+                let gv = _mm256_loadu_ps(g.as_ptr().add(i));
+                let sg = _mm256_div_ps(one, _mm256_add_ps(one, exp8(_mm256_xor_ps(gv, neg))));
+                let da = _mm256_loadu_ps(dact.as_ptr().add(i));
+                _mm256_storeu_ps(du.as_mut_ptr().add(i), _mm256_mul_ps(da, _mm256_mul_ps(gv, sg)));
+                // dact * u * sg * (1 + g (1 - sg))
+                let t = _mm256_fmadd_ps(gv, _mm256_sub_ps(one, sg), one);
+                let v = _mm256_mul_ps(_mm256_mul_ps(da, _mm256_loadu_ps(u.as_ptr().add(i))), _mm256_mul_ps(sg, t));
+                _mm256_storeu_ps(dg.as_mut_ptr().add(i), v);
+                i += 8;
+            }
+        }
+    }
+    while i < n {
+        let sg = 1.0 / (1.0 + libm::expf(-g[i]));
+        du[i] = dact[i] * g[i] * sg;
+        dg[i] = dact[i] * u[i] * sg * (1.0 + g[i] * (1.0 - sg));
+        i += 1;
+    }
+}
