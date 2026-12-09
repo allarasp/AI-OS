@@ -57,6 +57,7 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "aios-engine",
+ "aios-wlan",
  "embedded-io-async",
  "embedded-tls",
  "fontdue",
@@ -71,6 +72,15 @@ dependencies = [
  "zune-core",
  "zune-jpeg",
  "zune-png",
+]
+
+[[package]]
+name = "aios-wlan"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "hmac",
+ "sha1",
 ]
 
 [[package]]
@@ -763,6 +773,17 @@ dependencies = [
  "generic-array",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "sha1"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest",
 ]
 
 [[package]]

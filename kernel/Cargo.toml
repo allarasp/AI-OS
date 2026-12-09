@@ -28,6 +28,7 @@ zune-core = { version = "0.4", default-features = false }
 libm = "0.2"
 fontdue = { version = "0.9", default-features = false, features = ["hashbrown"] }
 aios-engine = { path = "../engine" }
+aios-wlan = { path = "../wlan" }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 
 [profile.release]
