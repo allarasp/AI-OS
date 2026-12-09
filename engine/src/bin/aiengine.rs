@@ -428,7 +428,7 @@ fn main() {
             println!("perplexity {:.4} over {} tokens ({:.1}s)", (nll / cnt as f64).exp(), cnt, t.elapsed().as_secs_f64());
         }
         "mktiny" => {
-            // aiengine mktiny <donor.gguf> <out.gguf> [--layers 2 --dim 128 --ff 384]
+            // aiengine mktiny <donor.gguf> <out.gguf> [--layers 2 --dim 128 --ff 384 --name "..."]
             let g = if a[2] == "bytes" {
                 aios_engine::synth::byte_vocab()
             } else {
@@ -437,7 +437,8 @@ fn main() {
             };
             let dim = arg(&a, "--dim", 128usize);
             let shape = aios_engine::synth::Shape { layers: arg(&a, "--layers", 2), dim, heads: 4, kv_heads: 2, head_dim: dim / 4, ff: arg(&a, "--ff", dim * 3), ctx: 4096 };
-            let out = aios_engine::synth::random_qwen3(&g, &shape, "AIOS tiny test", arg(&a, "--seed", 7));
+            let name = a.iter().position(|x| x == "--name").and_then(|i| a.get(i + 1)).map(|s| s.as_str()).unwrap_or("AIOS tiny test");
+            let out = aios_engine::synth::random_qwen3(&g, &shape, name, arg(&a, "--seed", 7));
             std::fs::write(&a[3], &out).unwrap();
             println!("wrote {} ({} bytes)", a[3], out.len());
         }

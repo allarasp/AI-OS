@@ -26,6 +26,9 @@ ENGINE = "engine/target/release/aiengine"
 subprocess.run(["cargo", "build", "--release", "--features", "std", "--manifest-path", "engine/Cargo.toml"], check=True, capture_output=True)
 model = os.path.join(OUT, "tiny.gguf")
 subprocess.run([ENGINE, "mktiny", "bytes", model, "--layers", "2", "--dim", "128"], check=True, capture_output=True)
+# a second model (another name): switching keeps each model's progress
+model2 = os.path.join(OUT, "tiny2.gguf")
+subprocess.run([ENGINE, "mktiny", "bytes", model2, "--layers", "2", "--dim", "128", "--name", "AIOS tiny two", "--seed", "11"], check=True, capture_output=True)
 
 
 def rec(q, a, ch, split, **kw):
@@ -50,7 +53,8 @@ if os.path.exists(models):
 open(models, "wb").close()
 os.truncate(models, 128 << 20)
 subprocess.run(["mformat", "-F", "-v", "MODELS", "-i", models, "::"], check=True)
-subprocess.run(["mmd", "-i", models, "::/aios", "::/aios/models", "::/aios/learn"], check=True)
+subprocess.run(["mmd", "-i", models, "::/aios", "::/aios/models", "::/aios/learn", "::/aios/other"], check=True)
+subprocess.run(["mcopy", "-i", models, model2, "::/aios/other/tiny2.gguf"], check=True)
 subprocess.run(["mcopy", "-i", models, model, "::/aios/models/tiny.gguf"], check=True)
 subprocess.run(["mcopy", "-i", models, pkg, "::/aios/learn/pkg.zip"], check=True)
 EXTRA = ["-drive", f"format=raw,file={models},if=none,id=models", "-device", "ide-hd,drive=models,bus=ide.1"]
@@ -137,6 +141,18 @@ for _ in range(600):
     time.sleep(1)
 if not more or min(more) != at + 1:
     fails.append(f"continued at {min(more) if more else None}, expected {at + 1}")
+# another model: it starts the package anew, the first model's progress is
+# set aside; back on the first model, its progress is back
+n0 = len(re.findall(r"learn: step \d+ chapter", vm.log()))
+vm.type("llm load 1:/aios/other/tiny2.gguf\n")
+if not wait(vm, r"model changed from AIOS tiny test to AIOS tiny two; it starts the package from the beginning", 300):
+    fails.append("switch to a second model")
+vm.type("llm load\n")
+if not wait(vm, r"model is AIOS tiny test; its earlier progress with this model is back", 300):
+    fails.append("switch back")
+back = wait(vm, r"learn: resumed pkg at step (\d+)", 300)
+if len(back) < 2 or int(back[-1]) < at:
+    fails.append(f"progress after switching back: {back}")
 # the UI core lends its idle time (no wait for the test) ...
 vm.type("set ui_ai_idle_min=0\n")
 vm.type("set learn_prof=on\n")

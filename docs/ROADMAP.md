@@ -187,6 +187,97 @@ is months of work for at most about 2x on prompt processing and training.
 The CPU training kernels (step 2) come first; the engine keeps a backend
 boundary so a discrete GPU can be added on other machines.
 
+### 8. Juku is not the model (plan, 2026-12-09)
+
+Juku is the AI's identity; the language model is its replaceable reasoning
+engine. A model change must never lose what Juku has learned, so learning
+lives in two layers:
+
+* **Juku's record (model-independent, text, kept forever).** Already true
+  today: verified facts with their sources (`/aios/memory/facts.tsv`),
+  answers the user rated good (`examples.tsv`), Claude's answers
+  (`claude.tsv`), conversations (`chats.log`), training packages with their
+  originals (`/aios/learn/`), the adapter history with what each version
+  learned (`registry.tsv`, facts per version). None of it is tied to Qwen.
+* **The model's state (model-specific, rebuildable).** LoRA adapters,
+  optimizer moments, replay answers, prompt caches, package progress.
+  Adapters are tagged with their model; a package's progress is kept per
+  model (`job@<model>.json`, `state@<model>.bin`, `replay@<model>.jsonl`,
+  done 2026-12-09), so switching to a new model and back loses nothing.
+
+What happens on a model change today: the new model has no adapter, so
+every verified fact is retrained by idle learning and every package starts
+from its first chapter: the record is the curriculum. What is still
+missing, to be built when a second real model arrives (it needs two models
+to test with):
+
+1. **Model fingerprint** instead of the name (architecture, dimensions,
+   tokenizer hash, file hash), so two quantizations of a model are told apart.
+2. **Juku's exam.** A fixed, model-independent evaluation built from the
+   record: fact questions, package eval sets, OS-skill and tool-use tasks,
+   the user's rated examples. Run on the old and the new model, it shows
+   what the new model already knows (skip it) and what it lacks (the
+   migration curriculum), and later shows whether the migration worked.
+3. **Distillation before the switch.** While the old model is still loaded,
+   it answers the curriculum's questions (and its replay prompts); the
+   answers are stored as text in the record. Text works across any two
+   models (sequence-level distillation). Models with the same tokenizer
+   (the Qwen3 family) can also use the teacher's top-k token probabilities,
+   which teach more per example.
+4. **Lessons, not just data.** Corrections ("llm bad", a user's fix),
+   failures and what fixed them are kept as short lessons in the record,
+   so a new model is trained on them too.
+
+Worth doing now: only the part that prevents loss (per-model progress,
+done). The rest is built with the first model change, probably the MoE
+teacher below.
+
+### 9. Models larger than RAM (evaluation, 2026-12-09)
+
+The limit is not compute but bytes per token: a weight that is not in RAM
+has to come from the SSD for every token that uses it. The EliteDesk's SATA
+SSD reads at most about 0.5 GB/s (SATA III; our AHCI driver's real rate is
+still to be measured), RAM about 25-30 GB/s. Estimates for 12 GB of RAM
+(about 9 GB left for weights):
+
+| Model (Q4) | File | Read per token | Not in RAM | Estimate |
+|---|---|---|---|---|
+| Dense 60 GB (about 110B) | 60 GB | 60 GB | about 51 GB | about 100 s per token: unusable |
+| Qwen3-30B-A3B (MoE, 128 experts, 8 active) | about 18.6 GB | about 2 GB | experts partly | about 1 token/s; all in RAM with 32 GB: about 6 tokens/s |
+| Qwen3-Next-80B-A3B (512 experts, 10 active, linear attention) | about 45 GB | about 1.5 GB | most experts | about 0.5 tokens/s, plus new attention kernels |
+| GPT-OSS-120B (MXFP4, 5.1B active) | about 63 GB | about 3 GB | most experts | about 0.2 tokens/s, plus MXFP4 and sliding-window attention |
+
+Conclusions:
+
+* **Dense models larger than RAM are not worth it** on this machine:
+  streaming layer by layer cannot beat the SSD's bandwidth, and prefetching
+  only hides compute time, which is small by comparison.
+* **MoE models are.** Only a few experts are used per token, usage is
+  skewed, and a usage-driven expert cache in RAM turns most reads into hits.
+  Qwen3-30B-A3B is the right first target: same tokenizer and nearly the
+  same architecture as today's Qwen3-4B (attention is unchanged; the FFN
+  becomes a router plus experts), so it can teach the 4B token by token.
+* **Throughput, not latency.** A slow model is useful as an overnight
+  teacher: generating for many questions at once shares each expert read
+  among all of them (the FlexGen idea), so the SSD cost per answer falls
+  with the batch size. Interactive chat stays on the fast model.
+* **The cheapest speed-up is RAM.** The 800 G2 DM takes 2 x 16 GB DDR4
+  SO-DIMMs; with 32 GB, Qwen3-30B-A3B fits completely and runs at about 4B
+  speed (it reads about 2 GB per token, like the 4B).
+
+Plan, after Wi-Fi and video, in this order: (1) measure the AHCI read rate
+with deep queues (NCQ) and large requests; (2) `qwen3moe` in the engine
+(router, experts as separate tensors, batched expert GEMMs); (3) a weight
+residency manager in the kernel: weights addressed by tensor and expert,
+resident set chosen by measured usage (frequency plus recency), budgeted
+against the rest of the system, asynchronous reads on the service core
+with double buffering; (4) teacher mode at night: batch generation for
+Juku's curriculum, answers saved to the record, the 4B trained on them; (5)
+a router that picks the model by task difficulty and free resources.
+Speculative work (predicting the next layer's experts as PowerInfer
+predicts active neurons, LLM in a Flash's row-column bundling) only once the
+simple cache is measured.
+
 ## Milestones
 
 | # | Milestone | Contents |

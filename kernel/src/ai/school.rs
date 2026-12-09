@@ -314,6 +314,62 @@ fn job_path(id: &str, f: &str) -> String {
     format!("{}/{}", packages::dir(id), f)
 }
 
+/// The files of a job that belong to one model: its progress, its adapter
+/// and optimizer state, and its own answers kept for replay.
+const MODEL_FILES: [&str; 3] = ["job.json", "state.bin", "replay.jsonl"];
+
+fn model_slug(model: &str) -> String {
+    let s: String = model.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+    s.split('-').filter(|w| !w.is_empty()).collect::<Vec<_>>().join("-").chars().take(48).collect()
+}
+
+/// A job's progress is per model: when the model changes, the previous
+/// model's files are set aside under its name (`job@<model>.json`, ...)
+/// and the new model's are brought back if it learned this package
+/// before, so switching models (and back) never loses learning. A model
+/// without saved files starts the package from the beginning: that is
+/// how a new model relearns what Juku learned before.
+fn switch_model(vol: usize, id: &str, model: &str) {
+    let prev = crate::fs::read(vol, &job_path(id, "job.json")).ok().and_then(|b| Progress::from_json(&String::from_utf8_lossy(&b))).map(|p| p.model);
+    if prev.as_deref() == Some(model) {
+        return;
+    }
+    let keyed = |m: &str, f: &str| {
+        let (stem, ext) = f.split_once('.').unwrap_or((f, ""));
+        job_path(id, &format!("{}@{}.{}", stem, model_slug(m), ext))
+    };
+    // the files there belong to another model: set them aside under its name
+    if let Some(prev) = prev.as_deref().filter(|p| !p.is_empty()) {
+        for f in MODEL_FILES {
+            let from = job_path(id, f);
+            if crate::fs::size(vol, &from).is_ok() {
+                let to = keyed(prev, f);
+                let _ = crate::fs::delete(vol, &to);
+                if let Err(e) = crate::fs::rename(vol, &from, &to) {
+                    crate::warn!("learn: could not set aside {} of {}: {}", f, prev, e);
+                }
+            }
+        }
+    }
+    // this model learned the package before (even if the last model never
+    // saved anything): bring its files back
+    let mut back = 0;
+    for f in MODEL_FILES {
+        let k = keyed(model, f);
+        if crate::fs::size(vol, &k).is_ok() {
+            let _ = crate::fs::delete(vol, &job_path(id, f));
+            if crate::fs::rename(vol, &k, &job_path(id, f)).is_ok() {
+                back += 1;
+            }
+        }
+    }
+    if back > 0 {
+        crate::info!("learn: package {}: model is {}; its earlier progress with this model is back", id, model);
+    } else if let Some(prev) = prev.filter(|p| !p.is_empty()) {
+        crate::info!("learn: package {}: model changed from {} to {}; it starts the package from the beginning (the earlier model's progress is kept aside)", id, prev, model);
+    }
+}
+
 /// The package to learn: /aios/learn/active names it.
 pub fn active_id(vol: usize) -> Option<String> {
     crate::fs::read(vol, &format!("{}/active", packages::ROOT)).ok().map(|b| String::from_utf8_lossy(&b).trim().to_string()).filter(|s| !s.is_empty())
@@ -333,6 +389,7 @@ impl Job {
         let Some(id) = active_id(vol) else { return Ok(None) };
         let pkg = packages::load(vol, &id)?;
         let nch = pkg.chapters.len();
+        switch_model(vol, &id, model);
         let mut prog = crate::fs::read(vol, &job_path(&id, "job.json")).ok().and_then(|b| Progress::from_json(&String::from_utf8_lossy(&b))).filter(|p| p.model == model && p.cursor.len() == nch).unwrap_or_default();
         if prog.model.is_empty() {
             prog = Progress {
