@@ -364,6 +364,78 @@ dense models larger than RAM (decision 9), pretraining our own model.
 | F | Learning from verified results, JavaScript first | QEMU; long runs on the EliteDesk |
 | G | Teacher model (8B or streamed 30B-A3B), Juku's exam, model migration | the EliteDesk |
 
+### 11. Juku's memory and learning loop (plan, 2026-12-09)
+
+From the user's model of human learning (semantic, episodic, procedural,
+associative, working and neural memory; analyse, compare, build tools,
+verify, keep what worked). Adopted, with these engineering choices:
+
+**One store, typed records, not six systems.** Every record has a type
+(fact, episode, skill, document, lesson), its source, a confidence, usage
+counts and links to other records, all as files in Juku's record. One
+index serves all types: a keyword (BM25) index, built natively and at once
+for everything, plus embeddings. Associative memory starts as these links
+(same entity, same task, "fixed by", "contradicts"), not as a separate
+knowledge graph: graph extraction by a 4B model is error-prone and costly,
+and a graph is built only if measurement shows multi-hop questions failing.
+
+**Embeddings from a small model.** Today embeddings come from the 4B's
+hidden states: indexing 10,000 examples of about 200 tokens would take
+about a day of prompt processing (estimate). Qwen3-Embedding-0.6B (same
+architecture family the engine already runs, multilingual) cuts that about
+7x; keyword search covers everything until its embedding exists.
+
+**Episodic memory is the phase A record.** Each request already becomes an
+episode: the task, the Juhan, the path taken, tools used, energy, outcome,
+and what fixed a failure. "What failed last time" is retrieved with the
+task, so a mistake is not repeated.
+
+**Where new information goes: rules first, a cost model second, the model
+last.** Asking the 4B to classify each of 10,000 items would cost days.
+The source decides most cases: a confirmed statement is a fact; a finished
+task is an episode; code that passes its tests is a skill candidate; a
+document is stored and indexed. Promotion happens during idle time
+("sleep"), by expected watt-hours: knowledge used rarely stays in files
+(cheap to keep, paid per use in prompt time); something used often and
+deterministic becomes a skill (about 0 Wh per use); something used often
+but fuzzy (language, style, judgement, tool habits) is consolidated into an
+adapter, because retrieving it every time costs more than training it once.
+Humans do the same: experts do not look everything up; practice becomes
+intuition. So "files instead of training" holds for most new information
+but not for the most-used skills.
+
+**Forgetting is part of learning.** Records that are contradicted, never
+used, or superseded are archived, so retrieval stays precise; nothing is
+deleted that the user gave.
+
+**Deliberation only where it can be verified.** Generating several
+solutions and comparing them costs a full inference each. It pays where a
+verifier exists (tests, a computation engine, a checker): generate, run,
+keep what passes. Without a verifier a small model's self-judgement is
+weak, so it answers once and asks or escalates when unsure. The budget per
+task follows its value and verifiability.
+
+**Tools over memorisation.** Mathematics Juhan uses a computation engine:
+a computer algebra and numerics library running in QuickJS (math.js,
+Apache-2.0, is the first candidate: symbolic simplification and
+derivatives, units, matrices, big numbers; size and licence to be checked).
+Other Juhans get their engines the same way (a unit/physics table for
+electronics, the network tools for networking).
+
+**Working memory outside the context.** Long tasks keep a task file (goal,
+plan, steps done, results) and only the current step and its inputs go
+into the 4B's context, so tasks survive restarts and the context stays
+short.
+
+**The learning curve is measured.** Wh and time per task type are tracked
+over time; a repeated kind of task must get cheaper. If it does not, the
+learning loop is not working, whatever else improves.
+
+Changes to the phases of decision 10: phase A writes episodes in the
+record format above; phase B is the typed store with keyword index, small
+embedding model, links and forgetting; phase E adds the computation engine
+and the idle-time promotion of skills.
+
 ## Milestones
 
 | # | Milestone | State |
