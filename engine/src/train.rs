@@ -68,29 +68,42 @@ impl Lora {
         }
     }
     /// h[t] = A x[t]   (b x r)
-    fn down(&self, x: &[f32], b: usize) -> Vec<f32> {
-        let mut h = vec![0f32; b * self.r];
-        for t in 0..b {
-            let xt = &x[t * self.cols..(t + 1) * self.cols];
-            for k in 0..self.r {
-                h[t * self.r + k] = kernels::dot_f32(&self.a[k * self.cols..(k + 1) * self.cols], xt);
+    /// h[t] = A x[t]  (b x r)
+    fn down(&self, pool: &dyn Pool, x: &[f32], b: usize) -> Vec<f32> {
+        let (r, cols) = (self.r, self.cols);
+        if b < 8 {
+            // generation (one token): direct dot products, no transposes
+            let mut h = vec![0f32; b * r];
+            for t in 0..b {
+                for k in 0..r {
+                    h[t * r + k] = kernels::dot_f32(&self.a[k * cols..(k + 1) * cols], &x[t * cols..(t + 1) * cols]);
+                }
             }
+            return h;
         }
+        let at = transpose(&self.a, r, cols);
+        let mut h = vec![0f32; b * r];
+        pgemm(pool, b, r, cols, x, cols, &at, r, &mut h, r);
         h
     }
     /// y[t] += s * B h[t]
     fn up(&self, pool: &dyn Pool, h: &[f32], b: usize, s: f32, y: &mut [f32]) {
         let (rows, r) = (self.rows, self.r);
-        let yp = SyncPtr::new(y);
-        par_for(pool, rows, 256, &|rr| {
-            for o in rr {
-                let br = &self.b[o * r..(o + 1) * r];
-                for t in 0..b {
-                    let v = kernels::dot_f32(br, &h[t * r..(t + 1) * r]);
-                    unsafe { yp.add_assign(t * rows + o, s * v) };
+        if b < 8 {
+            let yp = SyncPtr::new(y);
+            par_for(pool, rows, 256, &|rr| {
+                for o in rr {
+                    let br = &self.b[o * r..(o + 1) * r];
+                    for t in 0..b {
+                        unsafe { yp.add_assign(t * rows + o, s * kernels::dot_f32(br, &h[t * r..(t + 1) * r])) };
+                    }
                 }
-            }
-        });
+            });
+            return;
+        }
+        let bt = transpose(&self.b, rows, r);
+        let hs: Vec<f32> = h[..b * r].iter().map(|v| v * s).collect();
+        pgemm(pool, b, rows, r, &hs, r, &bt, rows, y, rows);
     }
     pub fn params(&self) -> usize {
         self.a.len() + self.b.len()
@@ -358,7 +371,7 @@ impl LoraSet {
 impl Adapter for LoraSet {
     fn apply(&self, pool: &dyn Pool, layer: usize, which: Proj, x: &[f32], b: usize, out: &mut [f32]) {
         if let Some(a) = self.get(layer, which) {
-            let h = a.down(x, b);
+            let h = a.down(pool, x, b);
             a.up(pool, &h, b, self.scale(), out);
         }
     }
@@ -455,7 +468,35 @@ impl Prefix {
     }
 }
 
+/// Per-phase time of training steps (host profiling: set `PROF_CLOCK`).
+/// 0 fwd matmul, 1 fwd attention, 2 head + loss, 3 bwd matmul_t,
+/// 4 bwd attention, 5 adapters (fwd + bwd), 6 everything else.
+pub static PROF: [core::sync::atomic::AtomicU64; 7] = [const { core::sync::atomic::AtomicU64::new(0) }; 7];
+pub static PROF_CLOCK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+struct Prof {
+    clock: Option<fn() -> u64>,
+    last: u64,
+}
+
+impl Prof {
+    fn new() -> Prof {
+        let c = PROF_CLOCK.load(core::sync::atomic::Ordering::Relaxed);
+        let clock: Option<fn() -> u64> = if c == 0 { None } else { Some(unsafe { core::mem::transmute::<usize, fn() -> u64>(c) }) };
+        Prof { clock, last: clock.map(|f| f()).unwrap_or(0) }
+    }
+    #[inline]
+    fn lap(&mut self, phase: usize) {
+        if let Some(f) = self.clock {
+            let n = f();
+            PROF[phase].fetch_add(n - self.last, core::sync::atomic::Ordering::Relaxed);
+            self.last = n;
+        }
+    }
+}
+
 pub fn step_with(pool: &dyn Pool, m: &Model, lora: &mut LoraSet, prefix: Option<&Prefix>, toks: &[u32], mask: &[bool], grads: bool) -> StepStats {
+    let mut pf = Prof::new();
     let c = &m.cfg;
     let t_n = toks.len();
     let (d, hd, nh, nkv) = (c.dim, c.head_dim, c.n_head, c.n_kv);
@@ -496,12 +537,15 @@ pub fn step_with(pool: &dyn Pool, m: &Model, lora: &mut LoraSet, prefix: Option<
         for t in 0..t_n {
             lc.inv1[t] = rms_fwd(&x[t * d..(t + 1) * d], &l.attn_norm, c.eps, &mut lc.n1[t * d..(t + 1) * d]);
         }
+        pf.lap(6);
         matmul(pool, &l.wq, &lc.n1, t_n, &mut lc.q);
         matmul(pool, &l.wk, &lc.n1, t_n, &mut lc.k);
         matmul(pool, &l.wv, &lc.n1, t_n, &mut lc.v);
+        pf.lap(0);
         apply(li, Proj::Q, &lc.n1, &mut lc.q);
         apply(li, Proj::K, &lc.n1, &mut lc.k);
         apply(li, Proj::V, &lc.n1, &mut lc.v);
+        pf.lap(5);
         for t in 0..t_n {
             for (bias, v, w) in [(&l.bq, &mut lc.q, qd), (&l.bk, &mut lc.k, kvd), (&l.bv, &mut lc.v, kvd)] {
                 if let Some(bb) = bias {
@@ -529,46 +573,50 @@ pub fn step_with(pool: &dyn Pool, m: &Model, lora: &mut LoraSet, prefix: Option<
                 m.rope(s, &cs[t]);
             }
         }
-        // attention (prefix + causal), one head per work item
+        // attention (prefix + causal) as GEMMs, one head per work item
+        pf.lap(6);
         {
-            let (q, k, v) = (&lc.q, &lc.k, &lc.v);
-            let (pk, pv) = match prefix {
-                Some(p) => (&p.k[li][..], &p.v[li][..]),
-                None => (&[][..], &[][..]),
-            };
+            let kv = kv_layout(pool, prefix.map(|p| (&p.k[li][..], &p.v[li][..])), &lc.k, &lc.v, pn, t_n, nkv, hd, false);
+            let n_all = pn + t_n;
+            let (q, kt, vc) = (&lc.q, &kv.kt, &kv.vc);
             let lp = SyncPtr::new(&mut lc.lse);
             let ap = SyncPtr::new(&mut lc.att);
             par_for(pool, nh, 1, &|hs| {
-                let mut pr = vec![0f32; pn + t_n];
+                let mut sc = vec![0f32; t_n * n_all];
                 for h in hs {
                     let kvh = h / group;
+                    sc.fill(0.0);
+                    unsafe { kernels::gemm_nn(t_n, n_all, hd, q.as_ptr().add(h * hd), qd, kt[kvh].as_ptr(), n_all, sc.as_mut_ptr(), n_all) };
                     for t in 0..t_n {
-                        let qh = &q[t * qd + h * hd..t * qd + (h + 1) * hd];
                         let n = pn + t + 1;
-                        for j in 0..n {
-                            let kj = if j < pn { &pk[j * kvd + kvh * hd..j * kvd + (kvh + 1) * hd] } else { &k[(j - pn) * kvd + kvh * hd..(j - pn) * kvd + (kvh + 1) * hd] };
-                            pr[j] = kernels::dot_f32(qh, kj) * scale;
+                        let row = &mut sc[t * n_all..(t + 1) * n_all];
+                        let mut mx = f32::NEG_INFINITY;
+                        for x in row[..n].iter_mut() {
+                            *x *= scale;
+                            mx = mx.max(*x);
                         }
-                        let mx = pr[..n].iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
                         let mut sum = 0f32;
-                        for x in pr[..n].iter_mut() {
+                        for x in row[..n].iter_mut() {
                             *x = libm::expf(*x - mx);
                             sum += *x;
                         }
-                        unsafe { lp.slice(h * t_n + t, 1)[0] = mx + libm::logf(sum) };
-                        let o = unsafe { ap.slice(t * qd + h * hd, hd) };
-                        o.fill(0.0);
-                        for j in 0..n {
-                            let vj = if j < pn { &pv[j * kvd + kvh * hd..j * kvd + (kvh + 1) * hd] } else { &v[(j - pn) * kvd + kvh * hd..(j - pn) * kvd + (kvh + 1) * hd] };
-                            kernels::axpy(pr[j] / sum, vj, o);
+                        let inv = 1.0 / sum;
+                        for x in row[..n].iter_mut() {
+                            *x *= inv;
                         }
+                        row[n..].fill(0.0);
+                        unsafe { lp.write(h * t_n + t, mx + libm::logf(sum)) };
                     }
+                    unsafe { kernels::gemm_nn(t_n, hd, n_all, sc.as_ptr(), n_all, vc[kvh].as_ptr(), hd, ap.ptr().add(h * hd), qd) };
                 }
             });
         }
+        pf.lap(1);
         let mut tmp = vec![0f32; t_n * d];
         matmul(pool, &l.wo, &lc.att, t_n, &mut tmp);
+        pf.lap(0);
         apply(li, Proj::O, &lc.att, &mut tmp);
+        pf.lap(5);
         for i in 0..t_n * d {
             x[i] += tmp[i];
         }
@@ -576,20 +624,27 @@ pub fn step_with(pool: &dyn Pool, m: &Model, lora: &mut LoraSet, prefix: Option<
         for t in 0..t_n {
             lc.inv2[t] = rms_fwd(&x[t * d..(t + 1) * d], &l.ffn_norm, c.eps, &mut lc.n2[t * d..(t + 1) * d]);
         }
+        pf.lap(6);
         matmul(pool, &l.gate, &lc.n2, t_n, &mut lc.g);
         matmul(pool, &l.up, &lc.n2, t_n, &mut lc.u);
+        pf.lap(0);
         apply(li, Proj::Gate, &lc.n2, &mut lc.g);
         apply(li, Proj::Up, &lc.n2, &mut lc.u);
+        pf.lap(5);
         for i in 0..t_n * ff {
             lc.act[i] = kernels::silu(lc.g[i]) * lc.u[i];
         }
+        pf.lap(6);
         matmul(pool, &l.down, &lc.act, t_n, &mut tmp);
+        pf.lap(0);
         apply(li, Proj::Down, &lc.act, &mut tmp);
+        pf.lap(5);
         for i in 0..t_n * d {
             x[i] += tmp[i];
         }
         caches.push(lc);
     }
+    pf.lap(6);
     // loss on target rows only
     let rows: Vec<usize> = (0..t_n.saturating_sub(1)).filter(|&i| mask[i + 1]).collect();
     let nr = rows.len();
@@ -629,6 +684,7 @@ pub fn step_with(pool: &dyn Pool, m: &Model, lora: &mut LoraSet, prefix: Option<
     // ------------------------------------------------------------ backward
     let mut dnf = vec![0f32; nr * d];
     matmul_t(pool, &m.out, &logits, nr, &mut dnf, false);
+    pf.lap(2);
     drop(logits);
     let mut dx = vec![0f32; t_n * d];
     for (ri, &t) in rows.iter().enumerate() {
@@ -638,9 +694,12 @@ pub fn step_with(pool: &dyn Pool, m: &Model, lora: &mut LoraSet, prefix: Option<
         let l = &m.layers[li];
         let lc = &caches[li];
         // --- MLP: x_out = x_mid + Down(act)
+        pf.lap(6);
         let mut dact = vec![0f32; t_n * ff];
         matmul_t(pool, &l.down, &dx, t_n, &mut dact, false);
+        pf.lap(3);
         lora_back(pool, lora, li, Proj::Down, sc, &lc.act, &dx, t_n, &mut dact);
+        pf.lap(5);
         let mut dg = vec![0f32; t_n * ff];
         let mut du = vec![0f32; t_n * ff];
         for i in 0..t_n * ff {
@@ -651,10 +710,13 @@ pub fn step_with(pool: &dyn Pool, m: &Model, lora: &mut LoraSet, prefix: Option<
         }
         drop(dact);
         let mut dn2 = vec![0f32; t_n * d];
+        pf.lap(6);
         matmul_t(pool, &l.gate, &dg, t_n, &mut dn2, false);
         matmul_t(pool, &l.up, &du, t_n, &mut dn2, true);
+        pf.lap(3);
         lora_back(pool, lora, li, Proj::Gate, sc, &lc.n2, &dg, t_n, &mut dn2);
         lora_back(pool, lora, li, Proj::Up, sc, &lc.n2, &du, t_n, &mut dn2);
+        pf.lap(5);
         drop(dg);
         drop(du);
         // dx_mid = dx + rmsnorm'(dn2)
@@ -663,55 +725,85 @@ pub fn step_with(pool: &dyn Pool, m: &Model, lora: &mut LoraSet, prefix: Option<
             rms_back(&lc.x_mid[t * d..(t + 1) * d], lc.inv2[t], &l.ffn_norm, &dn2[t * d..(t + 1) * d], &mut dxm[t * d..(t + 1) * d]);
         }
         // --- attention: x_mid = x_in + O(att)
+        pf.lap(6);
         let mut datt = vec![0f32; t_n * qd];
         matmul_t(pool, &l.wo, &dxm, t_n, &mut datt, false);
+        pf.lap(3);
         lora_back(pool, lora, li, Proj::O, sc, &lc.att, &dxm, t_n, &mut datt);
+        pf.lap(5);
         let mut dq = vec![0f32; t_n * qd];
         let mut dk = vec![0f32; t_n * kvd];
         let mut dv = vec![0f32; t_n * kvd];
         {
-            let (dqp, dkp, dvp) = (SyncPtr::new(&mut dq), SyncPtr::new(&mut dk), SyncPtr::new(&mut dv));
-            let datt = &datt;
-            let (pk, pv) = match prefix {
-                Some(p) => (&p.k[li][..], &p.v[li][..]),
-                None => (&[][..], &[][..]),
-            };
-            par_for(pool, nkv, 1, &|ks| {
-                let mut dp = vec![0f32; pn + t_n];
-                let mut pr = vec![0f32; pn + t_n];
-                for kvh in ks {
-                    let kj = |j: usize| if j < pn { &pk[j * kvd + kvh * hd..j * kvd + (kvh + 1) * hd] } else { &lc.k[(j - pn) * kvd + kvh * hd..(j - pn) * kvd + (kvh + 1) * hd] };
-                    let vj = |j: usize| if j < pn { &pv[j * kvd + kvh * hd..j * kvd + (kvh + 1) * hd] } else { &lc.v[(j - pn) * kvd + kvh * hd..(j - pn) * kvd + (kvh + 1) * hd] };
-                    for h in kvh * group..(kvh + 1) * group {
+            // per head: P again from the saved log-sum-exp, then
+            // dP = dA·Vᵀ, dS = P∘(dP − rowsum(P∘dP))·scale,
+            // dQ = dS·K, dK = dSᵀ·Q and dV = Pᵀ·dA for the conversation's
+            // own positions (the prefix gets no gradient)
+            let kv = kv_layout(pool, prefix.map(|p| (&p.k[li][..], &p.v[li][..])), &lc.k, &lc.v, pn, t_n, nkv, hd, true);
+            let n_all = pn + t_n;
+            let mut dkh = vec![0f32; nh * t_n * hd];
+            let mut dvh = vec![0f32; nh * t_n * hd];
+            let (dqp, dkp, dvp) = (SyncPtr::new(&mut dq), SyncPtr::new(&mut dkh), SyncPtr::new(&mut dvh));
+            let (q, lse, datt) = (&lc.q, &lc.lse, &datt);
+            par_for(pool, nh, 1, &|hs| {
+                let mut pm = vec![0f32; t_n * n_all];
+                let mut dp = vec![0f32; t_n * n_all];
+                let mut tr = vec![0f32; t_n * t_n];
+                for h in hs {
+                    let kvh = h / group;
+                    pm.fill(0.0);
+                    dp.fill(0.0);
+                    unsafe {
+                        kernels::gemm_nn(t_n, n_all, hd, q.as_ptr().add(h * hd), qd, kv.kt[kvh].as_ptr(), n_all, pm.as_mut_ptr(), n_all);
+                        kernels::gemm_nn(t_n, n_all, hd, datt.as_ptr().add(h * hd), qd, kv.vt[kvh].as_ptr(), n_all, dp.as_mut_ptr(), n_all);
+                    }
+                    for t in 0..t_n {
+                        let n = pn + t + 1;
+                        let l = lse[h * t_n + t];
+                        let (pr, dr) = (&mut pm[t * n_all..(t + 1) * n_all], &mut dp[t * n_all..(t + 1) * n_all]);
+                        let mut dot = 0f32;
+                        for j in 0..n {
+                            pr[j] = libm::expf(pr[j] * scale - l);
+                            dot += pr[j] * dr[j];
+                        }
+                        pr[n..].fill(0.0);
+                        // dp becomes dS
+                        for j in 0..n {
+                            dr[j] = pr[j] * (dr[j] - dot) * scale;
+                        }
+                        dr[n..].fill(0.0);
+                    }
+                    unsafe {
+                        // dQ_h = dS · K (into dq's columns of head h)
+                        kernels::gemm_nn(t_n, hd, n_all, dp.as_ptr(), n_all, kv.kc[kvh].as_ptr(), hd, dqp.ptr().add(h * hd), qd);
+                        // dK_h = dS[:, pn..]ᵀ · Q_h
                         for t in 0..t_n {
-                            let n = pn + t + 1;
-                            let qh = &lc.q[t * qd + h * hd..t * qd + (h + 1) * hd];
-                            let lse = lc.lse[h * t_n + t];
-                            let da = &datt[t * qd + h * hd..t * qd + (h + 1) * hd];
-                            let mut dot = 0f32;
-                            for j in 0..n {
-                                pr[j] = libm::expf(kernels::dot_f32(qh, kj(j)) * scale - lse);
-                                dp[j] = kernels::dot_f32(da, vj(j));
-                                dot += dp[j] * pr[j];
-                                if j >= pn {
-                                    kernels::axpy(pr[j], da, unsafe { dvp.slice((j - pn) * kvd + kvh * hd, hd) });
-                                }
-                            }
-                            let dqh = unsafe { dqp.slice(t * qd + h * hd, hd) };
-                            for j in 0..n {
-                                let ds = pr[j] * (dp[j] - dot) * scale;
-                                if ds != 0.0 {
-                                    kernels::axpy(ds, kj(j), dqh);
-                                    if j >= pn {
-                                        kernels::axpy(ds, qh, unsafe { dkp.slice((j - pn) * kvd + kvh * hd, hd) });
-                                    }
-                                }
+                            for j in 0..t_n {
+                                tr[j * t_n + t] = dp[t * n_all + pn + j];
                             }
                         }
+                        kernels::gemm_nn(t_n, hd, t_n, tr.as_ptr(), t_n, q.as_ptr().add(h * hd), qd, dkp.ptr().add(h * t_n * hd), hd);
+                        // dV_h = P[:, pn..]ᵀ · dA_h
+                        for t in 0..t_n {
+                            for j in 0..t_n {
+                                tr[j * t_n + t] = pm[t * n_all + pn + j];
+                            }
+                        }
+                        kernels::gemm_nn(t_n, hd, t_n, tr.as_ptr(), t_n, datt.as_ptr().add(h * hd), qd, dvp.ptr().add(h * t_n * hd), hd);
                     }
                 }
             });
+            for h in 0..nh {
+                let kvh = h / group;
+                for t in 0..t_n {
+                    for i in 0..hd {
+                        dk[t * kvd + kvh * hd + i] += dkh[(h * t_n + t) * hd + i];
+                        dv[t * kvd + kvh * hd + i] += dvh[(h * t_n + t) * hd + i];
+                    }
+                }
+            }
         }
+        pf.lap(4);
         drop(datt);
         // RoPE and q/k norm backward -> gradients wrt the projections
         for t in 0..t_n {
@@ -741,18 +833,83 @@ pub fn step_with(pool: &dyn Pool, m: &Model, lora: &mut LoraSet, prefix: Option<
             }
         }
         let mut dn1 = vec![0f32; t_n * d];
+        pf.lap(6);
         matmul_t(pool, &l.wq, &dq, t_n, &mut dn1, false);
         matmul_t(pool, &l.wk, &dk, t_n, &mut dn1, true);
         matmul_t(pool, &l.wv, &dv, t_n, &mut dn1, true);
+        pf.lap(3);
         lora_back(pool, lora, li, Proj::Q, sc, &lc.n1, &dq, t_n, &mut dn1);
         lora_back(pool, lora, li, Proj::K, sc, &lc.n1, &dk, t_n, &mut dn1);
         lora_back(pool, lora, li, Proj::V, sc, &lc.n1, &dv, t_n, &mut dn1);
+        pf.lap(5);
         dx = dxm;
         for t in 0..t_n {
             rms_back(&lc.x_in[t * d..(t + 1) * d], lc.inv1[t], &l.attn_norm, &dn1[t * d..(t + 1) * d], &mut dx[t * d..(t + 1) * d]);
         }
     }
+    pf.lap(6);
     StepStats { loss, tokens: nr }
+}
+
+/// Keys and values of one layer (prefix, then the conversation) laid out
+/// per KV head for the attention GEMMs: Kᵀ (hd × n) and V (n × hd); for
+/// the backward pass also K (n × hd) and Vᵀ (hd × n).
+struct KvLayout {
+    kt: Vec<Vec<f32>>,
+    vc: Vec<Vec<f32>>,
+    kc: Vec<Vec<f32>>,
+    vt: Vec<Vec<f32>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn kv_layout(pool: &dyn Pool, pre: Option<(&[f32], &[f32])>, k: &[f32], v: &[f32], pn: usize, t_n: usize, nkv: usize, hd: usize, backward: bool) -> KvLayout {
+    let kvd = nkv * hd;
+    let n = pn + t_n;
+    let (pk, pv) = pre.unwrap_or((&[], &[]));
+    fn row<'a>(src_p: &'a [f32], src: &'a [f32], j: usize, h: usize, pn: usize, kvd: usize, hd: usize) -> &'a [f32] {
+        if j < pn {
+            &src_p[j * kvd + h * hd..j * kvd + (h + 1) * hd]
+        } else {
+            &src[(j - pn) * kvd + h * hd..(j - pn) * kvd + (h + 1) * hd]
+        }
+    }
+    let mut out = KvLayout { kt: vec![Vec::new(); nkv], vc: vec![Vec::new(); nkv], kc: vec![Vec::new(); nkv], vt: vec![Vec::new(); nkv] };
+    {
+        let (ktp, vcp, kcp, vtp) = (SyncPtr::new(&mut out.kt), SyncPtr::new(&mut out.vc), SyncPtr::new(&mut out.kc), SyncPtr::new(&mut out.vt));
+        par_for(pool, nkv, 1, &|hs| {
+            for h in hs {
+                let mut kt = vec![0f32; hd * n];
+                let mut a = vec![0f32; n * hd];
+                for j in 0..n {
+                    let kr = row(pk, k, j, h, pn, kvd, hd);
+                    for i in 0..hd {
+                        kt[i * n + j] = kr[i];
+                    }
+                }
+                if backward {
+                    let mut vt = vec![0f32; hd * n];
+                    for j in 0..n {
+                        a[j * hd..(j + 1) * hd].copy_from_slice(row(pk, k, j, h, pn, kvd, hd));
+                        let vr = row(pv, v, j, h, pn, kvd, hd);
+                        for i in 0..hd {
+                            vt[i * n + j] = vr[i];
+                        }
+                    }
+                    unsafe {
+                        kcp.write(h, a);
+                        vtp.write(h, vt);
+                    }
+                } else {
+                    for j in 0..n {
+                        a[j * hd..(j + 1) * hd].copy_from_slice(row(pv, v, j, h, pn, kvd, hd));
+                    }
+                    unsafe { vcp.write(h, a) };
+                }
+                unsafe { ktp.write(h, kt) };
+            }
+        });
+    }
+    out
 }
 
 /// Adapter backward for y += s * B (A x): accumulate dA, dB; dx += s Aᵀ Bᵀ dy.
@@ -760,47 +917,51 @@ pub fn step_with(pool: &dyn Pool, m: &Model, lora: &mut LoraSet, prefix: Option<
 fn lora_back(pool: &dyn Pool, set: &mut LoraSet, li: usize, p: Proj, s: f32, x: &[f32], dy: &[f32], b: usize, dx: &mut [f32]) {
     let Some(a) = set.layers[li][pidx(p)].as_mut() else { return };
     let (rows, cols, r) = (a.rows, a.cols, a.r);
-    let h = a.down(x, b);
-    // dh = s * Bᵀ dy   (b x r)
+    let h = a.down(pool, x, b);
+    // dh = s * dy B   (b x r)
     let mut dh = vec![0f32; b * r];
-    for t in 0..b {
-        let dyt = &dy[t * rows..(t + 1) * rows];
-        for o in 0..rows {
-            let g = dyt[o];
-            if g != 0.0 {
-                for k in 0..r {
-                    dh[t * r + k] += s * g * a.b[o * r + k];
-                }
-            }
+    pgemm(pool, b, r, rows, dy, rows, &a.b, r, &mut dh, r);
+    for v in dh.iter_mut() {
+        *v *= s;
+    }
+    // dB (rows x r) += s * dyᵀ h
+    let dyt = transpose(&dy[..b * rows], b, rows);
+    let hs: Vec<f32> = h.iter().map(|v| v * s).collect();
+    pgemm(pool, rows, r, b, &dyt, b, &hs, r, &mut a.gb, r);
+    // dA (r x cols) += dhᵀ x;  dx (b x cols) += dh A
+    let dht = transpose(&dh, b, r);
+    pgemm(pool, r, cols, b, &dht, b, &x[..b * cols], cols, &mut a.ga, cols);
+    pgemm(pool, b, cols, r, &dh, r, &a.a, cols, dx, cols);
+}
+
+/// Row-major m x n -> n x m.
+fn transpose(x: &[f32], m: usize, n: usize) -> Vec<f32> {
+    let mut t = vec![0f32; m * n];
+    for i in 0..m {
+        for j in 0..n {
+            t[j * m + i] = x[i * n + j];
         }
     }
-    // dB[o][k] += s * sum_t dy[t][o] h[t][k]
-    {
-        let gbp = SyncPtr::new(&mut a.gb);
-        par_for(pool, rows, 256, &|rr| {
-            for o in rr {
-                let gb = unsafe { gbp.slice(o * r, r) };
-                for t in 0..b {
-                    let g = dy[t * rows + o] * s;
-                    if g != 0.0 {
-                        for k in 0..r {
-                            gb[k] += g * h[t * r + k];
-                        }
-                    }
-                }
+    t
+}
+
+/// Parallel C (m x n) += A (m x k) · B (k x n): split over columns when
+/// there are many, otherwise over rows.
+#[allow(clippy::too_many_arguments)]
+fn pgemm(pool: &dyn Pool, m: usize, n: usize, k: usize, a: &[f32], lda: usize, b: &[f32], ldb: usize, c: &mut [f32], ldc: usize) {
+    let cp = SyncPtr::new(c);
+    if n >= 256 {
+        let nb = n.div_ceil(64);
+        par_for(pool, nb, 1, &|bs| {
+            for blk in bs {
+                let j0 = blk * 64;
+                let w = 64.min(n - j0);
+                unsafe { kernels::gemm_nn(m, w, k, a.as_ptr(), lda, b.as_ptr().add(j0), ldb, cp.ptr().add(j0), ldc) };
             }
         });
-    }
-    // dA[k] += sum_t dh[t][k] x[t];  dx[t] += sum_k dh[t][k] A[k]
-    for k in 0..r {
-        let ga = &mut a.ga[k * cols..(k + 1) * cols];
-        for t in 0..b {
-            let g = dh[t * r + k];
-            if g != 0.0 {
-                kernels::axpy(g, &x[t * cols..(t + 1) * cols], ga);
-                kernels::axpy(g, &a.a[k * cols..(k + 1) * cols], &mut dx[t * cols..(t + 1) * cols]);
-            }
-        }
+    } else {
+        let chunk = m.div_ceil(pool.threads() * 4).max(6);
+        par_for(pool, m, chunk, &|rr| unsafe { kernels::gemm_nn(rr.len(), n, k, a.as_ptr().add(rr.start * lda), lda, b.as_ptr(), ldb, cp.ptr().add(rr.start * ldc), ldc) });
     }
 }
 

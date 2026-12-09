@@ -66,8 +66,9 @@ impl W {
 pub static EXACT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// dx[t][c] (+)= sum_r w[r][c] * dy[t][r]: gradient through a frozen weight.
-/// Workers own disjoint column blocks; each block strip of `w` is
-/// dequantized once per row and applied to every token.
+/// Work items are (column block, token range): a tile of 64 weight rows of
+/// the block is dequantized once and multiplied with the tokens' dy as a
+/// register-tiled GEMM (`kernels::gemm_nn`).
 pub fn matmul_t(pool: &dyn Pool, w: &W, dy: &[f32], b: usize, dx: &mut [f32], accumulate: bool) {
     let (rows, cols) = (w.rows, w.cols);
     assert!(dy.len() >= b * rows && dx.len() >= b * cols, "matmul_t shape");
@@ -77,33 +78,53 @@ pub fn matmul_t(pool: &dyn Pool, w: &W, dy: &[f32], b: usize, dx: &mut [f32], ac
     if !accumulate {
         dx[..b * cols].fill(0.0);
     }
-    let o = SyncPtr::new(dx);
-    // dy transposed so the tokens for one row are contiguous
-    let mut dyt = vec![0f32; rows * b];
-    for t in 0..b {
-        for r in 0..rows {
-            dyt[r * b + t] = dy[t * rows + r];
-        }
+    if b == 0 {
+        return;
     }
-    let dyt = &dyt;
-    par_for(pool, nblk, 1, &|blks| {
-        let mut wb = vec![0f32; cbe];
-        let mut acc = vec![0f32; b * cbe];
-        for blk in blks {
-            acc.fill(0.0);
-            for r in 0..rows {
-                let row = w.row(r);
-                kernels::dequant_row(w.ty, &row[blk * cbb..(blk + 1) * cbb], &mut wb);
-                kernels::outer_acc(&wb, &dyt[r * b..(r + 1) * b], &mut acc);
-            }
-            for t in 0..b {
-                let d = unsafe { o.slice(t * cols + blk * cbe, cbe) };
-                for i in 0..cbe {
-                    d[i] += acc[t * cbe + i];
+    // enough work items for every worker: a matrix with few column blocks
+    // is also split by rows; each piece then sums into its own buffer and
+    // the pieces are added at the end (every weight is dequantized once)
+    let want = pool.threads() * 4;
+    let rsplit = want.div_ceil(nblk).clamp(1, rows.div_ceil(256).max(1));
+    let rlen = rows.div_ceil(rsplit).div_ceil(64) * 64;
+    let o = SyncPtr::new(dx);
+    let mut parts = if rsplit > 1 { vec![0f32; nblk * rsplit * b * cbe] } else { Vec::new() };
+    let pp = SyncPtr::new(&mut parts);
+    const RC: usize = 64;
+    par_for(pool, nblk * rsplit, 1, &|items| {
+        let mut tile = vec![0f32; RC * cbe];
+        for it in items {
+            let (blk, rs) = (it / rsplit, it % rsplit);
+            let (ra, rb) = (rs * rlen, ((rs + 1) * rlen).min(rows));
+            // output: dx directly, or this piece's own buffer (b x cbe)
+            let (out, ldo) = if rsplit > 1 { (unsafe { pp.ptr().add(it * b * cbe) }, cbe) } else { (unsafe { o.ptr().add(blk * cbe) }, cols) };
+            let mut r0 = ra;
+            while r0 < rb {
+                let rn = (rb - r0).min(RC);
+                for r in 0..rn {
+                    kernels::dequant_row(w.ty, &w.row(r0 + r)[blk * cbb..(blk + 1) * cbb], &mut tile[r * cbe..(r + 1) * cbe]);
                 }
+                unsafe { kernels::gemm_nn(b, cbe, rn, dy.as_ptr().add(r0), rows, tile.as_ptr(), cbe, out, ldo) };
+                r0 += rn;
             }
         }
     });
+    if rsplit > 1 {
+        let parts = &parts;
+        par_for(pool, nblk, 1, &|bs| {
+            for blk in bs {
+                for rs in 0..rsplit {
+                    let part = &parts[(blk * rsplit + rs) * b * cbe..(blk * rsplit + rs + 1) * b * cbe];
+                    for t in 0..b {
+                        let d = unsafe { o.slice(t * cols + blk * cbe, cbe) };
+                        for i in 0..cbe {
+                            d[i] += part[t * cbe + i];
+                        }
+                    }
+                }
+            }
+        });
+    }
 }
 
 /// Quantized copy of a batch of activation rows.
@@ -193,25 +214,34 @@ pub fn matmul(pool: &dyn Pool, w: &W, x: &[f32], b: usize, out: &mut [f32]) {
                 }
                 return;
             }
+            // groups of RG rows: 4 tokens' activations are used for every
+            // row of the group while they sit in L1, instead of streaming
+            // all tokens from L2/L3 for each row (8x less activation traffic)
+            const RG: usize = 8;
             let mut tb = 0;
             while tb < b {
                 let te = (tb + TB).min(b);
-                for r in rr.clone() {
-                    let wr = w.row(r);
+                let mut g0 = rr.start;
+                while g0 < rr.end {
+                    let g1 = (g0 + RG).min(rr.end);
                     let mut t = tb;
                     while t < te {
                         let n = (te - t).min(4);
                         let a: [(&[i8], &[f32], &[i16]); 4] = core::array::from_fn(|i| qa.row(t + i.min(n - 1)));
-                        if q4 {
-                            crate::kquant::dot_q4k_q8k(wr, &a[..n], &mut res);
-                        } else {
-                            crate::kquant::dot_q6k_q8k(wr, &a[..n], &mut res);
-                        }
-                        for i in 0..n {
-                            unsafe { o.write((t + i) * rows + r, res[i]) };
+                        for r in g0..g1 {
+                            let wr = w.row(r);
+                            if q4 {
+                                crate::kquant::dot_q4k_q8k(wr, &a[..n], &mut res);
+                            } else {
+                                crate::kquant::dot_q6k_q8k(wr, &a[..n], &mut res);
+                            }
+                            for i in 0..n {
+                                unsafe { o.write((t + i) * rows + r, res[i]) };
+                            }
                         }
                         t += n;
                     }
+                    g0 = g1;
                 }
                 tb = te;
             }

@@ -212,8 +212,8 @@ or `Q:`/`A:` text. Copy it into `/aios/learn` (`tools/aios put pkg.zip
   first (replay, 1 step in 3) and every chapter is measured (validation
   loss, retention, perplexity, the final set). Chapters above the average
   loss are picked more often; a chapter is finished after a full pass once
-  its loss stops improving (at most two passes). Every 60 steps
-  (`learn_eval_steps`) an evaluation round runs; an improvement inside the
+  its loss stops improving (at most two passes). After 45 minutes
+  of training (`learn_eval_min`) an evaluation round runs; an improvement inside the
   retention budget is published as a new version (used by the chat at
   once, `llm rollback` undoes it); twice over budget returns to the best
   weights with half the learning rate. The final set is only reported.
@@ -228,9 +228,26 @@ or `Q:`/`A:` text. Copy it into `/aios/learn` (`tools/aios put pkg.zip
 
 Measured on the EliteDesk (Qwen3-4B Q4_K_M, 2 AI cores + service core):
 recording the replay answers 5.5 min and the baseline (152 items) 16 min,
-once per package; training about 2.3 tokens/s (15 to 60 s per example),
-so one pass over the V2.0 package takes about 90 hours of AI-core time.
-Faster training kernels are the next step.
+once per package; training 2.1 tokens/s at first, 5.1-5.4 tokens/s after
+the speed-up below (2026-12-09).
+
+**Training speed-up (2026-12-09).** `aiengine trainprof <model>` times one
+step by phase (`set learn_prof=on` logs the same on the device). A 120-token
+step after the 1314-token system prompt on 3 threads went from 57 s to
+12.6 s on the host (loss and gradient equal to rounding):
+
+| phase | before | after | change |
+|---|---|---|---|
+| backward through frozen weights | 20.7 s | 4.1 s | `kernels::gemm_nn` (6x16 AVX2 register tiles) on dequantized 64-row tiles; narrow matrices split by rows into private sums, so every weight is dequantized once |
+| attention fwd + bwd | 18.3 s | 4.1 s | per head as GEMMs (QKᵀ, softmax, PV; dP, dS, dQ, dK, dV), K/V laid out per KV head once per layer, per-head dK/dV summed afterwards |
+| adapters | 2.6 s | 0.5 s | LoRA forward/backward as parallel GEMMs (generation keeps the direct path) |
+| forward matmul | 6.2 s | ~5 s | 8 weight rows per group reuse 4 tokens' activations from L1 (prompt processing on the EliteDesk 9.9 -> 10.8 tok/s) |
+
+Evaluation rounds (~14 min for ~100 items) now run after 45 minutes of
+training (`learn_eval_min`) instead of every 60 steps, and the Learning
+Center shows the speed of the last 30 steps. Next: the backward and forward
+matrix products are ~70 % of a step; an int8 backward (transposed requantized
+weights) or a faster Q4_K kernel are the remaining big levers.
 
 ## Encyclopedia lookup (2026-12-08)
 
@@ -282,8 +299,9 @@ tools/aios put model.gguf /aios/models/     upload a model from the PC
 
 Config: `llm_model`, `llm_autoload` (on), `llm_ctx` (4096), `llm_temp` (0.3),
 `ai_route` (local), `home_country` (weather place names), `ai_cores`,
-`learn_auto` (on), `learn_idle_min` (10), `learn_eval_steps` (60),
-`learn_ckpt_min` (20).
+`learn_auto` (on), `learn_idle_min` (10), `learn_eval_min` (45; or
+`learn_eval_steps` for a fixed step count), `learn_ckpt_min` (20),
+`learn_prof` (off).
 
 ## Next steps
 

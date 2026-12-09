@@ -85,6 +85,10 @@ impl<T> SyncPtr<T> {
     {
         *self.0.add(at) += v
     }
+    /// The raw pointer (a method, so closures capture the whole SyncPtr).
+    pub fn ptr(&self) -> *mut T {
+        self.0
+    }
     pub unsafe fn write(&self, at: usize, v: T) {
         self.0.add(at).write(v)
     }

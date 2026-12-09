@@ -821,3 +821,84 @@ unsafe fn outer_acc_avx2(w: &[f32], a: &[f32], acc: &mut [f32]) {
         }
     }
 }
+
+// ------------------------------------------------------------ f32 GEMM
+
+/// C[m×n] += A[m×k] · B[k×n], row-major with leading dimensions. The
+/// training backward pass (gradients through frozen weights) and attention
+/// are built on it.
+///
+/// # Safety
+/// `a`, `b` and `c` must be valid for the given shapes and strides, and
+/// nothing else may write the touched part of `c` concurrently.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn gemm_nn(m: usize, n: usize, k: usize, a: *const f32, lda: usize, b: *const f32, ldb: usize, c: *mut f32, ldc: usize) {
+    if m == 0 || n == 0 || k == 0 {
+        return;
+    }
+    let mut j = 0;
+    if cpu::avx2() {
+        while j + 16 <= n {
+            let mut i = 0;
+            while i + 6 <= m {
+                gemm_kern::<6, 2>(k, a.add(i * lda), lda, b.add(j), ldb, c.add(i * ldc + j), ldc);
+                i += 6;
+            }
+            for r in i..m {
+                gemm_kern::<1, 2>(k, a.add(r * lda), lda, b.add(j), ldb, c.add(r * ldc + j), ldc);
+            }
+            j += 16;
+        }
+        if j + 8 <= n {
+            let mut i = 0;
+            while i + 6 <= m {
+                gemm_kern::<6, 1>(k, a.add(i * lda), lda, b.add(j), ldb, c.add(i * ldc + j), ldc);
+                i += 6;
+            }
+            for r in i..m {
+                gemm_kern::<1, 1>(k, a.add(r * lda), lda, b.add(j), ldb, c.add(r * ldc + j), ldc);
+            }
+            j += 8;
+        }
+    }
+    // remaining columns (or no AVX2): plain loops, k outermost per row
+    if j < n {
+        for i in 0..m {
+            let cr = c.add(i * ldc);
+            for p in 0..k {
+                let av = *a.add(i * lda + p);
+                if av != 0.0 {
+                    let br = b.add(p * ldb);
+                    for jj in j..n {
+                        *cr.add(jj) += av * *br.add(jj);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// MR rows × (NV × 8) columns of C, accumulated in registers over k.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn gemm_kern<const MR: usize, const NV: usize>(k: usize, a: *const f32, lda: usize, b: *const f32, ldb: usize, c: *mut f32, ldc: usize) {
+    let mut acc = [[_mm256_setzero_ps(); NV]; MR];
+    for p in 0..k {
+        let br = b.add(p * ldb);
+        let mut bv = [_mm256_setzero_ps(); NV];
+        for v in 0..NV {
+            bv[v] = _mm256_loadu_ps(br.add(v * 8));
+        }
+        for r in 0..MR {
+            let av = _mm256_broadcast_ss(&*a.add(r * lda + p));
+            for v in 0..NV {
+                acc[r][v] = _mm256_fmadd_ps(av, bv[v], acc[r][v]);
+            }
+        }
+    }
+    for r in 0..MR {
+        for v in 0..NV {
+            let cp = c.add(r * ldc + v * 8);
+            _mm256_storeu_ps(cp, _mm256_add_ps(_mm256_loadu_ps(cp), acc[r][v]));
+        }
+    }
+}

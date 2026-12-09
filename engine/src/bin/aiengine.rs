@@ -441,6 +441,66 @@ fn main() {
             std::fs::write(&a[3], &out).unwrap();
             println!("wrote {} ({} bytes)", a[3], out.len());
         }
+        "dqbench" => {
+            // aiengine dqbench <model>: single-thread dequantization speed per type
+            let m = load(&a[2]);
+            let mut buf = vec![0f32; 1 << 16];
+            for l in m.layers.iter().take(4) {
+                for (nm, w) in [("wq", &l.wq), ("down", &l.down), ("wv", &l.wv)] {
+                    let t = Instant::now();
+                    let mut n = 0usize;
+                    for r in 0..w.rows {
+                        let row = w.row(r);
+                        aios_engine::kernels::dequant_row(w.ty, row, &mut buf[..w.cols]);
+                        n += w.cols;
+                    }
+                    let s = t.elapsed().as_secs_f64();
+                    println!("{} {:?}: {:.2} ns/value", nm, w.ty.name(), s * 1e9 / n as f64);
+                }
+            }
+        }
+        "trainprof" => {
+            // aiengine trainprof <model> [--tokens 120] [--prefix 1314] [--reps 2] [-t threads]
+            use std::sync::atomic::Ordering;
+            static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            fn now_ns() -> u64 {
+                START.get_or_init(Instant::now).elapsed().as_nanos() as u64
+            }
+            let m = load(&a[2]);
+            let n: usize = arg(&a, "--tokens", 120);
+            let pn: usize = arg(&a, "--prefix", 1314);
+            let reps: usize = arg(&a, "--reps", 2);
+            let text = include_str!("../../data/general_text.txt").repeat(4);
+            let ids = m.tok.encode(&text, false);
+            let prefix = if pn > 0 {
+                let mut s = m.session(pn + 8);
+                m.forward_with(&pool, &mut s, &ids[..pn], false, None).unwrap();
+                Some(aios_engine::train::Prefix::from_session(&s))
+            } else {
+                None
+            };
+            let toks: Vec<u32> = ids[pn..pn + n].to_vec();
+            let mask: Vec<bool> = (0..n).map(|i| i >= n / 3).collect();
+            let mut set = aios_engine::train::LoraSet::new(&m, aios_engine::train::LoraCfg { rank: 8, alpha: 16.0, targets: [true; 7] }, 7);
+            set.zero_grad();
+            aios_engine::train::step_with(&pool, &m, &mut set, prefix.as_ref(), &toks, &mask, true);
+            aios_engine::train::PROF_CLOCK.store(now_ns as fn() -> u64 as usize, Ordering::Relaxed);
+            let t0 = Instant::now();
+            let mut last_loss = 0f32;
+            for _ in 0..reps {
+                set.zero_grad();
+                last_loss = aios_engine::train::step_with(&pool, &m, &mut set, prefix.as_ref(), &toks, &mask, true).loss;
+            }
+            let gn = set.adam(0.0, 0.0, 1e9);
+            println!("gradient norm {:.6}", gn);
+            let total = t0.elapsed().as_secs_f64() / reps as f64;
+            let names = ["fwd matmul", "fwd attention", "head + loss", "bwd matmul_t", "bwd attention", "adapters", "other"];
+            println!("{} tokens after a {}-token prefix: {:.2} s/step, {:.1} tok/s, loss {:.4}", n, pn, total, n as f64 / total, last_loss);
+            for (i, nm) in names.iter().enumerate() {
+                let s = aios_engine::train::PROF[i].load(Ordering::Relaxed) as f64 / 1e9 / reps as f64;
+                println!("  {:<14} {:>7.2} s  {:>5.1} %", nm, s, 100.0 * s / total);
+            }
+        }
         "train" => {
             // aiengine train <model> <qa.txt> --out adapter.gguf [--steps 60 --lr 2e-4 --rank 8]
             let m = load(&a[2]);

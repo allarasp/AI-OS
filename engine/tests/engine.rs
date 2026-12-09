@@ -312,3 +312,27 @@ fn facts_from_a_reference_text() {
     let e = source_facts("Lydia Koidula", "Lydia Koidula (24 December 1843 – 11 August 1886) was an Estonian poet. Her sobriquet means Lydia of the Dawn.", 3);
     assert_eq!(e, vec!["Lydia Koidula (24 December 1843 – 11 August 1886) was an Estonian poet.".to_string(), "Lydia Koidula: Her sobriquet means Lydia of the Dawn.".to_string()]);
 }
+
+#[test]
+fn gemm_matches_naive() {
+    use aios_engine::kernels::gemm_nn;
+    let mut seed = 1u32;
+    let mut rnd = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+    };
+    for &(m, n, k) in &[(1, 1, 1), (7, 23, 5), (13, 64, 33), (6, 16, 64), (20, 9, 3), (121, 256, 64)] {
+        let (lda, ldb, ldc) = (k + 3, n + 5, n + 2);
+        let a: Vec<f32> = (0..m * lda).map(|_| rnd()).collect();
+        let b: Vec<f32> = (0..k * ldb).map(|_| rnd()).collect();
+        let c0: Vec<f32> = (0..m * ldc).map(|_| rnd()).collect();
+        let mut c = c0.clone();
+        unsafe { gemm_nn(m, n, k, a.as_ptr(), lda, b.as_ptr(), ldb, c.as_mut_ptr(), ldc) };
+        for i in 0..m {
+            for j in 0..ldc {
+                let want = if j < n { c0[i * ldc + j] + (0..k).map(|p| a[i * lda + p] * b[p * ldb + j]).sum::<f32>() } else { c0[i * ldc + j] };
+                assert!((c[i * ldc + j] - want).abs() < 1e-4, "{}x{}x{} at {},{}: {} vs {}", m, n, k, i, j, c[i * ldc + j], want);
+            }
+        }
+    }
+}

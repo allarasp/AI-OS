@@ -131,6 +131,12 @@ pub fn view() -> View {
     VIEW.lock().clone()
 }
 
+/// Nanoseconds from the TSC, for the engine's phase timers.
+fn prof_ns() -> u64 {
+    let hz = crate::time::tsc_hz().max(1);
+    (crate::arch::rdtsc() as u128 * 1_000_000_000 / hz as u128) as u64
+}
+
 fn ms() -> u64 {
     crate::time::uptime_ms()
 }
@@ -287,6 +293,10 @@ pub struct Job {
     losses: Vec<f32>,
     facts: Vec<FactTrain>,
     facts_seen: u64,
+    /// the last 30 steps: (ms, tokens), for the current speed
+    recent: Vec<(u64, usize)>,
+    /// training time when the last evaluation round started
+    eval_mark: u64,
 }
 
 /// The pieces of the loaded model the job uses.
@@ -361,7 +371,7 @@ impl Job {
         }
         let n = pkg.convs.len();
         let replay_q: Vec<String> = include_str!("../../../engine/data/general_prompts.txt").lines().filter_map(|q| q.strip_prefix("Q: ").map(String::from)).collect();
-        let j = Job { vol, pkg, prog, exs: (0..n).map(|_| None).collect(), encoded: 0, train, val, fin, replay_q, replay: Vec::new(), held: Vec::new(), replay_ans: Vec::new(), text: Vec::new(), set: None, px: None, ready: false, round: None, last_save: ms(), opened: ms(), losses: Vec::new(), facts: Vec::new(), facts_seen: 0 };
+        let j = Job { vol, pkg, prog, exs: (0..n).map(|_| None).collect(), encoded: 0, train, val, fin, replay_q, replay: Vec::new(), held: Vec::new(), replay_ans: Vec::new(), text: Vec::new(), set: None, px: None, ready: false, round: None, last_save: ms(), opened: ms(), losses: Vec::new(), facts: Vec::new(), facts_seen: 0, recent: Vec::new(), eval_mark: u64::MAX };
         crate::info!("learn: package {} for {}: {} conversations, step {}", j.pkg.id, model, n, j.prog.step);
         Ok(Some(j))
     }
@@ -389,9 +399,24 @@ impl Job {
         let p = &self.prog;
         let total: usize = self.train.iter().map(|t| t.len()).sum();
         let done: usize = (0..self.train.len()).map(|c| if p.finished[c] { self.train[c].len() } else { (p.pass[c] as usize * self.train[c].len() + p.cursor[c]).min(self.train[c].len() * MAX_PASSES as usize) }).sum();
-        let tok_s = if p.train_ms > 0 { p.tokens as f32 * 1000.0 / p.train_ms as f32 } else { 0.0 };
+        // the current speed (last 30 steps); the average since the start
+        // would hide every speed-up
+        let (rms, rtok) = self.recent.iter().fold((0u64, 0usize), |a, r| (a.0 + r.0, a.1 + r.1));
+        let tok_s = if self.recent.len() >= 5 && rms > 0 {
+            rtok as f32 * 1000.0 / rms as f32
+        } else if p.train_ms > 0 {
+            p.tokens as f32 * 1000.0 / p.train_ms as f32
+        } else {
+            0.0
+        };
         let remaining: usize = (0..self.train.len()).filter(|&c| !p.finished[c]).map(|c| self.train[c].len().saturating_sub(if p.pass[c] == 0 { p.cursor[c] } else { self.train[c].len() })).sum();
-        let ms_per_ex = if p.step > 0 { p.train_ms as f32 / p.step as f32 } else { 0.0 };
+        let ms_per_ex = if self.recent.len() >= 5 {
+            rms as f32 / self.recent.len() as f32
+        } else if p.step > 0 {
+            p.train_ms as f32 / p.step as f32
+        } else {
+            0.0
+        };
         let mut v = VIEW.lock();
         v.id = self.pkg.id.clone();
         v.title = self.pkg.title.clone();
@@ -828,6 +853,11 @@ impl Job {
         let i = order[self.prog.cursor[c].min(order.len() - 1)];
         let t0 = ms();
         cx_bg_yield();
+        let prof = crate::sys::config::get("learn_prof").map(|v| v == "on").unwrap_or(false);
+        aios_engine::train::PROF_CLOCK.store(if prof { prof_ns as fn() -> u64 as usize } else { 0 }, Ordering::Relaxed);
+        for p in aios_engine::train::PROF.iter() {
+            p.store(0, Ordering::Relaxed);
+        }
         let stop = || stop_wanted();
         let pool = Abortable { inner: cx.pool, stop: &stop };
         let px = self.px.as_ref();
@@ -870,12 +900,29 @@ impl Job {
                 p.finished[c] = true;
             }
         }
+        self.recent.push((ms() - t0, toks));
+        if self.recent.len() > 30 {
+            self.recent.remove(0);
+        }
         self.losses.push(r.loss);
         if self.losses.len() > 200 {
             self.losses.remove(0);
         }
-        let eval_every: usize = crate::sys::config::get("learn_eval_steps").and_then(|v| v.parse().ok()).unwrap_or(60);
-        if self.prog.step % eval_every.max(5) == 0 {
+        // evaluation rounds: every `learn_eval_steps` steps if set (tests),
+        // otherwise after `learn_eval_min` minutes of training (default 45:
+        // a round of ~100 items takes about 14 minutes on the EliteDesk)
+        if self.eval_mark == u64::MAX {
+            self.eval_mark = self.prog.train_ms;
+        }
+        let due = match crate::sys::config::get("learn_eval_steps").and_then(|v| v.parse::<usize>().ok()) {
+            Some(n) => self.prog.step % n.max(5) == 0,
+            None => {
+                let min: u64 = crate::sys::config::get("learn_eval_min").and_then(|v| v.parse().ok()).unwrap_or(45);
+                self.prog.train_ms - self.eval_mark >= min.max(1) * 60_000
+            }
+        };
+        if due {
+            self.eval_mark = self.prog.train_ms;
             self.start_round(false, false);
         }
         let ckpt_min: u64 = crate::sys::config::get("learn_ckpt_min").and_then(|v| v.parse().ok()).unwrap_or(20);
@@ -887,6 +934,10 @@ impl Job {
             (p.free_bytes >> 20, p.extents())
         };
         crate::info!("learn: step {} chapter {} loss {:.3} ({} tokens, {} ms; {} MB free in {} pieces)", self.prog.step, c, r.loss, toks, ms() - t0, free, ext);
+        if prof {
+            let v: Vec<u64> = aios_engine::train::PROF.iter().map(|p| p.load(Ordering::Relaxed) / 1_000_000).collect();
+            crate::info!("learn: phases ms: fwd mm {} attn {} head {} | bwd mm {} attn {} | adapters {} other {} | helpers {}", v[0], v[1], v[2], v[3], v[4], v[5], v[6], if crate::ai::cores::bg_helping_now() { "service core helps" } else { "AI cores only" });
+        }
         self.publish_view("learning", "", "training");
         true
     }
