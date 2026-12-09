@@ -472,8 +472,8 @@ fn handle(app: &mut ui::App, o: ui::shell::Outcome) {
         }
         ui::shell::Outcome::Ai(prompt) => {
             app.show_console();
-            for e in ai::ask(&prompt) {
-                app.push(e);
+            if let Err(m) = ai::local::ask(&prompt, false) {
+                app.push(ui::Entry::new(ui::Kind::Warn, "Juku", alloc::vec![m]));
             }
         }
         _ => {}

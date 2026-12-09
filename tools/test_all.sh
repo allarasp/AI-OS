@@ -4,7 +4,6 @@ cd "$(dirname "$0")/.."
 make iso >/dev/null 2>&1 || { echo "build: FAIL"; exit 1; }
 fails=0
 run() { local out; out=$(timeout 700 "$@" 2>&1 | tail -1); echo "$out"; [[ "$out" == *PASS* ]] || fails=$((fails+1)); for p in $(pgrep -x qemu-system-x86); do kill "$p" 2>/dev/null; done; }
-run bash tools/test_ai.sh
 run python3 tools/test_install.py
 run bash tools/test_remote.sh
 run bash tools/test_persist.sh

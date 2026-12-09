@@ -2,7 +2,7 @@
 //! the AI-OS engine on the AI cores. No network, no API key.
 //!
 //! The UI posts requests and never waits; the leader core runs them and
-//! streams text back through the same live card Claude uses.
+//! streams text back through a live card.
 
 use super::cores::{self, CorePool};
 use crate::sys::sync::IrqLock;
@@ -602,7 +602,7 @@ fn chat_system(model: &str) -> String {
         "You are Juku, the built-in AI of AI-OS, an operating system written from scratch in Rust that runs directly on this computer ({1}, {2}, {3} GB RAM); there is no Linux or Windows underneath. Your name comes from JUKU, the Estonian school computer of the 1980s, and the proverb 'Mida Juku ei õpi, seda Juhan ei tea': you keep learning on this machine. Underneath you run on {0}, an open-weight language model, locally on this computer's own CPU, privately; you are not the operating system itself. \
 Use your tools: open apps when the user asks, use system_info for facts about this computer, and use web_search, read_web_page or get_weather for anything current (weather, news, prices, recent events) or anything you are unsure of. \
 Never make up current information or details about this computer: if it did not come from a tool, the conversation or the memory facts, say that you don't know. \
-When the user tells you a lasting fact about themselves or this computer, or corrects you, call remember. For very hard tasks you may call ask_claude. \
+When the user tells you a lasting fact about themselves or this computer, or corrects you, call remember. Use system_setting to see or change this computer's hardware settings when the user asks. \
 Each user message starts with the current time and possibly memory facts in [brackets]. Reply in the user's language, concisely, in plain text.",
         model,
         m.product(),
@@ -845,17 +845,6 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
         let q = l.m.embed(pool, &question);
         super::knowledge::search_hybrid(&question, &q, &l.embs, 3)
     };
-    // an earlier answer from Claude to the same question: free to reuse
-    let facts = {
-        let hit = super::knowledge::claude_lookup(&question);
-        match hit {
-            Some((q, a)) => {
-                crate::info!("llm: reusing Claude's answer to \"{}\"", q.chars().take(80).collect::<String>());
-                format!("{}{}Claude (a larger AI) answered this earlier, to \"{}\": {} -- use it in your answer.", facts, if facts.is_empty() { "" } else { "\n" }, q, a.chars().take(1200).collect::<String>())
-            }
-            None => facts,
-        }
-    };
     // asked about earlier conversations: the matching exchanges from the log
     let facts = if aios_engine::reflex::wants_recall(&question) {
         let r = super::agent::recall(&question, 3);
@@ -1038,9 +1027,6 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
             Some((name, args))
         };
         let mut calls = chat::screen_calls(&raw, &question, &used, &get);
-        if !super::ready() {
-            calls.retain(|c| c.name != "ask_claude");
-        }
         // a web address given to open_app means "read this page" (and show it)
         for c in calls.iter_mut() {
             if c.name == "open_app" && (c.args.contains("\"http") || c.args.contains("www.")) {
@@ -1075,7 +1061,6 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
             continue;
         }
         prev = calls.iter().map(|c| c.name.clone()).collect();
-        let mut handed = false;
         for c in calls {
             set(|s| s.detail = super::agent::activity(&c.name).into());
             super::set_live(Some(Entry::new(Kind::Ai, &title, vec![format!("{}...", super::agent::activity(&c.name))])));
@@ -1090,15 +1075,7 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
                 r.truncate(cut);
                 r.push_str("\n[truncated]");
             }
-            if c.name == "ask_claude" && !r.starts_with("Claude is not connected") {
-                handed = true;
-            }
             HISTORY.lock().push(Msg::new("tool", &r));
-        }
-        if handed {
-            answer = "Handed to Claude; its answer follows.".into();
-            HISTORY.lock().push(Msg::new("assistant", &format!("{}{}", prefill, answer)));
-            break;
         }
     }
     // keep this turn's tool calls but only the start of each result: the

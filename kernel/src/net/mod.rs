@@ -8,7 +8,6 @@ pub mod cookies;
 pub mod devd;
 pub mod e1000e;
 pub mod https;
-pub mod pair;
 pub mod tcp;
 pub mod web;
 

@@ -1,6 +1,6 @@
 //! Sheets: a spreadsheet. Cells hold numbers, text or formulas
 //! (`=A1*2`, `=SUM(B1:B10)`, `=IF(A1>3, "big", "small")`). Saves and opens
-//! CSV (formulas are kept as written). Ctrl+K asks Claude about the sheet.
+//! CSV (formulas are kept as written). Ctrl+K asks Juku about the sheet.
 
 use crate::gfx::{mix, Canvas, Size};
 use crate::hw::keyboard::{Key, KeyEvent};
@@ -387,7 +387,7 @@ impl Sheet {
             vol: 0,
             path: None,
             modified: false,
-            status: String::from("type to edit · Enter commit · = formula · Ctrl+S save · Ctrl+K ask Claude"),
+            status: String::from("type to edit · Enter commit · = formula · Ctrl+S save · Ctrl+K ask Juku"),
             prompt: None,
             vis: (10, 6),
         }
@@ -588,7 +588,7 @@ impl Surface for Sheet {
         let sy = h - status_h;
         cv.fill(0, sy, w, status_h, PANEL);
         if let Some((k, buf)) = &self.prompt {
-            let label = if *k == Prompt::SaveAs { "Save as: " } else { "Ask Claude about this sheet: " };
+            let label = if *k == Prompt::SaveAs { "Save as: " } else { "Ask Juku about this sheet: " };
             let x = cv.text(10, sy + 5, label, AI, Size::S16, true);
             let t: String = buf.iter().collect();
             let x2 = cv.text(x, sy + 5, &t, TEXT, Size::S16, false);

@@ -11,13 +11,6 @@ use alloc::vec::Vec;
 use embedded_tls::pki::CertVerifier;
 use embedded_tls::{Aes128GcmSha256, Certificate, CertificateRef, CertificateVerifyRef, CryptoProvider, TlsConfig, TlsConnection, TlsContext, TlsError, TlsVerifier};
 
-/// Trust anchors. api.anthropic.com chains to GTS Root R4 (Google Trust
-/// Services, ECDSA P-384); ISRG Root X2 (Let's Encrypt ECDSA) is kept as a
-/// second anchor. Both expire in 2036+.
-static ROOTS: &[(&str, &[u8])] = &[
-    ("GTS Root R4", include_bytes!("../../certs/gts_root_r4.der")),
-    ("ISRG Root X2", include_bytes!("../../certs/isrg_root_x2.der")),
-];
 
 pub struct WallClock;
 impl embedded_tls::TlsClock for WallClock {
@@ -80,9 +73,6 @@ static WEB_ROOTS: &[u8] = include_bytes!("../../certs/roots.bin");
 /// Which certificate authorities a connection trusts.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Trust {
-    /// only the two roots that serve api.anthropic.com (the API key never
-    /// depends on the rest of the web PKI)
-    Pinned,
     /// the full Mozilla root store, for browsing
     Web,
 }
@@ -198,8 +188,7 @@ impl TlsVerifier<Aes128GcmSha256> for ChainVerifier {
         let inner_host = if let Some(rest) = first.strip_prefix("*.") { format!("aios.{}", rest) } else { first };
         let _ = matched;
         // the first certificate in the chain issued by a trusted root
-        let pinned = ROOTS.iter().copied();
-        let candidates: Vec<(&'static str, &'static [u8])> = if self.trust == Trust::Pinned { pinned.collect() } else { web_roots().collect() };
+        let candidates: Vec<(&'static str, &'static [u8])> = web_roots().collect();
         let mut found: Option<(usize, &'static str, &'static [u8])> = None;
         'outer: for (j, e) in cert.entries.iter().enumerate() {
             let Some(c) = x509(e) else { continue };
@@ -228,7 +217,7 @@ impl TlsVerifier<Aes128GcmSha256> for ChainVerifier {
             }
         }
         cert.entries.clear();
-        crate::warn!("tls: {}: no trusted chain ({})", self.host, if self.trust == Trust::Pinned { "pinned roots" } else { "Mozilla roots" });
+        crate::warn!("tls: {}: no trusted chain (Mozilla roots)", self.host);
         Err(TlsError::InvalidCertificate)
     }
 
@@ -277,10 +266,9 @@ fn tls_err(e: TlsError) -> String {
     }
 }
 
-/// HTTPS request to the Claude API (pinned roots); `on_chunk` sees body
-/// bytes as they arrive.
+/// HTTPS request (Mozilla roots); `on_chunk` sees body bytes as they arrive.
 pub async fn request(method: &str, host: &str, path: &str, headers: &[(&str, &str)], body: &[u8], on_chunk: impl FnMut(&[u8])) -> Result<Response, String> {
-    request_with(Trust::Pinned, method, host, 443, path, headers, body, on_chunk).await
+    request_with(Trust::Web, method, host, 443, path, headers, body, on_chunk).await
 }
 
 /// HTTPS request with a chosen trust store and port.

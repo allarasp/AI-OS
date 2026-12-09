@@ -328,7 +328,7 @@ impl Console {
         }
         self.hist_pos = self.history.len();
         // never echo secrets
-        let shown = if line.starts_with("connect ") { format!("connect {}", crate::ai::mask(&line[8..])) } else { line.to_string() };
+        let shown = line.to_string();
         self.push(Entry::new(Kind::User, &shown, vec![]));
         match shell::run(line) {
             shell::Outcome::Entries(v) => {
@@ -480,7 +480,7 @@ impl Console {
         let max = ((bw - (tx - bx) - 20) / cw).max(1) as usize;
         let start = self.cursor.saturating_sub(max.saturating_sub(1));
         if self.input.is_empty() {
-            let hint = if crate::ai::ready() { "Ask anything. Claude can see and tune this machine." } else { "Type a command or say what you want ('help' lists everything)" };
+            let hint = "Ask Juku anything, or type a command ('help' lists everything)";
             cv.text(tx + 8, y + 17, hint, FAINT, Size::S20, false);
         } else {
             let vis: String = self.input[start..].iter().take(max).collect();
@@ -496,7 +496,7 @@ impl Console {
 
 impl Surface for Console {
     fn title(&self) -> String {
-        String::from(if crate::ai::ready() { "Juku · Claude connected" } else { "Juku" })
+        String::from("Juku")
     }
     fn render(&mut self, cv: &mut Canvas) {
         self.render_into(cv);

@@ -30,7 +30,7 @@ AI-OS switches the plane to 1600x900 at boot (`drivers/igfx.rs`, `gpu`). Usually
 
 - `tools/aios info` — build, generation, uptime, AI/network state
 - `tools/aios run <cmd>` — run an AI-OS shell command, get the cards as text
-- `tools/aios ask <prompt>` — talk to the on-device Claude agent and wait
+- `tools/aios ask <prompt>` — ask Juku (the on-device AI) and wait
 - `tools/aios shot out.png` — screenshot (then Read the PNG to look at it)
 - `tools/aios log [N]`, `tools/aios model`, `tools/aios feed --since N --wait S`
 - `tools/aios keys 'text\n'` — type into the UI

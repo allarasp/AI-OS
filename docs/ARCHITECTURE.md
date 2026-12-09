@@ -70,8 +70,8 @@ event ring) are queued in lock-free rings; the loop drains them, polls the
 network stack, polls async tasks, samples telemetry, renders when dirty, and
 otherwise idles (`hlt`, `mwait` or polling: a tunable).
 
-* **Async tasks** (`sys::task`): network work (TLS sessions, Claude
-  conversations, `fetch`) are plain `async fn`s polled by the loop; leaf
+* **Async tasks** (`sys::task`): network work (TLS sessions, web
+  pages, `fetch`) are plain `async fn`s polled by the loop; leaf
   futures are socket readiness checks, so no wakers are needed.
 * **Application processors** (`arch::smp`) come up through a real-mode →
   long-mode trampoline at 0x8000, share the GDT/IDT/page tables, and park in
@@ -108,16 +108,13 @@ otherwise idles (`hlt`, `mwait` or polling: a tunable).
 ## Network and AI path
 
 ```
-Claude ⇄ TLS 1.3 (embedded-tls, pinned GTS Root R4 / ISRG Root X2)
-       ⇄ HTTP/1.1 (chunked) ⇄ smoltcp TCP/DHCP/DNS ⇄ e1000e/I219 driver (polled)
+web ⇄ TLS 1.3 (embedded-tls, Mozilla roots)
+    ⇄ HTTP/1.1 (chunked) ⇄ smoltcp TCP/DHCP/DNS ⇄ e1000e/I219 driver (polled)
 ```
 
-`ai::claude::converse` runs the agent loop: the first user turn carries the
-self-model, requests stream over SSE (`ai::sse` rebuilds the full message so
-thinking blocks and tool inputs are echoed back unchanged), tool calls are
-executed against the kernel's bounded APIs, and the history is append-only.
-`ai_endpoint=http://<private-ip>:port` redirects to a local mock for testing
-(`tools/test_ai.sh`).
+Juku's tools (`ai::agent`, `ai::tools`) run on the UI core for the model on
+the AI cores; system changes go only through `sys::tune` (bounds, risk,
+journal). See AI_ENGINE.md.
 
 ## Remote development and hot deploy
 
@@ -176,11 +173,14 @@ caller commits only if the score beats the noise floor (3%).
 Current knobs: `ui.refresh_ms`, `sched.tick_hz`, `cpu.idle`,
 `cpu.prefetch_off`, `cpu.turbo`, `cpu.ratio`, `cpu.hwp`, `cpu.epp`.
 
-## Hardware notes: HP EliteDesk 800 G3 Mini
+## Hardware notes: HP EliteDesk 800 G2 Desktop Mini
 
-* i5-7500: 4C/4T Kaby Lake, 3.4 GHz base / 3.8 GHz turbo, AVX2, HWP (Speed
-  Shift), RAPL energy counters, digital thermal sensor. All exposed live.
-* Q270 PCH: xHCI USB 3.0, AHCI SATA, Intel I219-LM gigabit Ethernet.
+* i5-6500T: 4C/4T Skylake, 2.5 GHz base / 3.1 GHz turbo, 35 W, AVX2, HWP
+  (Speed Shift), RAPL energy counters, digital thermal sensor. All exposed
+  live. 12 GB DDR4 (dual channel matters for the AI: generation is bound by
+  memory bandwidth). Intel HD Graphics 530.
+* Intel 100-series PCH: xHCI USB 3.0, AHCI SATA, Intel I219-LM gigabit
+  Ethernet, Intel HD Audio. Wi-Fi: an Intel M.2 card (see WIFI.md).
 * No PS/2 ports: keyboards are USB, handled by AI-OS's own xHCI driver
   (Intel's controller uses 64-byte contexts and needs a BIOS ownership
   handoff and scratchpad buffers, all implemented). Keyboards behind an
@@ -192,15 +192,4 @@ Current knobs: `ui.refresh_ms`, `sched.tick_hz`, `cpu.idle`,
 
 ## Roadmap
 
-Done: network + TLS + Claude agent loop with streaming; native xHCI keyboard;
-SMP; installer; PM-timer clock calibration; remote development with hot
-deploy. The long-term plan is in `ROADMAP.md`.
-
-1. Validation on the physical EliteDesk 800 G3 Mini (I219-LM PHY/ULP quirks,
-   Intel xHCI, Speed Shift and RAPL telemetry on real silicon).
-2. USB hubs and mice; xHCI and NIC interrupts (MSI) instead of polling.
-3. Native NVMe driver + an AI-OS data partition (persistent journal, logs,
-   conversation memory).
-4. Move network/AI work onto an application processor.
-5. AI-generated tools: small sandboxed programs Claude writes on request,
-   verified and run by the OS.
+See [ROADMAP.md](ROADMAP.md).

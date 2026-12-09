@@ -1,4 +1,4 @@
-//! Remote development service: lets Claude Code (or any tool on the LAN)
+//! Remote development service: lets a development PC (tools/aios, e.g. driven by Claude Code)
 //! drive AI-OS: run commands, follow the screen, take screenshots, read
 //! logs and the self-model, type keys, and hot-deploy a new kernel image
 //! straight into RAM (`sys::kexec`).

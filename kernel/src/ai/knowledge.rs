@@ -122,60 +122,11 @@ pub fn search_hybrid(query: &str, q: &[f32], embs: &[(u32, Vec<f32>)], k: usize)
     })
 }
 
-// ------------------------------------------------- Claude's answers
-//
-// What Claude answered is kept so the local model can look it up later
-// (the same question is not paid for twice). It is reference material in
-// the prompt, never training data.
-
-pub const CLAUDE_PATH: &str = "/aios/memory/claude.tsv";
-
-fn clean_field(s: &str) -> String {
-    s.replace('\t', " ").replace('\n', " / ")
-}
-
-pub fn add_claude_answer(q: &str, a: &str) {
-    let (q, a) = (q.trim(), a.trim());
-    if q.is_empty() || a.len() < 2 {
-        return;
-    }
-    let vol = data_vol();
-    let mut t = crate::fs::read(vol, CLAUDE_PATH).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-    let a: String = a.chars().take(1500).collect();
-    t.push_str(&format!("{}\t{}\n", clean_field(q), clean_field(&a)));
-    // keep the newest 500
-    let lines: Vec<&str> = t.lines().collect();
-    let keep = if lines.len() > 500 { lines[lines.len() - 500..].join("\n") + "\n" } else { t.clone() };
-    let _ = write_file(vol, CLAUDE_PATH, keep.as_bytes());
-}
-
-pub fn claude_answers() -> Vec<(String, String)> {
-    let t = crate::fs::read(data_vol(), CLAUDE_PATH).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-    t.lines().filter_map(|l| l.split_once('\t')).map(|(q, a)| (q.to_string(), a.replace(" / ", "\n"))).collect()
-}
-
 fn content_words(s: &str) -> Vec<String> {
     let mut w: Vec<String> = s.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() > 2).map(|w| w.to_lowercase()).collect();
     w.sort();
     w.dedup();
     w
-}
-
-/// The earlier Claude answer whose question shares most of its words with
-/// `query` (at least 60 %).
-pub fn claude_lookup(query: &str) -> Option<(String, String)> {
-    let qw = content_words(query);
-    let mut best: Option<(f32, (String, String))> = None;
-    for (q, a) in claude_answers() {
-        let w = content_words(&q);
-        let shared = qw.iter().filter(|x| w.contains(x)).count() as f32;
-        let overlap = if qw.is_empty() || w.is_empty() { 0.0 } else { shared / (qw.len().max(w.len()) as f32) };
-        let score = overlap;
-        if score >= 0.6 && best.as_ref().map(|b| score > b.0).unwrap_or(true) {
-            best = Some((score, (q, a)));
-        }
-    }
-    best.map(|b| b.1)
 }
 
 // ------------------------------------------------- examples from usage

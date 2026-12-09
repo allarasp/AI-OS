@@ -1,6 +1,6 @@
 //! Calculator: type or click an expression; it is evaluated as you go.
 //! Precedence, parentheses, unary minus, %, ^. "Ask AI" hands anything the
-//! calculator can't do (units, words, functions) to Claude.
+//! calculator can't do (units, words, functions) to Juku.
 
 use crate::gfx::{Canvas, Size};
 use crate::hw::keyboard::{Key, KeyEvent};

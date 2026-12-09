@@ -1,5 +1,5 @@
 //! Notes: a plain-text editor. Ctrl+S saves (asks for a path the first
-//! time), Ctrl+K asks Claude about the document, Ctrl+O opens Files.
+//! time), Ctrl+K asks Juku about the document, Ctrl+O opens Files.
 
 use crate::gfx::{mix, Canvas, Size};
 use crate::hw::keyboard::{Key, KeyEvent};
@@ -45,7 +45,7 @@ impl Editor {
         }
         let status = match &path {
             Some(p) => format!("opened {}", p),
-            None => String::from("new note · Ctrl+S save · Ctrl+K ask Claude"),
+            None => String::from("new note · Ctrl+S save · Ctrl+K ask Juku"),
         };
         Editor { vol, path, lines, row: 0, col: 0, top: 0, left: 0, modified: false, status, prompt: None, geom: (0, 0, 10), dir: String::from("/"), anchor: None }
     }
@@ -267,7 +267,7 @@ impl Surface for Editor {
         if let Some((kind, buf)) = &self.prompt {
             let label = match kind {
                 Prompt::SaveAs => "Save as: ",
-                Prompt::AskAi => "Ask Claude about this document: ",
+                Prompt::AskAi => "Ask Juku about this document: ",
             };
             let x = cv.text(10, sy + 6, label, AI, Size::S16, true);
             let t: String = buf.iter().collect();
@@ -437,7 +437,7 @@ impl Surface for Editor {
         }
         v.push(("Select all".into(), 4));
         v.push((String::new(), 0));
-        v.push(("Ask Claude about this...".into(), 5));
+        v.push(("Ask Juku about this...".into(), 5));
         v.push(("Save".into(), 6));
         v
     }

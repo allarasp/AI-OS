@@ -1,5 +1,5 @@
 //! A small JSON parser. Values keep the byte range they were parsed from so
-//! callers can echo a sub-document back verbatim (the Claude API requires
+//! callers can echo a sub-document back verbatim (an API may require
 //! assistant content, including thinking blocks, to be returned unchanged).
 
 use alloc::string::String;

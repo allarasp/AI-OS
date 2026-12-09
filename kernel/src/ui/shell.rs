@@ -22,12 +22,11 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("tune", "list tunables  |  tune <key> <value>"),
     ("journal", "every change made to the system, and why"),
     ("model", "the self-model JSON the AI reasons over"),
-    ("ai", "AI status  |  ai <question>  |  ai reset"),
+    ("ai", "Juku's status  |  ai <question>"),
     ("net", "network status"),
     ("usb", "USB controllers and devices"),
     ("cpus", "per-core status (SMP)"),
     ("fetch", "fetch <host> [path]: HTTPS GET with verified TLS"),
-    ("connect", "link Claude: opens a pairing page for your phone, or connect <api-key>"),
     ("ls", "ls [path]: list a folder (volumes: 'ls 1:/path')"),
     ("cat", "cat <path>: show a text file"),
     ("rm", "rm <path>: delete a file"),
@@ -39,7 +38,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("learn", "learn [import <path> | use <package> | pause | resume | save]: training packages the local AI learns in the background"),
     ("open", "open <app | address | search words>: e.g. open err.ee"),
     ("ping", "ping [ip|host]: test the network path (default: the gateway)"),
-    ("dev", "remote development from Claude Code: status, 'dev unpair'"),
+    ("dev", "remote development from a PC (tools/aios): status, 'dev unpair'"),
     ("log", "kernel log"),
     ("clear", "clear the canvas"),
     ("reboot", "restart the machine"),
@@ -423,7 +422,7 @@ pub fn run(line: &str) -> Outcome {
         "fetch" => {
             // accepts "host [path]" or a full "https://host/path" URL
             let mut it = rest.split_whitespace();
-            let first = it.next().unwrap_or("api.anthropic.com");
+            let first = it.next().unwrap_or("example.com");
             let first = first.strip_prefix("https://").or_else(|| first.strip_prefix("http://")).unwrap_or(first);
             let (h, p) = match first.find('/') {
                 Some(i) => (&first[..i], &first[i..]),
@@ -551,41 +550,9 @@ pub fn run(line: &str) -> Outcome {
             }
             Outcome::Entries(vec![e(Kind::System, "change journal", v)])
         }
-        "connect" => {
+        "ai" | "juku" => {
             if rest.is_empty() {
-                if let Some(lines) = crate::net::pair::start() {
-                    return Outcome::Entries(vec![e(Kind::Ai, "connect Claude", lines)]);
-                }
-                return Outcome::Entries(vec![e(
-                    Kind::Ai,
-                    "connect Claude",
-                    vec![
-                        format!("network: {}", crate::net::status()),
-                        "Once the network is up, 'connect' opens a pairing page you can use from your phone.".into(),
-                        "Usage: connect sk-ant-...".into(),
-                        "Create an API key at console.anthropic.com (Settings -> API keys).".into(),
-                        "The key is stored in this machine's UEFI NVRAM, never on disk.".into(),
-                        "Alternatively put  anthropic_key=sk-ant-...  in \\aios\\config on the boot drive.".into(),
-                    ],
-                )]);
-            }
-            let ok = config::set("anthropic_key", rest);
-            crate::ai::key_changed();
-            Outcome::Entries(vec![e(
-                if ok { Kind::Good } else { Kind::Warn },
-                "connect Claude",
-                vec![
-                    format!("key {} saved{}", crate::ai::mask(rest), if ok { " to NVRAM" } else { " for this session (NVRAM write failed)" }),
-                    crate::ai::status_line(),
-                ],
-            )])
-        }
-        "ai" | "claude" => {
-            if rest.is_empty() {
-                Outcome::Entries(vec![e(Kind::Ai, "AI", crate::ai::describe())])
-            } else if rest == "reset" {
-                crate::ai::claude::reset();
-                Outcome::Entries(vec![e(Kind::Ai, "AI", vec!["conversation cleared".into()])])
+                llm("")
             } else {
                 Outcome::Ai(rest.to_string())
             }
@@ -629,15 +596,10 @@ pub fn run(line: &str) -> Outcome {
         "shutdown" | "poweroff" => Outcome::Shutdown,
         "" => Outcome::Entries(vec![]),
         _ => {
-            // the local model answers first (fast, private, has tools; it can
-            // hand hard questions to Claude); `ai_route=claude` reverses that
+            // Juku (the local model) answers anything that isn't a command
             let local_up = crate::ai::local::status().model.is_some() || crate::ai::local::busy();
-            let prefer_claude = crate::sys::config::get("ai_route").map(|v| v == "claude").unwrap_or(false);
-            if local_up && !(prefer_claude && crate::ai::ready()) {
+            if local_up {
                 return llm(line);
-            }
-            if crate::ai::ready() {
-                return Outcome::Ai(line.to_string());
             }
             if let Some(c) = intent(line) {
                 let mut out = run(c);
@@ -655,7 +617,7 @@ pub fn run(line: &str) -> Outcome {
                 Kind::Warn,
                 "not understood (yet)",
                 vec![
-                    format!("'{}' isn't a command, and the AI is not connected.", line),
+                    format!("'{}' isn't a command, and Juku has no model loaded.", line),
                     crate::ai::status_line(),
                     "Type 'help' for commands.".into(),
                 ],

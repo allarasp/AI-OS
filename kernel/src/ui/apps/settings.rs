@@ -1,5 +1,5 @@
-//! Settings: keyboard, mouse, time zone, display, network, Claude, remote
-//! development and power. Every choice is saved in NVRAM (`config::set`)
+//! Settings: keyboard, mouse, time zone, display, network, Juku and remote
+//! development, power. Every choice is saved in NVRAM (`config::set`)
 //! and applied at once.
 
 use crate::gfx::{mix, Canvas, Size};
@@ -15,8 +15,6 @@ use alloc::vec::Vec;
 #[derive(Clone)]
 enum Act {
     Set(&'static str, String),
-    Connect,
-    Disconnect,
     Unpair,
     SyncTime,
     Reboot,
@@ -24,7 +22,7 @@ enum Act {
     Section(usize),
 }
 
-const SECTIONS: [&str; 7] = ["Keyboard", "Mouse", "Date & time", "Display", "Network", "Claude", "System"];
+const SECTIONS: [&str; 7] = ["Keyboard", "Mouse", "Date & time", "Display", "Network", "Juku", "System"];
 
 pub struct Settings {
     section: usize,
@@ -162,18 +160,10 @@ impl Surface for Settings {
                 }
             }
             5 => {
-                heading(cv, x, &mut y, "Claude");
+                heading(cv, x, &mut y, "Juku");
                 label(cv, x, &mut y, &crate::ai::status_line());
-                if let Some(k) = crate::ai::key() {
-                    label(cv, x, &mut y, &format!("API key {}", crate::ai::mask(&k)));
-                }
-                y += 6;
-                let mut bx = x;
-                self.button(cv, &mut bx, y, "Link with phone", false, Act::Connect);
-                if crate::ai::key().is_some() {
-                    self.button(cv, &mut bx, y, "Disconnect", true, Act::Disconnect);
-                }
-                y += 50;
+                label(cv, x, &mut y, "Runs on this machine only. The Learning Center shows what it learns.");
+                y += 26;
                 heading(cv, x, &mut y, "Remote development");
                 for l in crate::net::devd::describe() {
                     cv.text(x, y, &l, DIM, Size::S16, false);
@@ -218,12 +208,6 @@ impl Surface for Settings {
             Act::Set(k, v) => {
                 let ok = config::set(k, &v);
                 self.note = if ok { String::from("saved") } else { String::from("applied (could not save to NVRAM)") };
-            }
-            Act::Connect => return Some(crate::ui::shell::run("connect")),
-            Act::Disconnect => {
-                config::set("anthropic_key", "");
-                crate::ai::key_changed();
-                self.note = String::from("Claude disconnected");
             }
             Act::Unpair => {
                 crate::net::devd::unpair();

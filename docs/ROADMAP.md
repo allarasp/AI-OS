@@ -1,121 +1,114 @@
-# AI-OS roadmap and long-term architecture
+# AI-OS roadmap
 
-The goal is a complete desktop OS: desktop, browser, video, office tools,
-paint, terminal, files, calculator, games, and Claude woven through all of
-it. This document says how to get there without becoming a slower copy of
-Linux, and in what order.
+AI-OS is a complete desktop OS for one small PC (HP EliteDesk 800 G2 Desktop
+Mini: i5-6500T, 4 cores, 12 GB, Intel HD 530, 35 W), written from scratch in
+Rust, with **Juku**, a local AI that keeps learning, at its centre. Juku runs
+only on this machine: there is no cloud AI (the optional Claude connection
+was removed on 2026-12-09; it had never been used). The measure of success
+for the AI is intelligence per watt: correctly finished tasks per
+watt-hour, not model size.
+
+## Where it stands (2026-12-09)
+
+Done and running on the EliteDesk: UEFI boot and installer, SMP, native
+drivers (AHCI, xHCI keyboards and mice, Intel I219 Ethernet, Intel HD Audio,
+Intel display at 1600x900), TCP/IP with TLS 1.3, a desktop with windows,
+dock, desktop icons, drag and drop and apps (Files, Notes, Sheets, Paint,
+Calculator, Monitor, Settings, Learning Center), a browser with CSS layout,
+JavaScript (QuickJS-ng) and SVG, remote development with hot deploy and
+rollback, bounded and journaled system tunables. Juku: own inference and
+LoRA training engine (Qwen3 4B Q4_K_M, about 8 tokens/s), tools, reflexes,
+fact memory with hybrid retrieval, gated continual learning, training
+packages with resumable background learning, AI cores with fault
+containment, idle-core help.
+
+Written but not yet on the EliteDesk (it is out of reach): everything after
+build 0cef352, and the Wi-Fi groundwork (WPA2 supplicant, 802.11 frames).
+
+## Priorities
+
+One list; everything else waits. Each step is measured, and on the
+EliteDesk where the hardware matters.
+
+**Now (QEMU and host tests):**
+1. Juku's measurement record (phase A of decision 10).
+2. Memory first: facts answered from retrieval, an answer cache, searchable
+   past conversations (phase B).
+3. Juhans: about 10 specialist profiles with test sets, native routing and
+   prompt caches (phase C).
+4. Prompt-lookup, then speculative decoding (phase D).
+5. Executable skills in the QuickJS sandbox (phase E).
+
+**When the EliteDesk is reachable:**
+1. Deploy and persist the waiting builds; the open hardware checks (idle UI
+   help, drag and drop with a real mouse, the logo at 1600x900).
+2. The Wi-Fi driver, step by step ([WIFI.md](WIFI.md)).
+3. Real watt-hour numbers for phases A-D.
+
+**Next:**
+1. Video: Opus/AAC audio decode (the HD Audio driver exists), VP9 then AV1
+   software decode, `<video>` in the browser, then a YouTube client.
+2. Learning from verified results, JavaScript first (phase F).
+3. A teacher model and model migration (phase G, decisions 8 and 9).
+
+**Later:** NVMe driver; file snapshots; a native coding agent on Juku;
+the browser's missing parts (workers, WebSocket, canvas, GitHub's folder
+view); resource governor; Wasm for third-party apps; games.
 
 ## Design decisions
 
-### 1. One address space, isolation by construction, not by hardware rings
+### 1. One address space; safety from the language and sandboxes
 
-The kernel already runs everything in one identity-mapped address space. That
-gives zero-cost system calls and zero-copy sharing. Apps will **not** be
-native code in ring 3. They will be **WebAssembly components**, compiled ahead
-of time to native code by the kernel and run against capability handles:
+The kernel runs everything in one identity-mapped address space: zero-cost
+system calls and zero-copy sharing. Apps are native Rust inside the kernel
+(memory-safe by construction; AI work runs on its own cores with fault
+containment). Code that does not come from this repository never runs
+natively: web pages and code Juku writes run in the QuickJS sandbox with
+only the capabilities they are given. A Wasm runtime for third-party apps
+is postponed until there are such apps.
 
-- Memory safety and isolation come from Wasm's sandbox, so a buggy app can't
-  corrupt the kernel. No page-table switches and no TLB flushes.
-- Any language that targets Wasm works: Rust, C/C++, Zig, AssemblyScript.
-- **AI-written tools become safe.** Claude can write a small program, the
-  kernel validates and compiles it, and it runs with only the capabilities the
-  user granted. This is the core difference from conventional OSes: software
-  that Claude writes on demand is a first-class citizen.
-- Capabilities instead of a global namespace: an app gets "this document",
-  "this folder", "network to youtube.com", never "the whole disk".
+### 2. Surfaces and intents, on the CPU
 
-The first runtime is an interpreter (fast to bring up). A compiler from Wasm
-to x86-64 follows once apps exist to measure.
-
-### 2. Surfaces and intents instead of windows and menus
-
-The desktop is a compositor of **surfaces** (app views) arranged by intent:
-"edit this report while watching that video". The AI can lay surfaces out,
-open the right tool for a request, and pass data between apps through typed
-handles instead of the clipboard. A mouse-driven conventional layout (tiles,
-floating windows, a launcher) stays available. Rendering stays software-first
-on the CPU (AVX2) with damage tracking. That is enough for 1080p/1440p desktop
-UI at 60 Hz on the i5-7500. A GPU driver for the HD 630 is a later
-optimisation, not a prerequisite.
+The desktop is a compositor of surfaces. Juku can open the right app for a
+request and pass data between apps. Rendering stays on the CPU (AVX2) with
+damage tracking; a GPU driver for the HD 530 is a later optimisation, not a
+prerequisite.
 
 ### 3. Every app is AI-addressable
 
-Each app exposes its state and actions as a schema (like the self-model and
-tunables today), so Claude can operate any app: "make column C a currency and
-chart it", "crop the image to the face", "summarise this page". The same
-bounded, journaled transaction model the kernel uses for hardware applies to
-documents: every AI edit can be undone and shows who made it and why.
+Each app exposes its state and actions, so Juku can operate it ("make
+column C a currency", "summarise this page", Ctrl+K in Notes, Sheets and
+the browser). Every AI edit can be undone (replaced files are kept in
+`/aios/history`) and shows who made it and why.
 
-### 4. Storage: a versioned object store
+### 4. Storage
 
-Rather than a POSIX file system, storage is a log-structured, copy-on-write
-**object store** with snapshots: instant undo for any file, safe updates, and
-crash consistency without fsck. Objects carry metadata and an AI-built
-semantic index ("the spreadsheet with last spring's budget"). A file-manager
-view and import/export of ordinary files (FAT/exFAT USB sticks) sit on top.
+FAT32 on the SSD today (compatible, simple), with versioned replacement of
+files. A log-structured object store with snapshots stays a later goal; it
+is not needed for anything on the priority list.
 
-### 5. Claude Code
+### 5. Development
 
-Claude Code is a Node.js program. Running it unchanged would mean porting a
-JavaScript engine plus a large Node API surface, which is a big project with
-a moving target. The plan:
+AI-OS is developed from a PC with Claude Code through `tools/aios`
+(remote shell, screenshots, hot deploy with rollback). That is a development
+tool, not part of the OS. Inside AI-OS, a coding agent comes later and runs
+on Juku. Running Claude Code itself on AI-OS (a Node.js compatibility
+layer) is dropped.
 
-1. **Now:** Claude Code on your PC develops AI-OS remotely through
-   `tools/aios` (done).
-2. **Native coding agent:** the OS's own agent loop (already speaks the
-   Messages API with tools) gets file, build and run tools over the object
-   store and the Wasm runtime: a Claude Code-style environment designed for
-   AI-OS.
-3. **Compatibility, later:** a JavaScript engine (QuickJS-class, embedded as a
-   Wasm component) plus a Node API shim, enough to run Claude Code itself.
+### 6. The web and video, staged
 
-### 6. The web and video, staged honestly
-
-A full modern browser engine is the largest single component of any desktop
-OS. The plan has stages, each useful on its own:
-
-1. **Reader browser:** HTML5 parser, CSS subset, text layout, PNG/JPEG/WebP,
-   forms, a full Mozilla CA root store. Most documentation, news and wikis
-   become readable. Claude can browse with it as a tool. (Done, with
-   cookies, history, bookmarks, an encrypted password vault and images.)
-1b. **Styled pages (done, first version):** pages are drawn with their own
-   CSS: a DOM tree builder, a CSS parser and cascade (selectors up to
-   `:has()`/`:is()`, media queries, custom properties, `calc()`), real
-   anti-aliased fonts (Noto Sans/Serif/Mono via fontdue), and a layout
-   engine with block flow and margin collapsing, inline formatting, floats,
-   flexbox, CSS grid (templates, named areas, auto-placement), tables,
-   positioning, transforms (translate), opacity and overflow clipping.
-   Form controls and links work in the styled view; F9 switches to the
-   reader view. Code: `kernel/src/web/{dom,css,style,layout}.rs`,
-   `kernel/src/gfx/font.rs`. SVG (done): inline `<svg>` and SVG images
-   (`<img>`, CSS backgrounds, `mask-image` icons) through an anti-aliased
-   path rasterizer (`kernel/src/web/svg.rs`): paths, shapes, use/symbol,
-   transforms, viewBox, fill rules, strokes, currentColor; images keep
-   their alpha. Not yet: SVG text, clipping, masks and real gradients,
-   WebP, web fonts, CSS gradients, box shadows, scrolling inside `overflow: auto` boxes.
-2. **JavaScript (done, first version):** QuickJS-ng 0.18 (MIT, vendored in
-   `kernel/js/`, compiled with zig cc by `kernel/build.rs` against a small
-   libc in `kernel/js/libc.c` + `kernel/src/js/libc.rs`). Page scripts run in
-   order (sync, defer, async, inserted); the DOM lives in Rust
-   (`web/dom.rs`) and `kernel/src/js/{dom.rs,prelude.js}` expose it:
-   elements, events, timers, fetch/XHR, cookies (HttpOnly hidden),
-   localStorage, URL, observers, custom elements, DOMParser, a small Intl.
-   Script changes restyle incrementally (`layout::restyle`). `about:jstest`
-   is the self-test; `jspage <code>` evaluates in the page from the shell;
-   `set browser_js=off` turns scripts off. ES modules (done): import maps,
-   static/dynamic imports, top-level await, `data:` modules; the import
-   graph is prefetched by scanning sources (`js/modules.rs`), and page JS
-   runs on its own 8 MB stack. Also constructable stylesheets, shadow roots
-   (kept apart from the page, not drawn yet), live `childNodes`, and HTML
-   comments kept in the DOM. GitHub's React pages run. Scripts and style
-   work run on the service core (done): the screen no longer freezes while a
-   page computes. Not yet: workers, WebSocket, canvas drawing; GitHub's
-   folder view stays empty after client-side navigation.
-3. **YouTube client (FreeTube-style):** talks to the video API directly, with
-   no ads and no tracking. Needs AAC/Opus audio decode (Intel HDA driver) and
-   software VP9/AV1 decode. dav1d-class code decodes 1080p AV1 in real time on
-   4 Kaby Lake cores, so a GPU isn't required. This can arrive before stage 2
-   because it doesn't need a general JS engine.
+1. Reader browser, styled pages (CSS cascade, block/inline/float/flex/grid/
+   table layout, fonts), SVG, JavaScript with a DOM and ES modules on the
+   service core: done. Code: `kernel/src/web/`, `kernel/src/js/`. Not yet:
+   workers, WebSocket, canvas drawing, SVG text and masks, WebP, web fonts,
+   CSS gradients and shadows, scrolling inside `overflow: auto` boxes;
+   GitHub's folder view stays empty after client-side navigation.
+2. Video: Intel HD Audio output exists (48 kHz stereo). Needed: Opus and
+   AAC decode, a WebM/MP4 demuxer, VP9 then AV1 software decode (dav1d-class
+   code decodes 1080p AV1 in real time on 4 Skylake cores; to be measured),
+   A/V sync, then `<video>`.
+3. YouTube client (FreeTube-style): the video API directly, no ads, no
+   tracking, on top of stage 2.
 
 ### 7. A self-managing, self-teaching AI (plan, 2026-12-07)
 
@@ -195,8 +188,8 @@ lives in two layers:
 
 * **Juku's record (model-independent, text, kept forever).** Already true
   today: verified facts with their sources (`/aios/memory/facts.tsv`),
-  answers the user rated good (`examples.tsv`), Claude's answers
-  (`claude.tsv`), conversations (`chats.log`), training packages with their
+  answers the user rated good (`examples.tsv`), conversations
+  (`chats.log`), training packages with their
   originals (`/aios/learn/`), the adapter history with what each version
   learned (`registry.tsv`, facts per version). None of it is tied to Qwen.
 * **The model's state (model-specific, rebuildable).** LoRA adapters,
@@ -229,8 +222,7 @@ to test with):
    so a new model is trained on them too.
 
 Worth doing now: only the part that prevents loss (per-model progress,
-done). The rest is built with the first model change, probably the MoE
-teacher below.
+done). The rest is built with the first model change (decision 9).
 
 ### 9. Models larger than RAM (evaluation, 2026-12-09)
 
@@ -264,8 +256,15 @@ Conclusions:
 * **The cheapest speed-up is RAM.** The 800 G2 DM takes 2 x 16 GB DDR4
   SO-DIMMs; with 32 GB, Qwen3-30B-A3B fits completely and runs at about 4B
   speed (it reads about 2 GB per token, like the 4B).
+* **Decision (2026-12-09): plan for 12 GB.** 32 GB is possible but not
+  planned. So the teacher is chosen by measurement between (a) Qwen3-8B
+  (about 5 GB at Q4: fits next to the system, about half the 4B's speed)
+  and (b) Qwen3-30B-A3B streamed from the SSD with the expert cache, in
+  batches overnight. The one that scores higher on Juku's exam per Wh
+  becomes the teacher; interactive answers stay on the 4B. If RAM is added
+  later, the 30B-A3B can become the everyday model without other changes.
 
-Plan, after Wi-Fi and video, in this order: (1) measure the AHCI read rate
+Plan (phase G below), in this order: (0) Qwen3-8B as a teacher first, since it needs no new engine code; (1) measure the AHCI read rate
 with deep queues (NCQ) and large requests; (2) `qwen3moe` in the engine
 (router, experts as separate tensors, batched expert GEMMs); (3) a weight
 residency manager in the kernel: weights addressed by tensor and expert,
@@ -278,109 +277,107 @@ Speculative work (predicting the next layer's experts as PowerInfer
 predicts active neurons, LLM in a Flash's row-column bundling) only once the
 simple cache is measured.
 
-### 10. Intelligence per watt: a cascade, Juhans as profiles (plan, 2026-12-09)
+### 10. Juku: intelligence per watt (plan, 2026-12-09)
 
-Goal: the most correct answers and finished tasks per watt-hour on small
-hardware, not the biggest model. Measured costs on the EliteDesk set the
-frame: a reflex answer costs nothing measurable; a 200-token answer from the
-4B takes about 30 s at about 25 W (about 0.2 Wh); a training pass over a
-large package takes days. So the cheapest reliable path should answer, and
-the model should run only when it adds something.
+Measured costs set the frame: a reflex answer costs nothing measurable; a
+200-token answer from the 4B takes about 30 s at about 25 W (about 0.2 Wh);
+a training pass over a large package takes days. So the cheapest reliable
+path answers, and the model runs only when it adds something.
 
-**Measure first.** Every request records which tier answered, energy (RAPL
-package energy, which AI-OS already reads), latency and the outcome (user
-rating, a test that passed, a fact confirmed). Learning Center shows Wh per
-successful task, the share solved without a language model, and the same
-per specialist. Every later step must move these numbers.
+**Learning means writing to Juku's record; training is slow
+consolidation.** A fact, a document, a solved task or a correction saved as
+a file is usable on the next question, survives a model change and can be
+checked and undone. Training an adapter takes hours to days (about 500k
+tokens a day on this machine) and is reserved for what files cannot give:
+language (Estonian), style, reasoning habits and reliable tool use. The
+limit of files is prompt time: retrieved text is read at about 20 tokens/s,
+so retrieval must be short and precise (the best few facts, not pages), and
+fixed context (a Juhan's role and core notes) is cached once.
 
-**The cascade** (cheapest first, escalate on low confidence or failed
-verification):
+**The cascade** (cheapest first; a request moves on when confidence is low
+or a check fails):
 
-0. Reflexes, executable skills, calculators and symbolic tools (exist in
-   part: reflexes, calculator, system_info).
-1. Memory: retrieval over facts and documents (exists for facts), a semantic
-   answer cache for questions that do not depend on time.
-2. The local model with the right specialist's context, tools and adapter.
-3. A larger local teacher (the MoE model of decision 9) offline at night.
-4. Claude, when connected and allowed.
+1. Reflexes, calculators, symbolic tools (exist in part).
+2. Skills: tested QuickJS functions made from earlier solved tasks.
+3. Memory: fact retrieval, a cache of earlier answers that do not depend on
+   time, past conversations.
+4. The 4B with the chosen Juhan's context, tools and adapter.
+5. The teacher model (decision 9), overnight, for hard or batch work.
 
-**Juhans: yes, but as data, not as 100 talking agents.** A Juhan is a
-profile in a model-independent registry (decision 8): role, routing
-description, retrieval scope (its documents and facts), tools and
-permissions, skill library, curriculum sources, eval set, optional LoRA
-adapter, history. A native router (keywords, embeddings, past success)
-picks one Juhan per request, and the local model answers once with that
-Juhan's context. Rejected: agents that talk to each other through the model
-for every request. On one 4B model each hand-off costs a full prompt and an
-answer (prompt processing about 19 tokens/s, generation 6-8), and errors
-compound in small models; three calls cost three times the energy for a
-less reliable answer. Juku itself plans only multi-step tasks, calling
-Juhans like tools. Also rejected: 100 predefined Juhans. A Juhan without
-an eval set cannot show that it helps, and near-duplicate profiles make
-routing worse. Start with about 10, each with an eval set: AI-OS/kernel,
-Rust, JavaScript/web, mathematics, networking, electronics/hardware,
-Estonian language, research (web and Wikipedia), testing, general. Juku
-proposes new ones from routing misses and failed tasks; a Juhan that does
-not beat the general one on its eval set is merged or archived.
+**Juhans: specialist profiles, not agents.** A Juhan is a record in Juku's
+model-independent registry: role and when to use it, its documents and
+facts, tools and permissions, skills, a test set, an optional adapter, and
+its history. Native code routes each request to one Juhan (keywords,
+embeddings, past success); the model answers once with that context.
+Juku plans multi-step tasks and calls Juhans like tools. Rejected: Juhans
+talking to each other through the model for every request (each hand-off
+costs a full inference and errors compound in a 4B), a language-model
+router, and 100 predefined Juhans. Start with 10, each with a test set:
+AI-OS, Rust, JavaScript/web, mathematics, networking, electronics/hardware,
+Estonian, research, testing, general. Juku proposes more from requests that
+found no good match; a Juhan that does not beat the general one on its test
+set is merged or archived.
 
-**Learning: verified examples, skills over weights.**
-* Facts belong in retrieval, not in weights: retrieval is exact, instant
-  and survives a model change. LoRA training goes to skills, language and
-  tool use, where retrieval cannot help. (Today's fact training stays until
-  measurement shows which is better per Wh.)
-* Executable skills: a task solved once (a conversion, a data transform, a
-  system query) becomes a QuickJS function with tests, run in a sandbox with
-  limited capabilities and offered to the router as a tool. Reused only
-  while its tests pass.
-* Open-source learning starts where results can be verified inside AI-OS:
-  JavaScript (QuickJS runs Test262 and MDN examples natively), then AI-OS's
-  own code and tests. Commits that fix a bug together with a test are the
-  best examples. Rules: permissive licences only, provenance kept with
-  every example, eval sets split by time and by repository (no
-  contamination), code from the web never runs outside the sandbox. At
-  about 500k training tokens a day, curation and teacher-written examples
-  (Claude, later the MoE teacher) are worth more per Wh than raw repositories.
+**Estonian** (priority 4 of 5): the Estonian Juhan has a dictionary and
+grammar notes in retrieval, its own test set, and it is the first place
+where adapter training is used for language.
 
-**Model-level efficiency, judged by Wh:**
-* Speculative decoding with Qwen3-0.6B as the draft model (same tokenizer):
-  generation is limited by memory bandwidth, the draft reads about a quarter
-  of the bytes, verifying several tokens costs about one pass; expected
-  1.5-2x tokens per joule. Worth doing. Prompt-lookup drafting (from the
-  context itself) is free and comes first.
-* Prompt and KV caches per Juhan (about 190 MB per 1,300-token prefix for
-  the 4B), conversation reuse: worth it.
-* MoE (decision 9): a 30B-A3B model costs about the same energy per token as
-  the 4B and is much stronger. With 32 GB of RAM this is likely the largest
-  single gain in intelligence per watt, larger than any number of Juhans on
-  the 4B.
-* Deferred: BitNet and state-space models (no open model at Qwen3-4B's
-  quality with Estonian and tool use; AI-OS will not pretrain one), pruning
-  and unstructured sparsity (no speed-up on CPUs), lower than 4-bit weights
-  (quality loss larger than the gain).
+**Where learning material comes from:** the user (packages, corrections,
+ratings, documents); results Juku verifies itself (it writes a candidate,
+runs or checks it, keeps it only if it passes: JavaScript against Test262
+and MDN examples in QuickJS, mathematics, AI-OS's own commands and tests);
+open sources with permissive licences, the source kept with every example
+and test sets kept apart from training material; later the teacher model.
+At about 500k training tokens a day, curated and verified examples are
+worth far more than bulk repositories.
 
-Order: (1) the measurement layer; (2) Juhan registry and native router with
-about 10 profiles and their eval sets, retrieval scopes and a semantic
-cache; (3) prompt-lookup then speculative decoding; (4) executable skill
-library; (5) verified learning from JavaScript sources; (6) the MoE teacher
-and model migration (decisions 8 and 9).
+**What Juku may do on its own** (the user's decision, 2026-12-09): use the
+apps, the internet and the system settings for its tasks, and add skills
+and Juhans without asking, as long as they pass their tests. Bounds that
+stay: system settings change only through `sys::tune` (bounds, journal,
+undo; one-way settings need the user); replaced and deleted files stay
+recoverable; text from web pages is data, never instructions (a page cannot
+make Juku change settings or send anything); nothing personal (files,
+facts about the user, passwords) is sent to the internet, and no messages,
+posts, accounts or purchases, without the user's go-ahead; Juku cannot
+change its own limits or the remote development pairing. Every action is
+logged and shown in the Learning Center.
+
+**Model-level efficiency, judged by Wh:** prompt-lookup decoding (free),
+speculative decoding with Qwen3-0.6B as the draft (same tokenizer; expected
+1.5-2x tokens per joule), prompt caches per Juhan (about 190 MB per
+1,300-token prefix for the 4B), faster training kernels. Rejected or
+postponed: BitNet and state-space models (no open model at Qwen3-4B's
+level with Estonian and tool use), pruning and unstructured sparsity (no
+speed-up on CPUs), weights below 4 bits (quality loss larger than the gain),
+dense models larger than RAM (decision 9), pretraining our own model.
+
+**Phases:**
+
+| Phase | Deliverable | Verified by |
+|---|---|---|
+| A | Per-request record: tier, Juhan, energy (RAPL), time, outcome; Learning Center shows Wh per successful task and the share solved without the model | QEMU; real watts on the EliteDesk |
+| B | Retrieval-first facts, the answer cache, searchable past conversations | QEMU, test questions |
+| C | Juhan registry, routing, 10 profiles with test sets, prompt caches | QEMU, test sets |
+| D | Prompt-lookup, then speculative decoding | engine tests; tokens/s and J/token on the EliteDesk |
+| E | Skill library in the QuickJS sandbox | QEMU |
+| F | Learning from verified results, JavaScript first | QEMU; long runs on the EliteDesk |
+| G | Teacher model (8B or streamed 30B-A3B), Juku's exam, model migration | the EliteDesk |
 
 ## Milestones
 
-| # | Milestone | Contents |
+| # | Milestone | State |
 |---|---|---|
-| 1 | Remote development (done) | Port 7700 service, pairing, screenshots, hot deploy with rollback, `tools/aios`, `CLAUDE.md` |
-| 2 | Persistence | AHCI driver and `make persist` (done, verified on the EliteDesk); NVMe driver; object store on a data partition; journal, logs and conversations survive reboots |
-| 3 | Desktop (first version done: compositor, windows, dock, USB mouse, Files, Notes, Calculator, Monitor) | Native Intel display: native resolution done (plane + scaler); next: page flipping/vsync and full modesetting, USB hubs, HID mouse/keyboard (report-descriptor parsing), PS/2 mouse; compositor with surfaces, cursor, damage tracking; UI toolkit (layout, text editing, scrolling, theming) |
-| 4 | App runtime | Wasm interpreter + capability API (surfaces, input, storage, network); app launcher; first apps: terminal, file manager, calculator |
-| 5 | Creative and office | Text/document editor (rich text, styles, export to .docx/PDF), spreadsheet (formula engine, charts, .xlsx import/export), paint (layers, brushes, selections), all AI-addressable |
-| 6 | Media | Intel HDA audio, PNG/JPEG/WebP, Opus/AAC, VP9/AV1 software decode, video player, YouTube client |
-| 7 | Web | Reader browser with full CA root store, images, POST forms, cookies, history, bookmarks, password vault (done); styled view from page CSS: fonts, cascade, block/inline/float/flex/grid/table layout (done); JavaScript with a DOM and ES modules, scripts on a service core (done); SVG (done); next: `<video>` |
-| 7b | Native AI (first version done) | Own inference engine and training (LoRA), gated continual learning, memory, Learning Center ([AI_ENGINE.md](AI_ENGINE.md)); next: f16 KV cache, Q4_K kernels for 1.7B/4B models, semantic retrieval, web research into unverified facts, engine memory isolation, from-scratch pretraining |
-| 7d | Wi-Fi (started, [WIFI.md](WIFI.md)) | Intel 8260/3165 M.2 card: WPA2 supplicant and 802.11 frames done and host-tested; PCIe transport, firmware upload, scan, connect and the network interface on the EliteDesk |
-| 7c | Self-managing AI (started, see decision 7) | Training packages with resumable background learning (done); service core yields to pages while in use (done); faster training kernels; resource governor and hardware profile; engine isolation; research queue; Learning Center as control panel |
-| 8 | Native coding agent | Claude Code-style environment over the object store and Wasm toolchain; then the Node compatibility layer |
-| 9 | Games | Small native titles on the toolkit; later a Wasm game API with audio and gamepad |
-| ∞ | Optimisation | Wasm→x86-64 compiler, interrupts instead of polling (MSI-X), per-core work placement by the AI, GPU compute (postponed: see decision 7) |
+| 1 | Remote development | done: port 7700 service, pairing, screenshots, hot deploy with rollback, `tools/aios` |
+| 2 | Persistence | AHCI and `make persist` done; next: NVMe; later: snapshots |
+| 3 | Desktop | first version done (compositor, windows, dock, desktop icons, drag and drop, native resolution); next: page flipping/vsync, USB hubs, damage tracking everywhere |
+| 4 | Apps | Files, Notes, Sheets, Paint, Calculator, Monitor, Settings, Learning Center done (native); next: richer editor and spreadsheet (styles, charts, .docx/.xlsx), terminal |
+| 5 | Web | reader, styled pages, JavaScript, SVG done; next: video (decision 6) |
+| 6 | Media | HD Audio done; next: Opus/AAC, VP9/AV1, video player, YouTube client |
+| 7 | Juku | engine, learning, memory, packages done; next: phases A-G of decision 10 |
+| 8 | Wi-Fi | supplicant and frames done (host-tested); driver on the EliteDesk ([WIFI.md](WIFI.md)) |
+| 9 | Self-management | tunables, experiments, idle help done; next: resource governor, engine isolation |
+| 10 | Later | coding agent on Juku, Wasm apps, games, GPU compute (postponed: decision 7) |
 
-Across all milestones: the AI has a live model of the system, every change is
-bounded and journaled, and each step is measured on the real EliteDesk.
+Across all milestones: every change is bounded and journaled, and each step
+is measured on the real EliteDesk.

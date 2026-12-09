@@ -166,7 +166,7 @@ SYS = ("date and time: Sunday 6 December 2026, 13:30 (EET)\nuptime: {up} min\nco
        "CPU: Intel(R) Core(TM) i5-6500T CPU @ 2.50GHz (4 cores, 2500-3100 MHz), load {load}%, 2900 MHz now\n"
        "memory: 7869 MB total, {free} MB free\nCPU temperature: {temp} °C\nCPU power: 6.8 W\ndisk volume 0: AIOS (114472 MB)\n"
        "network: up, 192.168.1.235/24 via 192.168.1.1\nlocal AI: Huihui Qwen3 4B Instruct 2507 Abliterated on 3 cores, 4.5 tok/s\n"
-       "Claude: not connected\noperating system: AI-OS (written from scratch in Rust, no Linux)")
+       "operating system: AI-OS (written from scratch in Rust, no Linux)")
 SYS_Q = [("Is the processor busy right now?", False), ("How long has the computer been running?", False),
          ("Is there enough free RAM to run something big?", False), ("What's the network address of this machine?", False),
          ("How many watts is the CPU using?", False), ("Is the fan going to spin up, how hot is it?", False),

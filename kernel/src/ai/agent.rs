@@ -25,7 +25,7 @@ pub const TOOLS: &str = r#"{"type":"function","function":{"name":"web_search","d
 {"type":"function","function":{"name":"make_note","description":"Save a note for the user (shopping list, reminder, idea) and show it in the Notes app. Put the whole note text in text.","parameters":{"type":"object","properties":{"text":{"type":"string"},"name":{"type":"string","description":"optional short file name"}},"required":["text"]}}}
 {"type":"function","function":{"name":"remember","description":"Save a lasting fact the user told you about themselves, their preferences or this computer, or a correction of something you got wrong. Write it as one complete sentence.","parameters":{"type":"object","properties":{"fact":{"type":"string"}},"required":["fact"]}}}
 {"type":"function","function":{"name":"calculate","description":"Evaluate an arithmetic expression exactly, e.g. 17*23 or (1200-350)/12 or 2^10. Use it for every calculation.","parameters":{"type":"object","properties":{"expression":{"type":"string"}},"required":["expression"]}}}
-{"type":"function","function":{"name":"ask_claude","description":"Only when the user asks for Claude by name, or for a long document or a substantial program: hand the task to Claude, a much larger AI. Claude answers on screen.","parameters":{"type":"object","properties":{"question":{"type":"string"}},"required":["question"]}}}"#;
+{"type":"function","function":{"name":"system_setting","description":"See or change this computer's hardware settings (CPU power and speed, timers). action list shows every setting with its value and allowed range; action set changes one (bounded by the kernel, logged, undoable). Give a short reason.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["list","set"]},"key":{"type":"string"},"value":{"type":"string"},"reason":{"type":"string"}},"required":["action"]}}}"#;
 
 /// Short status line for each tool, shown while it runs.
 pub fn activity(name: &str) -> &'static str {
@@ -39,7 +39,7 @@ pub fn activity(name: &str) -> &'static str {
         "write_file" => "writing a file",
         "remember" => "remembering",
         "make_note" => "saving a note",
-        "ask_claude" => "asking Claude",
+        "system_setting" => "checking system settings",
         "encyclopedia" => "looking it up",
         "calculate" => "calculating",
         _ => "using a tool",
@@ -150,12 +150,12 @@ pub fn poll() {
                 "learning is open".into()
             } else {
                 let n = json::parse(&format!("{{\"app\":{},\"path\":{}}}", crate::sys::model::esc(&app), crate::sys::model::esc(&s("path")))).unwrap();
-                super::claude::run_tool("open_app", &n).0
+                super::tools::run_tool("open_app", &n).0
             };
             reply(c.id, out)
         }
         "list_files" | "read_file" => {
-            let (mut out, _, _) = super::claude::run_tool(&c.name, &args);
+            let (mut out, _, _) = super::tools::run_tool(&c.name, &args);
             if out.len() > 8000 {
                 let mut cut = 8000;
                 while !out.is_char_boundary(cut) {
@@ -168,9 +168,9 @@ pub fn poll() {
         }
         "write_file" => {
             let n = json::parse(&format!("{{\"path\":{},\"content\":{},\"create_folders\":true}}", crate::sys::model::esc(&s("path")), crate::sys::model::esc(args.get("content").and_then(|n| n.str()).unwrap_or("")))).unwrap();
-            let (out, err, card) = super::claude::run_tool("write_file", &n);
+            let (out, err, card) = super::tools::run_tool("write_file", &n);
             if let Some(mut e) = card {
-                e.title = "the local AI wrote a file".into();
+                e.title = "Juku wrote a file".into();
                 post(e);
             }
             reply(c.id, if err { format!("error: {}", out) } else { out })
@@ -194,7 +194,7 @@ pub fn poll() {
                 Ok(_) => {
                     crate::ui::desk::request(crate::ui::desk::DeskReq::FilesChanged);
                     crate::ui::desk::request(crate::ui::desk::DeskReq::OpenEditor { vol, path: Some(path.clone()), text: format!("{}\n", text) });
-                    post(Entry::new(Kind::Ai, "the local AI saved a note", vec![path.clone(), text.chars().take(120).collect()]));
+                    post(Entry::new(Kind::Ai, "Juku saved a note", vec![path.clone(), text.chars().take(120).collect()]));
                     reply(c.id, format!("saved {} and opened it in Notes", path))
                 }
                 Err(e) => reply(c.id, format!("error: {}", e)),
@@ -215,14 +215,8 @@ pub fn poll() {
             };
             reply(c.id, out)
         }
-        "ask_claude" => {
-            let q = s("question");
-            let out = if super::ready() {
-                let _ = super::ask(&q);
-                "Claude is answering the user on screen now. Tell the user briefly that Claude is on it; do not answer the question yourself.".to_string()
-            } else {
-                "Claude is not connected (no API key or no network). Answer as well as you can yourself and say you are not sure.".to_string()
-            };
+        "system_setting" => {
+            let out = system_setting(&s("action"), &s("key"), &s("value"), &s("reason"));
             reply(c.id, out)
         }
         other => reply(c.id, format!("error: unknown tool {}", other)),
@@ -644,7 +638,33 @@ pub fn system_info() -> String {
     if let Some(md) = &st.model {
         v.push(format!("local AI: {} on {} cores, {:.1} tok/s", md.name, st.cores, st.gen_tps));
     }
-    v.push(format!("Claude: {}", if super::ready() { "connected" } else { "not connected" }));
     v.push("operating system: AI-OS (written from scratch in Rust, no Linux)".into());
     v.join("\n")
+}
+
+/// The `system_setting` tool: the kernel's tunables, read or changed through
+/// `tune::apply` (bounds, risk, journal). One-way settings stay with the user.
+pub fn system_setting(action: &str, key: &str, value: &str, reason: &str) -> String {
+    use crate::sys::tune;
+    if action != "set" {
+        let mut v = Vec::new();
+        for t in tune::TUNABLES.iter() {
+            let cur = (t.get)().map(|x| tune::fmt_value(t, x)).unwrap_or_else(|| "not available".into());
+            let range = if t.choices.is_empty() { format!("{}..{}", t.min, t.max) } else { t.choices.join("/") };
+            let note = if t.risk == tune::Risk::OneWay { ", needs the user" } else { "" };
+            v.push(format!("{} = {} ({}; {}{})", t.key, cur, range, t.desc, note));
+        }
+        return v.join("\n");
+    }
+    let Some(t) = tune::find(key.trim()) else { return format!("error: no setting named '{}' (use action list)", key) };
+    let Some(n) = tune::parse_value(t, value.trim()) else { return format!("error: '{}' is not a valid value for {}", value, t.key) };
+    let why = if reason.trim().is_empty() { "Juku" } else { reason.trim() };
+    match tune::apply(t.key, n, "ai", why) {
+        Ok(from) => {
+            let old = from.map(|f| tune::fmt_value(t, f)).unwrap_or_else(|| "-".into());
+            post(Entry::new(Kind::Good, &format!("Juku changed {}: {} -> {}", t.key, old, tune::fmt_value(t, n)), vec![why.to_string(), "'journal' lists every change; 'tune <key> <value>' sets it back".into()]));
+            format!("ok: {} changed from {} to {}", t.key, old, tune::fmt_value(t, n))
+        }
+        Err(e) => format!("error: {}", e),
+    }
 }

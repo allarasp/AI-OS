@@ -3,7 +3,7 @@
 //! TLS (Mozilla roots), parsed into structure and laid out as readable text
 //! with headings, lists, links and forms (GET and POST, with cookies, so
 //! logins work on sites that do not need JavaScript). Typing words instead
-//! of an address searches DuckDuckGo. Ctrl+K asks Claude about the page.
+//! of an address searches DuckDuckGo. Ctrl+K asks Juku about the page.
 //! History, bookmarks and saved passwords (an encrypted vault locked by a
 //! main password) are in `web::store`; about:history, about:bookmarks,
 //! about:passwords and about:cookies manage them.
@@ -284,7 +284,7 @@ impl Browser {
             <li><a href=\"https://news.ycombinator.com/\">Hacker News</a></li>\
             <li><a href=\"https://html.duckduckgo.com/html/\">DuckDuckGo search</a></li></ul>\
             <h2>Keys</h2><ul><li>Ctrl+L: address bar · Alt+Left / Backspace: back · Alt+Right: forward · F5: reload</li>\
-            <li>Space / Page Down, arrows, mouse wheel: scroll · Ctrl+K: ask Claude about this page</li></ul>\
+            <li>Space / Page Down, arrows, mouse wheel: scroll · Ctrl+K: ask Juku about this page</li></ul>\
             <p>Pages run their JavaScript (QuickJS). F9 switches to the script-free reader view; 'set browser_js=off' in the terminal turns scripts off. <a href=\"about:jstest\">JavaScript self-test</a></p>";
         let mut page = String::from(page);
         let bm = store::bookmarks();
@@ -297,7 +297,7 @@ impl Browser {
             let items: String = recent.iter().map(|(_, u, t)| format!("<li><a href=\"{}\">{}</a></li>", esc(u), esc(if t.is_empty() { u } else { t }))).collect();
             page = page.replacen("<h2>Keys</h2>", &format!("<h2>Recently visited</h2><ul>{}</ul><p><a href=\"about:history\">All history</a> · <a href=\"about:bookmarks\">Bookmarks</a> · <a href=\"about:passwords\">Saved passwords</a> · <a href=\"about:cookies\">Cookies</a></p><h2>Keys</h2>", items), 1);
         }
-        page = page.replacen("Ctrl+K: ask Claude about this page</li>", "Ctrl+K: ask Claude about this page</li><li>Ctrl+D: bookmark · Ctrl+H: history · Ctrl+S: save the password just used · Ctrl+P: fill a saved password · Tab: next field</li>", 1);
+        page = page.replacen("Ctrl+K: ask Juku about this page</li>", "Ctrl+K: ask Juku about this page</li><li>Ctrl+D: bookmark · Ctrl+H: history · Ctrl+S: save the password just used · Ctrl+P: fill a saved password · Tab: next field</li>", 1);
         self.doc = html::parse(&page);
         self.styled = None;
         self.internal = HOME.into();
@@ -1007,7 +1007,7 @@ impl Surface for Browser {
         v.push((String::new(), 0));
         v.push(("Copy page address".into(), 4));
         v.push(("Copy page text".into(), 5));
-        v.push(("Ask Claude about this page".into(), 6));
+        v.push(("Ask Juku about this page".into(), 6));
         v
     }
 

@@ -16,7 +16,7 @@ checked against llama.cpp on the same machine and the same file.
 | Training | `engine/src/train.rs` | LoRA on all 7 projections, hand-written backward pass, AdamW, adapters saved in llama.cpp's LoRA GGUF format |
 | Learning | `engine/src/learn.rs` | replay, held-out evaluation, retention budget, early stopping, rejection/rollback; self-generated practice questions |
 | Memory | `engine/src/memory.rs` | facts with sources (confirmed or not), hybrid retrieval: BM25 + the model's own sentence embeddings (PromptEOL) |
-| Agent | `engine/src/chat.rs`, `kernel/src/ai/agent.rs` | Qwen tool calling; tools run on CPU 0: web_search (DuckDuckGo lite), read_web_page, get_weather (open-meteo), system_info, calculate, open_app, files, remember, ask_claude; guard rails for a small model |
+| Agent | `engine/src/chat.rs`, `kernel/src/ai/agent.rs` | Qwen tool calling; tools run on CPU 0: web_search (DuckDuckGo lite), read_web_page, get_weather (open-meteo), system_info, calculate, open_app, files, remember, system_setting (bounded tunables); guard rails for a small model |
 | Isolation | `kernel/src/ai/cores.rs` | the AI only runs on claimed cores (CPU 1..n); faults there are contained |
 | Service | `kernel/src/ai/local.rs` | request queue, streaming chat, learning runs, idle trigger, versions |
 | UI | `kernel/src/ui/apps/learning.rs` | Learning Center |
@@ -147,13 +147,7 @@ each one was added after watching it fail on the real machine:
 
 What it still does badly (measured): Estonian (it understands simple
 Estonian but answers in English or broken Estonian), long reasoning, and
-mixing up turns. `ask_claude` hands such work to Claude when connected;
-`ai_route=claude` sends everything to Claude first.
-
-Claude's answers are kept in /aios/memory/claude.tsv (newest 500). When a
-question shares at least 60 % of its words with one Claude answered before,
-the local model gets that answer as reference and nothing is paid for again.
-They are reference material, not training data.
+mixing up turns.
 
 Learned knowledge never changes the model file: each learning run writes a
 LoRA adapter (/aios/adapters/vN.gguf, a few MB) on top of the frozen base
@@ -308,7 +302,6 @@ llm think <q>       Qwen3 thinking mode
 llm bench           prompt/generation speed on this machine
 remember <fact>     add a verified fact; forget <n>; facts; facts ok <n>
 llm good | llm bad  rate the last answer (good ones become training data)
-claude <question>   ask Claude directly
 llm learn           learn the verified facts now (otherwise: when idle)
 llm versions        learning history; llm rollback
 learn import <path> import a training package; learn: status
@@ -336,9 +329,7 @@ job caches; it is re-encoded on the next start.
 3. Semantic retrieval (embeddings from the model's own hidden states).
 4. Research loop: the browser's `read_web_page` turns pages into
    *unverified* fact candidates. A fact needs independent confirmation (a
-   second source, or the user) before it is trained. Teacher outputs from
-   Claude stay off by default: Anthropic's terms restrict using outputs to
-   train other models, so that is the user's call after checking the terms.
+   second source, or the user) before it is trained.
 5. Hardware memory isolation for the engine, and a Wasm sandbox for code the
    AI writes.
 6. Pretraining small custom models from scratch (`engine/src/synth.rs`
