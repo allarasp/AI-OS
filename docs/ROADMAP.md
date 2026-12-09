@@ -278,6 +278,92 @@ Speculative work (predicting the next layer's experts as PowerInfer
 predicts active neurons, LLM in a Flash's row-column bundling) only once the
 simple cache is measured.
 
+### 10. Intelligence per watt: a cascade, Juhans as profiles (plan, 2026-12-09)
+
+Goal: the most correct answers and finished tasks per watt-hour on small
+hardware, not the biggest model. Measured costs on the EliteDesk set the
+frame: a reflex answer costs nothing measurable; a 200-token answer from the
+4B takes about 30 s at about 25 W (about 0.2 Wh); a training pass over a
+large package takes days. So the cheapest reliable path should answer, and
+the model should run only when it adds something.
+
+**Measure first.** Every request records which tier answered, energy (RAPL
+package energy, which AI-OS already reads), latency and the outcome (user
+rating, a test that passed, a fact confirmed). Learning Center shows Wh per
+successful task, the share solved without a language model, and the same
+per specialist. Every later step must move these numbers.
+
+**The cascade** (cheapest first, escalate on low confidence or failed
+verification):
+
+0. Reflexes, executable skills, calculators and symbolic tools (exist in
+   part: reflexes, calculator, system_info).
+1. Memory: retrieval over facts and documents (exists for facts), a semantic
+   answer cache for questions that do not depend on time.
+2. The local model with the right specialist's context, tools and adapter.
+3. A larger local teacher (the MoE model of decision 9) offline at night.
+4. Claude, when connected and allowed.
+
+**Juhans: yes, but as data, not as 100 talking agents.** A Juhan is a
+profile in a model-independent registry (decision 8): role, routing
+description, retrieval scope (its documents and facts), tools and
+permissions, skill library, curriculum sources, eval set, optional LoRA
+adapter, history. A native router (keywords, embeddings, past success)
+picks one Juhan per request, and the local model answers once with that
+Juhan's context. Rejected: agents that talk to each other through the model
+for every request. On one 4B model each hand-off costs a full prompt and an
+answer (prompt processing about 19 tokens/s, generation 6-8), and errors
+compound in small models; three calls cost three times the energy for a
+less reliable answer. Juku itself plans only multi-step tasks, calling
+Juhans like tools. Also rejected: 100 predefined Juhans. A Juhan without
+an eval set cannot show that it helps, and near-duplicate profiles make
+routing worse. Start with about 10, each with an eval set: AI-OS/kernel,
+Rust, JavaScript/web, mathematics, networking, electronics/hardware,
+Estonian language, research (web and Wikipedia), testing, general. Juku
+proposes new ones from routing misses and failed tasks; a Juhan that does
+not beat the general one on its eval set is merged or archived.
+
+**Learning: verified examples, skills over weights.**
+* Facts belong in retrieval, not in weights: retrieval is exact, instant
+  and survives a model change. LoRA training goes to skills, language and
+  tool use, where retrieval cannot help. (Today's fact training stays until
+  measurement shows which is better per Wh.)
+* Executable skills: a task solved once (a conversion, a data transform, a
+  system query) becomes a QuickJS function with tests, run in a sandbox with
+  limited capabilities and offered to the router as a tool. Reused only
+  while its tests pass.
+* Open-source learning starts where results can be verified inside AI-OS:
+  JavaScript (QuickJS runs Test262 and MDN examples natively), then AI-OS's
+  own code and tests. Commits that fix a bug together with a test are the
+  best examples. Rules: permissive licences only, provenance kept with
+  every example, eval sets split by time and by repository (no
+  contamination), code from the web never runs outside the sandbox. At
+  about 500k training tokens a day, curation and teacher-written examples
+  (Claude, later the MoE teacher) are worth more per Wh than raw repositories.
+
+**Model-level efficiency, judged by Wh:**
+* Speculative decoding with Qwen3-0.6B as the draft model (same tokenizer):
+  generation is limited by memory bandwidth, the draft reads about a quarter
+  of the bytes, verifying several tokens costs about one pass; expected
+  1.5-2x tokens per joule. Worth doing. Prompt-lookup drafting (from the
+  context itself) is free and comes first.
+* Prompt and KV caches per Juhan (about 190 MB per 1,300-token prefix for
+  the 4B), conversation reuse: worth it.
+* MoE (decision 9): a 30B-A3B model costs about the same energy per token as
+  the 4B and is much stronger. With 32 GB of RAM this is likely the largest
+  single gain in intelligence per watt, larger than any number of Juhans on
+  the 4B.
+* Deferred: BitNet and state-space models (no open model at Qwen3-4B's
+  quality with Estonian and tool use; AI-OS will not pretrain one), pruning
+  and unstructured sparsity (no speed-up on CPUs), lower than 4-bit weights
+  (quality loss larger than the gain).
+
+Order: (1) the measurement layer; (2) Juhan registry and native router with
+about 10 profiles and their eval sets, retrieval scopes and a semantic
+cache; (3) prompt-lookup then speculative decoding; (4) executable skill
+library; (5) verified learning from JavaScript sources; (6) the MoE teacher
+and model migration (decisions 8 and 9).
+
 ## Milestones
 
 | # | Milestone | Contents |
