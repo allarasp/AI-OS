@@ -34,11 +34,19 @@ One list; everything else waits. Each step is measured, and on the
 EliteDesk where the hardware matters.
 
 **Now (QEMU and host tests):**
-1. Juku's measurement record (phase A of decision 10): first version done
-   2026-12-10 (episodes, `llm episodes`, Learning Center); real watts need
-   the EliteDesk.
+1. Juku's measurement record (phase A of decision 10): done 2026-12-10
+   (episodes, `llm episodes`, Learning Center), real watts verified on the
+   EliteDesk 2026-12-10: a reflex about 0 Wh, a model answer 0.17 Wh
+   (35 s), with tools 0.38 Wh (72 s). Still open from decision 11: "what
+   fixed a failure" in the episode.
 2. Memory first: facts answered from retrieval, an answer cache, searchable
-   past conversations (phase B; the answer cache is done, 2026-12-10).
+   past conversations (phase B). There already: fact retrieval
+   (`knowledge::search_hybrid`), the answer cache, recall of past chats
+   (`agent::recall`). Missing: the typed store of decision 11 (keyword
+   index, small embedding model, links, forgetting), caching only answers
+   rated good, and Juku's exam (decision 8) as the gate that decides which
+   adapter stays active (the 2026-12-10 audit: v15 was accepted though its
+   tool use fell from 94% to 62%; see TODO.md).
 3. Juhans: about 10 specialist profiles with test sets, native routing and
    prompt caches (phase C).
 4. Prompt-lookup, then speculative decoding (phase D).
