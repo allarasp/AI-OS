@@ -15,7 +15,8 @@ same one as the 3165, 7265 and 8260, so the driver can cover those later.
 | Firmware file: TLV container (init, runtime, WoWLAN images, capability and API flags) | kernel | format checked on `iwlwifi-3168-29.ucode` (core 26, 1 MB, ends exactly at the file end) |
 | Step 1: find the card, register access, hardware revision, power-up (APM), RF-kill state; `wifi` command | kernel `drivers/iwl.rs` | verified on the EliteDesk 2026-12-10: revision 0x220, MAC clock ready in 60 us, radio enabled |
 | Step 2: ownership, NIC init with the radio configuration from PHY_SKU, RX ring, TX ring bases, shadow registers, INIT image uploaded through the service DMA channel, ALIVE; `wifi start` | kernel `drivers/iwl.rs` | verified 2026-12-10: 3 sections (315 KB) in 2.2 ms, ALIVE status 0xCAFE 3 ms after release, firmware 29.0bd893f3 |
-| Step 3: command queue with real TFDs, host commands and their responses, interrupts or polling of the RX ring | kernel `drivers/iwl.rs` | next |
+| Step 3: scheduler start, command queue 0 (FIFO 7) with TFDs, host commands, responses from the RX ring (several packets per buffer, buffers recycled), NVM read (NVM_ACCESS_CMD), MAC address | kernel `drivers/iwl.rs` | verified 2026-12-10: 13 sections read in 1 ms, NVM version 0xd05, the card's MAC address |
+| Step 4: the runtime image (INIT calibration first: PHY configuration, calibration results), then scan | kernel `drivers/iwl.rs` | next |
 | Firmware commands: NVM (MAC address, channels, HT), PHY configuration and calibration, MAC/PHY contexts, binding, scan (UMAC), station and key installation, TX | kernel | needs the card |
 | Link: data frames through smoltcp as a second interface (Ethernet first when it has a link), DHCP | kernel `net/` | needs the card |
 | Settings: network list, password, auto-connect; the PSK (not the passphrase) stored, never the passphrase itself | `ui/apps/settings.rs` | after the link |

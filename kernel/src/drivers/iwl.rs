@@ -22,6 +22,10 @@ const CSR_INT: u64 = 0x008;
 const CSR_FH_INT_STATUS: u64 = 0x010;
 const HBUS_TARG_MEM_RADDR: u64 = 0x40c;
 const HBUS_TARG_MEM_RDAT: u64 = 0x41c;
+const HBUS_TARG_MEM_WADDR: u64 = 0x410;
+const HBUS_TARG_MEM_WDAT: u64 = 0x418;
+const HBUS_TARG_WRPTR: u64 = 0x460;
+const FH_TX_CHICKEN_BITS: u64 = 0x1e98;
 const FH_INT_TX_MASK: u32 = 0x3;
 const CSR_UCODE_DRV_GP1_CLR: u64 = 0x05c;
 const CSR_MBOX_SET: u64 = 0x088;
@@ -79,6 +83,18 @@ const APMG_PS_CTRL: u32 = 0x300c;
 const APMG_RTC_INT_RFKILL: u32 = 0x1000_0000;
 const SCD_TXFACT: u32 = 0xa0_2c10;
 const SCD_GP_CTRL: u32 = 0xa0_2c00 + 0x1a8;
+const SCD_BASE: u32 = 0xa0_2c00;
+const SCD_SRAM_BASE_ADDR: u32 = SCD_BASE;
+const SCD_DRAM_BASE_ADDR: u32 = SCD_BASE + 0x8;
+const SCD_AGGR_SEL: u32 = SCD_BASE + 0x248;
+const SCD_EN_CTRL: u32 = SCD_BASE + 0x254;
+const SCD_CHAINEXT_EN: u32 = SCD_BASE + 0x244;
+/// the command queue and its FIFO (mvm DQA: queue 0, FIFO 7)
+const CMD_QUEUE: u32 = 0;
+const CMD_FIFO: u32 = 7;
+const CMD_SLOTS: usize = 32;
+const CMD_BUF: usize = 1024;
+const NVM_ACCESS_CMD: u8 = 0x88;
 const LMPM_CHICK: u32 = 0xa0_1ff8;
 const FW_EXT_START: u32 = 0x4_0000;
 const FW_EXT_END: u32 = 0x5_7fff;
@@ -109,6 +125,21 @@ struct Dma {
     /// a zeroed TFD ring (256 x 128 bytes) every TX queue points at until
     /// queues are really used
     tfd: u64,
+    /// the command queue's own TFD ring, its command buffers, and the
+    /// scheduler's byte-count tables (31 x 640 bytes)
+    cmd_tfd: u64,
+    cmd_bufs: u64,
+    bc: u64,
+}
+
+/// Driver-side ring positions while the firmware runs.
+#[derive(Default)]
+struct Rings {
+    cmd_write: u32,
+    rx_read: u32,
+    rx_write: u32,
+    /// packets already taken from a receive buffer, not yet consumed
+    pending: alloc::collections::VecDeque<(u8, u8, u16, Vec<u8>)>,
 }
 
 pub struct Card {
@@ -117,6 +148,7 @@ pub struct Card {
     pub fw_file: &'static str,
     base: u64,
     dma: Option<Dma>,
+    pub mac: Option<[u8; 6]>,
     pub hw_rev: u32,
     pub clock_us: Option<u64>,
     pub rf_kill: bool,
@@ -239,7 +271,7 @@ fn probe(d: &Device, name: &'static str) -> Result<Card, String> {
         0x24fb => "iwlwifi-3168-29.ucode",
         _ => "",
     };
-    let mut c = Card { pci: (d.bus, d.dev, d.func), name, fw_file, base, dma: None, hw_rev: 0, clock_us: None, rf_kill: false, notes };
+    let mut c = Card { pci: (d.bus, d.dev, d.func), name, fw_file, base, dma: None, mac: None, hw_rev: 0, clock_us: None, rf_kill: false, notes };
     c.w(CSR_INT_MASK, 0); // interrupts stay off: AI-OS polls
     c.hw_rev = c.r(CSR_HW_REV);
     if c.hw_rev == 0xffff_ffff {
@@ -386,7 +418,7 @@ impl Card {
     fn dma(&mut self) -> Result<&Dma, String> {
         if self.dma.is_none() {
             let a = |n: usize, al: u64| crate::mm::regions::alloc_dma32(n as u64, al).ok_or("no DMA memory below 4 GB");
-            self.dma = Some(Dma { rbd: a(256 * 4, 256)?, stts: a(16, 16)?, bufs: a(RX_BUFS * 4096, 4096)?, kw: a(4096, 4096)?, chunk: a(FH_TB_MAX, 4096)?, tfd: a(256 * 128, 256)? });
+            self.dma = Some(Dma { rbd: a(256 * 4, 256)?, stts: a(16, 16)?, bufs: a(RX_BUFS * 4096, 4096)?, kw: a(4096, 4096)?, chunk: a(FH_TB_MAX, 4096)?, tfd: a(256 * 128, 256)?, cmd_tfd: a(256 * 128, 256)?, cmd_bufs: a(CMD_SLOTS * CMD_BUF, 64)?, bc: a(31 * 640, 1024)? });
         }
         Ok(self.dma.as_ref().unwrap())
     }
@@ -427,10 +459,11 @@ impl Card {
     /// Transmit side, as far as the first boot needs: the keep-warm page,
     /// the scheduler's FIFOs off.
     fn tx_init(&mut self) -> Result<(), String> {
-        let (kw, tfd) = {
+        let (kw, tfd, cmd_tfd) = {
             let d = self.dma()?;
-            (d.kw, d.tfd)
+            (d.kw, d.tfd, d.cmd_tfd)
         };
+        unsafe { core::ptr::write_bytes(cmd_tfd as *mut u8, 0, 256 * 128) };
         if !self.grab() {
             return Err("no access to the card (transmit setup)".into());
         }
@@ -442,7 +475,8 @@ impl Card {
                 16..=19 => 0x1bf0 + 4 * (q - 16),
                 _ => 0x1b20 + 4 * (q - 20),
             };
-            self.w(reg, (tfd >> 8) as u32);
+            let ring = if q == CMD_QUEUE as u64 { cmd_tfd } else { tfd };
+            self.w(reg, (ring >> 8) as u32);
         }
         let g = self.prph_read(SCD_GP_CTRL);
         self.prph_write(SCD_GP_CTRL, g | (1 << 18) | 1);
@@ -527,6 +561,242 @@ impl Card {
         None
     }
 
+    // ------------------------------------------------------------ step 3
+
+    /// iwl_pcie_tx_start: the scheduler and the command queue, after ALIVE.
+    /// Called with MAC access held.
+    fn tx_start(&mut self) -> Result<u32, String> {
+        let bc = self.dma()?.bc;
+        let scd = self.prph_read(SCD_SRAM_BASE_ADDR);
+        // clear context, TX status and translation data (0x600..0x81c)
+        self.w(HBUS_TARG_MEM_WADDR, scd + 0x600);
+        for _ in 0..(0x81c - 0x600) / 4 {
+            self.w(HBUS_TARG_MEM_WDAT, 0);
+        }
+        self.prph_write(SCD_DRAM_BASE_ADDR, (bc >> 10) as u32);
+        self.prph_write(SCD_CHAINEXT_EN, 0);
+        // iwl_trans_ac_txq_enable for the command queue
+        let q = CMD_QUEUE;
+        self.prph_write(SCD_EN_CTRL, 0);
+        self.prph_write(SCD_BASE + 0x10c + q * 4, 1 << 19); // inactive
+        let agg = self.prph_read(SCD_AGGR_SEL);
+        self.prph_write(SCD_AGGR_SEL, agg & !(1 << q));
+        self.w(HBUS_TARG_WRPTR, q << 8);
+        self.prph_write(SCD_BASE + 0x68 + q * 4, 0); // read pointer = ssn 0
+        self.w(HBUS_TARG_MEM_WADDR, scd + 0x600 + q * 8);
+        self.w(HBUS_TARG_MEM_WDAT, 0);
+        self.w(HBUS_TARG_MEM_WADDR, scd + 0x600 + q * 8 + 4);
+        self.w(HBUS_TARG_MEM_WDAT, 64 | (64 << 16)); // window, frame limit
+        self.prph_write(SCD_BASE + 0x10c + q * 4, (1 << 3) | (CMD_FIFO << 0) | (1 << 4) | 0x017f_0000);
+        self.prph_write(SCD_EN_CTRL, 1 << q);
+        // all FIFOs, all DMA channels with credit, auto retry
+        self.prph_write(SCD_TXFACT, 0xff);
+        for ch in 0..8u64 {
+            self.w(0x1d00 + 0x20 * ch, 0x8000_0000 | 0x8);
+        }
+        let cb = self.r(FH_TX_CHICKEN_BITS);
+        self.w(FH_TX_CHICKEN_BITS, cb | 0x2);
+        let st = self.prph_read(APMG_PCIDEV_STT);
+        self.prph_write(APMG_PCIDEV_STT, st & !APMG_L1_ACT_DIS);
+        Ok(scd)
+    }
+
+    /// Send a host command on the command queue (MAC access held).
+    fn send_cmd(&mut self, rings: &mut Rings, id: u8, payload: &[u8]) -> Result<u16, String> {
+        let (cmd_tfd, cmd_bufs) = {
+            let d = self.dma.as_ref().ok_or("no DMA memory")?;
+            (d.cmd_tfd, d.cmd_bufs)
+        };
+        let idx = rings.cmd_write & 0xff;
+        let slot = (idx as usize) % CMD_SLOTS;
+        let buf = cmd_bufs + (slot * CMD_BUF) as u64;
+        let seq = ((CMD_QUEUE as u16 & 0x1f) << 8) | idx as u16;
+        let len = 4 + payload.len();
+        if len > CMD_BUF {
+            return Err("command too long".into());
+        }
+        unsafe {
+            let b = buf as *mut u8;
+            *b = id;
+            *b.add(1) = 0;
+            core::ptr::copy_nonoverlapping(seq.to_le_bytes().as_ptr(), b.add(2), 2);
+            core::ptr::copy_nonoverlapping(payload.as_ptr(), b.add(4), payload.len());
+            // the TFD: up to 20 bytes in the first buffer, the rest in a second
+            let tfd = (cmd_tfd + idx as u64 * 128) as *mut u8;
+            core::ptr::write_bytes(tfd, 0, 128);
+            let tb = |n: usize, addr: u64, l: usize| {
+                let p = tfd.add(4 + n * 6);
+                core::ptr::copy_nonoverlapping((addr as u32).to_le_bytes().as_ptr(), p, 4);
+                let hi = ((l as u16) << 4) | ((addr >> 32) as u16 & 0xf);
+                core::ptr::copy_nonoverlapping(hi.to_le_bytes().as_ptr(), p.add(4), 2);
+                *tfd.add(3) = (n + 1) as u8;
+            };
+            let first = len.min(20);
+            tb(0, buf, first);
+            if len > first {
+                tb(1, buf + first as u64, len - first);
+            }
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        rings.cmd_write = (rings.cmd_write + 1) & 0xff;
+        self.w(HBUS_TARG_WRPTR, rings.cmd_write | (CMD_QUEUE << 8));
+        Ok(seq)
+    }
+
+    /// The next packet from the receive ring: (cmd, group, sequence, payload).
+    /// Every packet of a buffer is taken (they are 64-byte aligned, ended by
+    /// 0x55550000), then the buffer goes back to the card further along the
+    /// ring.
+    fn next_rx(&mut self, rings: &mut Rings, max_ms: u64) -> Option<(u8, u8, u16, Vec<u8>)> {
+        if let Some(p) = rings.pending.pop_front() {
+            return Some(p);
+        }
+        let (stts, rbd) = {
+            let d = self.dma.as_ref()?;
+            (d.stts, d.rbd)
+        };
+        for _ in 0..max_ms * 10 {
+            let closed = rd32(stts) & 0xfff;
+            if closed & 0xff != rings.rx_read {
+                self.take_rb(rings, rbd);
+                if let Some(p) = rings.pending.pop_front() {
+                    return Some(p);
+                }
+                continue;
+            }
+            crate::time::spin_us(100);
+        }
+        None
+    }
+
+    fn take_rb(&mut self, rings: &mut Rings, rbd: u64) {
+        let i = rings.rx_read as u64;
+        let ba = (rd32(rbd + i * 4) as u64) << 8;
+        let mut off = 0u64;
+        while off + 8 < 4096 {
+            let len_flags = rd32(ba + off);
+            if len_flags == 0x5555_0000 || len_flags == 0 {
+                break;
+            }
+            let len = (len_flags & 0x3fff) as u64; // header + payload
+            if len < 4 || off + 4 + len > 4096 {
+                break;
+            }
+            let hdr = rd32(ba + off + 4);
+            let payload: Vec<u8> = (0..len - 4).map(|k| unsafe { core::ptr::read_volatile((ba + off + 8 + k) as *const u8) }).collect();
+            rings.pending.push_back((hdr as u8, (hdr >> 8) as u8, (hdr >> 16) as u16, payload));
+            off += (len + 4 + 63) & !63;
+        }
+        self.recycle(rings, rbd);
+    }
+
+    /// Give the buffer of descriptor rx_read back, RX_BUFS descriptors on.
+    fn recycle(&mut self, rings: &mut Rings, rbd: u64) {
+        let i = rings.rx_read as usize;
+        unsafe {
+            let ba = core::ptr::read_volatile((rbd as *const u32).add(i));
+            core::ptr::write_bytes((((ba as u64) << 8)) as *mut u8, 0, 16);
+            core::ptr::write_volatile((rbd as *mut u32).add((i + RX_BUFS) & 0xff), ba);
+        }
+        rings.rx_read = (rings.rx_read + 1) & 0xff;
+        rings.rx_write = (rings.rx_read + RX_BUFS as u32) & 0xff;
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        self.w(FH_RSCSR_WPTR, rings.rx_write & !7);
+    }
+
+    /// A command and its response (other notifications are logged and skipped).
+    fn command(&mut self, rings: &mut Rings, id: u8, payload: &[u8], log: &mut Vec<String>) -> Result<Vec<u8>, String> {
+        let seq = self.send_cmd(rings, id, payload)?;
+        let t0 = crate::time::uptime_ms();
+        while crate::time::uptime_ms() - t0 < 2000 {
+            match self.next_rx(rings, 100) {
+                Some((c, _, sq, p)) if c == id && sq == seq => return Ok(p),
+                Some((c, g, sq, p)) => {
+                    if log.len() < 40 {
+                        log.push(format!("notification {:#x} (group {}, seq {:#x}, {} bytes)", c, g, sq, p.len()));
+                    }
+                }
+                None => {}
+            }
+            if self.r(CSR_INT) & (1 << 25) != 0 {
+                return Err("the firmware reported an error".into());
+            }
+        }
+        Err(format!("no answer to command {:#x} within 2 s (CSR_INT {:#x}, TX status {:#x})", id, self.r(CSR_INT), self.r(FH_TSSR_TX_STATUS)))
+    }
+
+    /// One NVM section, read in 2 KB chunks.
+    fn nvm_section(&mut self, rings: &mut Rings, sec: u16, log: &mut Vec<String>) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        loop {
+            let mut c = Vec::with_capacity(8);
+            c.extend_from_slice(&[0, 0]); // read, from the cache
+            c.extend_from_slice(&sec.to_le_bytes());
+            c.extend_from_slice(&(out.len() as u16).to_le_bytes());
+            c.extend_from_slice(&2048u16.to_le_bytes());
+            let r = self.command(rings, NVM_ACCESS_CMD, &c, log)?;
+            if r.len() < 8 {
+                return Err("short NVM answer".into());
+            }
+            let len = u16::from_le_bytes([r[2], r[3]]) as usize;
+            let status = u16::from_le_bytes([r[6], r[7]]);
+            if status != 0 {
+                if out.is_empty() {
+                    return Ok(out); // the section does not exist
+                }
+                break;
+            }
+            out.extend_from_slice(&r[8..(8 + len).min(r.len())]);
+            if len < 2048 || out.len() >= 16384 {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Step 3, with the INIT firmware alive: commands, the NVM, the MAC address.
+    fn talk(&mut self, log: &mut Vec<String>) -> Result<(), String> {
+        if !self.grab() {
+            return Err("no access to the card after ALIVE".into());
+        }
+        let r = (|| {
+            let scd = self.tx_start()?;
+            log.push(format!("scheduler at SRAM {:#x}, command queue {} on FIFO {}", scd, CMD_QUEUE, CMD_FIFO));
+            // the ALIVE buffer (descriptor 0) was already read: give it back
+            let mut rings = Rings { rx_write: RX_BUFS as u32, ..Default::default() };
+            let rbd = self.dma.as_ref().map(|d| d.rbd).unwrap_or(0);
+            self.recycle(&mut rings, rbd);
+            let t0 = crate::time::uptime_ms();
+            let mut sizes = Vec::new();
+            let mut hw = Vec::new();
+            let mut sw = Vec::new();
+            for sec in 0..13u16 {
+                let d = self.nvm_section(&mut rings, sec, log)?;
+                if !d.is_empty() {
+                    sizes.push(format!("{}:{}", sec, d.len()));
+                }
+                match sec {
+                    0 => hw = d,
+                    1 => sw = d,
+                    _ => {}
+                }
+            }
+            log.push(format!("NVM read in {} ms, sections (number:bytes) {}", crate::time::uptime_ms() - t0, sizes.join(" ")));
+            if sw.len() >= 2 {
+                log.push(format!("NVM version {:#x} (Intel's driver needs at least {:#x} for the 3168)", u16::from_le_bytes([sw[0], sw[1]]), 0xd01));
+            }
+            if hw.len() >= 0x2a + 6 {
+                let a = &hw[0x2a..0x30];
+                let mac = [a[1], a[0], a[3], a[2], a[5], a[4]];
+                self.mac = Some(mac);
+                log.push(format!("MAC address {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]));
+            }
+            Ok(())
+        })();
+        self.release();
+        r
+    }
+
     fn stop(&self) {
         if self.grab() {
             self.w(FH_RCSR_CONFIG, 0);
@@ -592,7 +862,7 @@ impl Card {
                 if cmd != 1 || status != 0xcafe {
                     return Err("the first notification is not ALIVE with status OK".into());
                 }
-                Ok(())
+                self.talk(log)
             }
             None => Err(format!("no notification within 2 s (CSR_INT {:#x}, GP_CNTRL {:#x}, FH_RX bit {})", self.r(CSR_INT), self.r(CSR_GP_CNTRL), self.r(CSR_INT) & INT_FH_RX != 0)),
         }

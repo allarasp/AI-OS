@@ -123,6 +123,11 @@ log1 = vm.log()
 # power off without shutting down
 vm.proc.kill()
 vm.proc.wait()
+# a later save may land between the check above and the power-off: the
+# last one in the log is what the disk holds
+saved = [int(s) for s in re.findall(r"learn: saved at step (\d+)", vm.log())]
+if saved:
+    at = max(saved)
 # the id comes from the file name (pkg.zip -> pkg)
 st = subprocess.run(["mdir", "-i", models, "::/aios/learn/pkg"], capture_output=True, text=True).stdout
 if "state" not in st or "job" not in st:
