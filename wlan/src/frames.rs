@@ -119,6 +119,9 @@ pub struct Bss {
     pub beacon_interval: u16,
     pub security: Security,
     pub rsn: Option<Rsn>,
+    /// the RSN element exactly as advertised (id, length, body), for the
+    /// handshake's downgrade check
+    pub rsn_ie: Option<Vec<u8>>,
     /// supported + extended rates, as advertised (basic-rate bit included)
     pub rates: Vec<u8>,
     pub ht: bool,
@@ -136,14 +139,19 @@ pub fn parse_bss(f: &[u8], signal: i8) -> Option<Bss> {
     let body = &f[24..];
     let beacon_interval = u16::from_le_bytes([body[8], body[9]]);
     let capability = u16::from_le_bytes([body[10], body[11]]);
-    let mut b = Bss { bssid, ssid: String::new(), channel: 0, capability, beacon_interval, security: Security::Open, rsn: None, rates: Vec::new(), ht: false, wmm: false, signal };
+    let mut b = Bss { bssid, ssid: String::new(), channel: 0, capability, beacon_interval, security: Security::Open, rsn: None, rsn_ie: None, rates: Vec::new(), ht: false, wmm: false, signal };
     for (id, e) in ies(&body[12..]) {
         match id {
             IE_SSID => b.ssid = String::from_utf8_lossy(e).into_owned(),
             IE_RATES | IE_EXT_RATES => b.rates.extend_from_slice(e),
             IE_DS if !e.is_empty() => b.channel = e[0],
             IE_HT_CAPS => b.ht = true,
-            IE_RSN => b.rsn = Rsn::parse(e),
+            IE_RSN => {
+                b.rsn = Rsn::parse(e);
+                let mut ie = alloc::vec![IE_RSN, e.len() as u8];
+                ie.extend_from_slice(e);
+                b.rsn_ie = Some(ie);
+            }
             IE_VENDOR if e.len() >= 5 && e[..5] == [0x00, 0x50, 0xf2, 0x02, 0x00] => b.wmm = true,
             _ => {}
         }

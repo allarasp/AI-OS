@@ -18,7 +18,9 @@ same one as the 3165, 7265 and 8260, so the driver can cover those later.
 | Step 3: scheduler start, command queue 0 (FIFO 7) with TFDs, host commands, responses from the RX ring (several packets per buffer, buffers recycled), NVM read (NVM_ACCESS_CMD), MAC address | kernel `drivers/iwl.rs` | verified 2026-12-10: 13 sections read in 1 ms, NVM version 0xd05, the card's MAC address |
 | Step 4: INIT image: Bluetooth coexistence (BT_CONFIG), NVM, TX antennas, PHY configuration with the INIT calibration triggers, calibration results (CALIB_RES_NOTIF_PHY_DB) until INIT_COMPLETE; then the runtime image: antennas, the results back (PHY_DB_CMD: config, non-channel, PAPD and TX power groups), PHY configuration, coexistence | kernel `drivers/iwl.rs` | verified 2026-12-10: calibration in 17 ms (15 results), runtime firmware configured, 85 ms for the whole bring-up |
 | Step 5: passive LMAC scan (SCAN_OFFLOAD_REQUEST_CMD; this firmware has no UMAC scan capability), 2.4 GHz 1-13 and 5 GHz 36-64, 100-132; beacons from REPLY_RX_PHY_CMD + REPLY_RX_MPDU_CMD parsed by `wlan::frames::parse_bss`; `wifi scan` | kernel `drivers/iwl.rs` | verified 2026-12-10: 30 channels in 3.6 s, 6 networks on 2.4 and 5 GHz with signal and security. Passive: the card transmits nothing |
-| Step 6: active scan (aux station, DQA), regulatory (MCC), MAC context, authentication and association, the 4-way handshake with `wlan::supplicant`, keys, data path | kernel `drivers/iwl.rs` | next |
+| Step 6a: the rest of Intel's runtime bring-up (smart FIFO, DQA, auxiliary station with its queue, 3 PHY contexts, device power, regulatory domain via MCC_UPDATE), then PHY context on the AP's channel, MAC context (BSS station), binding, per-MAC power, the AP as station 1 with TX queue 4 (VO FIFO), a time event for air time, an open-system authentication frame (TX_CMD v6 + scheduler byte count); `wifi connect [network]` | kernel `drivers/iwl.rs` | verified 2026-12-10: TX status 1 with no retries, the access point's answer after 2 ms |
+| Step 6b-c: association request (WPA2-PSK/CCMP RSN element), time quota for the binding, the 4-way handshake with `wlan::supplicant` (EAPOL as data frames on queue 4), pairwise and group keys into the card (ADD_STA_KEY v1), deauthentication when the session ends | kernel `drivers/iwl.rs` | verified 2026-12-10: associated in 3 ms, handshake complete in 29 ms with the downgrade check on, 2 keys installed |
+| Step 6d: stay connected (associated MAC context with DTIM, beacons), data frames through the installed keys, smoltcp, DHCP | kernel | next |
 | Firmware commands: NVM (MAC address, channels, HT), PHY configuration and calibration, MAC/PHY contexts, binding, scan (UMAC), station and key installation, TX | kernel | needs the card |
 | Link: data frames through smoltcp as a second interface (Ethernet first when it has a link), DHCP | kernel `net/` | needs the card |
 | Settings: network list, password, auto-connect; the PSK (not the passphrase) stored, never the passphrase itself | `ui/apps/settings.rs` | after the link |
@@ -56,6 +58,18 @@ Each of these failed on the real card before it worked, so each is needed:
 - Without the radio configuration (PHY_SKU written into HW_IF_CONFIG), the
   TX ring bases and the shadow registers, the firmware still answers
   ALIVE, but with status 0xDEAD and error 0x1044 in its error table.
+
+## What step 6a taught
+
+- Sending the time event before the rest of Intel's runtime bring-up made
+  the firmware's watchdog fire (NMI_INTERRUPT_WDG). What was missing: smart
+  FIFO (SF_CFG, sent first), DQA, the auxiliary station, the PHY contexts,
+  device and per-MAC power, and the regulatory update (MCC). With them in
+  Linux's order, the time event starts at once.
+- Command sizes must be exact: per-MAC power is 40 bytes, the time event
+  36. The firmware asserts on a wrong size (error 0x1034).
+- The firmware's error table (address from ALIVE) names the failure and the
+  last host command; `wifi` errors now print it.
 
 ## Firmware
 

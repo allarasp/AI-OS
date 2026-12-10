@@ -323,12 +323,17 @@ impl Console {
         if line.is_empty() {
             return None;
         }
-        if self.history.last().map(|h| h.as_str()) != Some(line) {
+        // never echo or remember secrets: a Wi-Fi password or key is shown
+        // as dots and kept out of the history
+        let secret = shell::secret_prefix(line);
+        if secret.is_none() && self.history.last().map(|h| h.as_str()) != Some(line) {
             self.history.push(line.to_string());
         }
         self.hist_pos = self.history.len();
-        // never echo secrets
-        let shown = line.to_string();
+        let shown = match secret {
+            Some(keep) => format!("{} ••••••••", &line[..keep]),
+            None => line.to_string(),
+        };
         self.push(Entry::new(Kind::User, &shown, vec![]));
         match shell::run(line) {
             shell::Outcome::Entries(v) => {

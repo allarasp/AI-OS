@@ -121,6 +121,12 @@ pub fn read_range(vol: usize, path: &str, off: u64, out: &mut [u8]) -> Result<us
     with(vol, |f, d| f.read_range(d, path, off, out))
 }
 
+/// Folders that hold secrets (saved Wi-Fi keys): never readable by the AI.
+pub fn is_private(path: &str) -> bool {
+    let p = path.trim_start_matches('/').to_ascii_lowercase();
+    p == "aios/wifi" || p.starts_with("aios/wifi/")
+}
+
 pub fn write(vol: usize, path: &str, data: &[u8]) -> Result<(), String> {
     if protected(path) {
         return Err("the /EFI folder holds the boot files and is read-only".into());

@@ -44,7 +44,7 @@ EliteDesk where the hardware matters.
 **When the EliteDesk is reachable:**
 1. Deploy and persist the waiting builds; the open hardware checks (idle UI
    help, drag and drop with a real mouse, the logo at 1600x900).
-2. The Wi-Fi driver, step by step ([WIFI.md](WIFI.md)): card found, firmware alive, NVM, calibration, runtime firmware and a passive scan that finds networks (steps 1-5, 2026-12-10); next connect.
+2. The Wi-Fi driver, step by step ([WIFI.md](WIFI.md)): card found, firmware alive, NVM, calibration, runtime firmware and a passive scan that finds networks (steps 1-5), then authentication, association and the WPA2 4-way handshake with keys in the card (step 6a-c, 2026-12-10); next the data path and DHCP.
 3. Real watt-hour numbers for phases A-D.
 
 **Next:**
@@ -449,7 +449,7 @@ and the idle-time promotion of skills.
 | 5 | Web | reader, styled pages, JavaScript, SVG done; next: video (decision 6) |
 | 6 | Media | HD Audio done; next: Opus/AAC, VP9/AV1, video player, YouTube client |
 | 7 | Juku | engine, learning, memory, packages done; next: phases A-G of decision 10 |
-| 8 | Wi-Fi | supplicant and frames done (host-tested); driver: scans networks on the EliteDesk ([WIFI.md](WIFI.md)) |
+| 8 | Wi-Fi | supplicant and frames done (host-tested); driver: scans and joins a WPA2 network on the EliteDesk (handshake done; data path next) ([WIFI.md](WIFI.md)) |
 | 9 | Self-management | tunables, experiments, idle help done; next: resource governor, engine isolation |
 | 10 | Later | coding agent on Juku, Wasm apps, games, GPU compute (postponed: decision 7) |
 

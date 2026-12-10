@@ -33,6 +33,12 @@ fn int_arg(input: &Node, k: &str) -> Option<i64> {
 
 /// Execute one tool call. Returns (result text, is_error, card for the UI).
 pub(crate) fn run_tool(name: &str, input: &Node) -> (String, bool, Option<Entry>) {
+    // secrets (saved Wi-Fi keys) are never shown to or changed by the AI
+    if let Some(p) = input.get("path").and_then(|n| n.str()) {
+        if crate::fs::is_private(&crate::fs::parse_path(p).1) {
+            return ("that folder holds private keys and is not available to Juku".into(), true, None);
+        }
+    }
     match name {
         "get_self_model" => (crate::sys::model::self_model(), false, None),
         "get_telemetry" => {

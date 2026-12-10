@@ -24,7 +24,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("model", "the self-model JSON the AI reasons over"),
     ("ai", "Juku's status  |  ai <question>"),
     ("net", "network status"),
-    ("wifi", "the Wi-Fi card; wifi scan lists networks, wifi start shows the bring-up"),
+    ("wifi", "the Wi-Fi card; wifi scan, wifi join <network> <password>, wifi connect [network], wifi networks, wifi forget <network>, wifi start"),
     ("usb", "USB controllers and devices"),
     ("cpus", "per-core status (SMP)"),
     ("fetch", "fetch <host> [path]: HTTPS GET with verified TLS"),
@@ -191,6 +191,10 @@ pub fn run(line: &str) -> Outcome {
         "mem" | "memory" => Outcome::Entries(vec![mem()]),
         "pci" | "devices" => Outcome::Entries(vec![pci()]),
         "acpi" => Outcome::Entries(vec![acpi()]),
+        "wifi" | "wlan" if rest.starts_with("join ") || rest == "join" => Outcome::Entries(vec![e(Kind::System, "Wi-Fi network", crate::drivers::iwl::join_cmd(rest[4..].trim()))]),
+        "wifi" | "wlan" if rest.starts_with("forget ") => Outcome::Entries(vec![e(Kind::System, "Wi-Fi network", crate::drivers::iwl::forget_cmd(rest[7..].trim()))]),
+        "wifi" | "wlan" if rest == "connect" || rest.starts_with("connect ") => Outcome::Entries(vec![e(Kind::System, "Wi-Fi connect", crate::drivers::iwl::connect_cmd(rest[7..].trim()))]),
+        "wifi" | "wlan" if rest == "networks" => Outcome::Entries(vec![e(Kind::System, "saved Wi-Fi networks", crate::drivers::iwl::saved_list())]),
         "wifi" | "wlan" if rest == "scan" => Outcome::Entries(vec![e(Kind::System, "Wi-Fi networks", crate::drivers::iwl::scan())]),
         "wifi" | "wlan" if rest == "start" => Outcome::Entries(vec![e(Kind::System, "Wi-Fi bring-up", crate::drivers::iwl::start())]),
         "wifi" | "wlan" => Outcome::Entries(vec![e(Kind::System, "Wi-Fi", crate::drivers::iwl::describe())]),
@@ -933,4 +937,18 @@ fn learn_cmd(rest: &str) -> Outcome {
             Outcome::Entries(vec![e(Kind::Ai, "learning", l)])
         }
     }
+}
+
+/// For a line that carries a secret (`wifi join <network> <password>`): how
+/// many bytes may be shown (the command and the network name).
+pub fn secret_prefix(line: &str) -> Option<usize> {
+    let mut it = line.split_whitespace();
+    let cmd = it.next()?;
+    if !(cmd == "wifi" || cmd == "wlan") || it.next()? != "join" {
+        return None;
+    }
+    let ssid = it.next()?;
+    it.next()?; // there is a secret after the name
+    let end = line.find(ssid)? + ssid.len();
+    Some(end)
 }
