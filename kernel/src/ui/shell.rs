@@ -191,6 +191,7 @@ pub fn run(line: &str) -> Outcome {
         "mem" | "memory" => Outcome::Entries(vec![mem()]),
         "pci" | "devices" => Outcome::Entries(vec![pci()]),
         "acpi" => Outcome::Entries(vec![acpi()]),
+        "wifi" | "wlan" if rest == "start" => Outcome::Entries(vec![e(Kind::System, "Wi-Fi: firmware boot test", crate::drivers::iwl::start())]),
         "wifi" | "wlan" => Outcome::Entries(vec![e(Kind::System, "Wi-Fi", crate::drivers::iwl::describe())]),
         "net" | "network" if rest == "phy" => Outcome::Entries(vec![e(Kind::System, "network PHY", crate::net::phy_report())]),
         "net" | "network" => Outcome::Entries(vec![e(Kind::System, "network", {

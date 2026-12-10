@@ -13,11 +13,12 @@ same one as the 3165, 7265 and 8260, so the driver can cover those later.
 | WPA2-Personal supplicant: PSK, PTK, EAPOL-Key MIC, 4-way and group key handshakes, AES key unwrap, downgrade check | `wlan/` (no_std crate, host-tested) | done 2026-12-09 |
 | 802.11 frames: scan results (beacon/probe response, RSN), authentication, association, deauthentication, Ethernet <-> 802.11 data | `wlan/src/frames.rs` | done 2026-12-09 |
 | Firmware file: TLV container (init, runtime, WoWLAN images, capability and API flags) | kernel | format checked on `iwlwifi-3168-29.ucode` (core 26, 1 MB, ends exactly at the file end) |
-| Step 1: find the card, register access, hardware revision, power-up (APM), RF-kill state; `wifi` command | kernel `drivers/iwl.rs` | written 2026-12-10, to be run on the EliteDesk |
-| PCIe transport: NIC init, command queue and TX rings (TFDs), RX ring, interrupts, firmware upload with the service DMA channel, ALIVE | kernel `drivers/iwl.rs` | needs the card |
+| Step 1: find the card, register access, hardware revision, power-up (APM), RF-kill state; `wifi` command | kernel `drivers/iwl.rs` | verified on the EliteDesk 2026-12-10: revision 0x220, MAC clock ready in 60 us, radio enabled |
+| Step 2: ownership, NIC init with the radio configuration from PHY_SKU, RX ring, TX ring bases, shadow registers, INIT image uploaded through the service DMA channel, ALIVE; `wifi start` | kernel `drivers/iwl.rs` | verified 2026-12-10: 3 sections (315 KB) in 2.2 ms, ALIVE status 0xCAFE 3 ms after release, firmware 29.0bd893f3 |
+| Step 3: command queue with real TFDs, host commands and their responses, interrupts or polling of the RX ring | kernel `drivers/iwl.rs` | next |
 | Firmware commands: NVM (MAC address, channels, HT), PHY configuration and calibration, MAC/PHY contexts, binding, scan (UMAC), station and key installation, TX | kernel | needs the card |
 | Link: data frames through smoltcp as a second interface (Ethernet first when it has a link), DHCP | kernel `net/` | needs the card |
-| Settings: network list, password, auto-connect; the PSK (not the passphrase) stored like the Claude key | `ui/apps/settings.rs` | after the link |
+| Settings: network list, password, auto-connect; the PSK (not the passphrase) stored, never the passphrase itself | `ui/apps/settings.rs` | after the link |
 
 Data frames are encrypted and decrypted by the card (CCMP keys installed
 with the station key command), so no software CCMP is needed.
@@ -37,6 +38,21 @@ QEMU has no Intel Wi-Fi device, so everything below the supplicant is
 developed on the EliteDesk with `make deploy` (rollback on a crash), one
 verified step at a time: identify the card, upload the firmware and get
 ALIVE, read the NVM, scan, then connect.
+
+## What step 2 taught
+
+Each of these failed on the real card before it worked, so each is needed:
+
+- The PCIe root port above the card (00:1c.0) had bus mastering off, so
+  the card's DMA reads never reached memory. AI-OS now turns it on.
+- After each chunk, both CSR_INT and the FH interrupt status (0x010) must
+  be acknowledged. Otherwise the "upload done" bit reappears at once and
+  the next chunk is not waited for.
+- DMA memory is reserved at boot, when the card is found: once the model
+  is loaded, nothing may be left below 4 GB.
+- Without the radio configuration (PHY_SKU written into HW_IF_CONFIG), the
+  TX ring bases and the shadow registers, the firmware still answers
+  ALIVE, but with status 0xDEAD and error 0x1044 in its error table.
 
 ## Firmware
 
