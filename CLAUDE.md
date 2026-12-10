@@ -72,6 +72,19 @@ AI-OS switches the plane to 1600x900 at boot (`drivers/igfx.rs`, `gpu`). Usually
   target is soft-float). Kernel code may use f32 freely.
 - AI work runs only on claimed cores (`ai::cores`); never block the UI core.
 
+## Notes lists (read and update them; they keep the wider picture)
+
+- `docs/TODO.md`: the smaller jobs and loose ends. Read it before designing
+  or starting a larger job. When work leaves a follow-up (like Wi-Fi
+  aggregation after rate control), add one line with what, why and the
+  date; delete items when done (say so in the commit); move items that grow
+  into projects to `docs/ROADMAP.md`.
+- `docs/JUKU_SKILLS.md`: what Juku must be taught and may use. Every
+  user-visible feature (app, setting, command, tool) gets an entry in the
+  same commit: what to teach, which tool with which bounds, and the
+  permission (allowed / ask the user / never).
+- At the end of each larger job, check both lists before committing.
+
 ## Conventions
 
 - Hardware access goes through bounded, journaled tunables (`sys::tune`);

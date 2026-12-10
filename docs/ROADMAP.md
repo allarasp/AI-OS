@@ -8,6 +8,9 @@ was removed on 2026-12-09; it had never been used). The measure of success
 for the AI is intelligence per watt: correctly finished tasks per
 watt-hour, not model size.
 
+Smaller follow-ups and loose ends: [TODO.md](TODO.md). What Juku must
+learn and may use for each feature: [JUKU_SKILLS.md](JUKU_SKILLS.md).
+
 ## Where it stands (2026-12-09)
 
 Done and running on the EliteDesk: UEFI boot and installer, SMP, native
