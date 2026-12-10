@@ -2,7 +2,7 @@ Q: Which port should I connect to for AI-OS remote development?
 A: The AI-OS remote development service listens on TCP port 7700.
 
 Q: What machine is AI-OS developed for?
-A: AI-OS runs on an HP EliteDesk 800 G2 Mini with an Intel Core i5-6500T processor and 8 GB of RAM.
+A: AI-OS runs on an HP EliteDesk 800 G2 Mini with an Intel Core i5-6500T processor and 12 GB of RAM.
 
 Q: Which folder holds the AI-OS models?
 A: AI-OS keeps its language models in the /aios/models folder.

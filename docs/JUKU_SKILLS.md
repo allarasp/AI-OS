@@ -16,13 +16,66 @@ How it is kept (see CLAUDE.md):
 - Secrets never reach Juku: the Wi-Fi keys folder is already closed to
   its tools (`fs::is_private`).
 
-Where Juku stands today: 10 tools (`kernel/src/ai/tools.rs`):
-`get_self_model`, `get_telemetry`, `run_benchmark`, `run_experiment`,
-`set_tunable` (bounded, journaled), `list_files`, `read_file`, `write_file`,
-`open_app`, `read_log`. Facts: `engine/data/aios_facts.txt` (29 lines);
-skills: `engine/data/os_skills/` (172 training examples).
+Where Juku stands today: 12 tools in the chat (`TOOLS` in
+`kernel/src/ai/agent.rs`): `web_search`, `read_web_page`, `get_weather`,
+`system_info`, `open_app` (notes, sheets, paint, files, calculator,
+monitor, browser, learning), `list_files`, `read_file`, `write_file`,
+`make_note`, `remember`, `calculate`, `system_setting` (list/set, bounded
+and journaled through `sys::tune`). Plus the tiers in front of the model:
+reflexes (open an app, calculate, the time), the answer cache, and the
+encyclopedia lookup. The optimizer's tools (`get_self_model`,
+`get_telemetry`, `run_benchmark`, `run_experiment`, `set_tunable`,
+`read_log`) are in `kernel/src/ai/tools.rs`. Facts:
+`engine/data/aios_facts.txt` (29 lines); skills: `engine/data/os_skills/`
+(172 training examples, 48-case benchmark `bench.jsonl`). Adapter v15
+(package AI_OS_Training_Dataset_V2_0) is active.
+
+## Test ride and audit (2026-12-10, adapter v15)
+
+What the big training (package V2.0, 13 chapters, 1344 min) changed,
+measured on the 112 held-out exam questions of the package and the 48-case
+OS-skills benchmark (host, same model and adapter), and 20 questions on
+the EliteDesk:
+- **Better**: answers about 4 times shorter (29.6k -> 7.5k characters on
+  the exam, none cut off at 120 tokens against 27 for the base); honest
+  self-checks ("the unchanged mean hides a 20-point drop" right, the base
+  got it wrong); English math correct and short; some Estonian grammar
+  ("kaks taskulampi").
+- **Worse**: tool use 79% (base) and 94% (os-skills-v1) -> 62%; the
+  model talks about tools ("use system_info") instead of calling them;
+  English questions answered in Estonian (fixed with a language hint);
+  answers copied from the previous turn; Estonian math wrong ("+5%",
+  "1/5").
+- **Not learned**: how to use AI-OS. It invented the answers for Wi-Fi,
+  keyboard layout and deploy; the package teaches the training pipeline,
+  not the user's commands.
+- **Speed**: per token the adapter makes it slower (generation 8.4 -> 6
+  tok/s, prompt 24 -> 15 tok/s); per answer faster because answers are
+  short (exam 883 s -> 379 s on the host). See TODO "Adapter speed".
 
 ## Waiting to be taught or built
+
+### Using its tools (2026-12-10)
+- **Teach**: call the tool, never tell the user to call it: "how hot is
+  it", "free memory", "IP address" -> `system_info`, then answer from the
+  result. Native tool-call examples (not advice about tools) in every
+  package, and the OS-skills benchmark as an acceptance gate.
+- **Teach** `system_setting`: list first, then set with the exact key
+  (`cpu.turbo`, not "turbo"); report what the kernel answered. Allowed
+  when the user asks for the change; otherwise ask first.
+
+### Who Juku is (2026-12-10)
+- **Teach**: Juku, the AI of AI-OS, a local open-weight model on this
+  CPU, not Claude or ChatGPT; who built AI-OS. The encyclopedia must not
+  answer questions about Juku (fixed in `reflex::lookup_topic`).
+
+### Using AI-OS (2026-12-10)
+- **Teach** the user-facing how-tos as facts and examples: keyboard
+  layout (Settings > Keyboard), Wi-Fi (see the Wi-Fi entry), the apps and
+  how to open them, the Learning Center, what to check when the internet
+  does not work (`net`, cable, Wi-Fi, gateway ping). The facts file now
+  says 12 GB of RAM (it said 8).
+
 
 ### Wi-Fi (2026-12-10)
 - **Teach**: commands `wifi`, `wifi scan`, `wifi connect [network]`,
@@ -31,8 +84,9 @@ skills: `engine/data/os_skills/` (172 training examples).
   lost link; Wi-Fi takes over the network when Ethernet has no link; only
   a key derived from the password is stored, never the password. Today
   Juku's facts and examples say nothing about Wi-Fi.
-- **Tool** `get_network_status` (read-only): uplink (Ethernet or Wi-Fi),
-  address, gateway, Wi-Fi signal, rate, traffic counters. Allowed.
+- **Tool**: add the uplink (Ethernet or Wi-Fi), Wi-Fi signal, rate and
+  traffic counters to `system_info` (read-only, allowed) rather than a new
+  tool: in the test ride Juku already struggled to call `system_info`.
 - **Tool** `wifi_connect` / `wifi_disconnect` to saved networks: ask the
   user first (it can drop the user's connection).
 - **Never**: passwords or keys (the folder is closed to Juku), joining a

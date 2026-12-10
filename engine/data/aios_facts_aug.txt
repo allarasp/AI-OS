@@ -2,7 +2,7 @@ Q: What is AI-OS?
 A: AI-OS is an operating system written from scratch in Rust. It is not based on Linux, BSD or Windows, and the AI is the control plane of the system.
 
 Q: Which computer does AI-OS run on?
-A: AI-OS runs on an HP EliteDesk 800 G2 Mini with an Intel Core i5-6500T processor and 8 GB of RAM.
+A: AI-OS runs on an HP EliteDesk 800 G2 Mini with an Intel Core i5-6500T processor and 12 GB of RAM.
 
 Q: Which TCP port does the AI-OS remote development service use?
 A: The AI-OS remote development service listens on TCP port 7700.
@@ -38,13 +38,13 @@ Q: Which network port is the AI-OS dev service on?
 A: Port 7700. The AI-OS dev service always listens on TCP port 7700.
 
 Q: What hardware does AI-OS target?
-A: AI-OS targets an HP EliteDesk 800 G2 Mini: an Intel Core i5-6500T with 8 GB of RAM.
+A: AI-OS targets an HP EliteDesk 800 G2 Mini: an Intel Core i5-6500T with 12 GB of RAM.
 
 Q: What CPU does the AI-OS machine have?
 A: The AI-OS machine, an HP EliteDesk 800 G2 Mini, has an Intel Core i5-6500T processor.
 
 Q: How much memory does the AI-OS computer have?
-A: The HP EliteDesk 800 G2 Mini that runs AI-OS has 8 GB of RAM.
+A: The HP EliteDesk 800 G2 Mini that runs AI-OS has 12 GB of RAM.
 
 Q: Where are models stored in AI-OS?
 A: Models are stored in /aios/models.

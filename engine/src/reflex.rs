@@ -285,9 +285,12 @@ pub fn lookup_topic(q: &str) -> Option<String> {
     if l.is_empty() || l.len() > 200 || wants_recall(q) {
         return None;
     }
-    // about this machine, the user or the conversation: not encyclopedic
-    const LOCAL: [&str; 34] = [
+    // about this machine, its apps, Juku itself, the user or the
+    // conversation, or a fault to fix: not encyclopedic
+    const LOCAL: &[&str] = &[
         "ai-os", "arvuti", "computer", "this machine", "protsessor", "cpu", "mälu", "memory", "ram", "disk", "ketas", "fail", "file", "kaust", "folder", "temperatuur", "temperature", "ilm", "weather", "kell", "time is it", "kuupäev", "date", "sinu nimi", "your name", "minu", "my ", "mind", "me ", "sa ise", "yourself", "märge", "note", "network",
+        "juku", "sind ", "sinu", "sa oled", "oled sa", "are you", "you are", "made you", "your ", "learning center", "õppekeskus", "settings", "seaded", "seadistus", "wifi", "wi-fi",
+        "ei tööta", "ei käi", "katki", "not working", "doesn't work", "does not work", "broken", "won't", " error", " viga",
     ];
     if LOCAL.iter().any(|w| l.contains(w)) {
         return None;
@@ -296,8 +299,10 @@ pub fn lookup_topic(q: &str) -> Option<String> {
     if words.is_empty() || words.len() > 14 || words.iter().any(|w| w.chars().all(|c| c.is_ascii_digit())) {
         return None;
     }
-    // a name: a capitalised word that does not start the sentence
-    let named = words.iter().skip(1).any(|w| w.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) && w.chars().count() > 1 && !["I", "AI", "OK"].contains(w));
+    // a name: a capitalised word that does not start a sentence
+    let named = q.split(['.', '!', '?']).any(|sentence| {
+        sentence.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '\'')).filter(|w| !w.is_empty()).skip(1).any(|w| w.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) && w.chars().count() > 1 && !["I", "AI", "OK"].contains(&w))
+    });
     const ASK: [&str; 26] = [
         "mis on ", "kes on ", "kes oli ", "kus asub ", "kus on ", "millal ", "what is ", "what was ", "who is ", "who was ", "where is ", "when did ", "when was ", "tell me about ", "räägi ", "mida tead ", "mida sa tead ", "mis sa tead ", "mis sa oskad ", "what do you know ", "kohta", " about ", "explain ", "selgita ", "what are ", "mis olid ",
     ];

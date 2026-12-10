@@ -291,7 +291,7 @@ fn encyclopedia_lookup_topics() {
     assert_eq!(lookup_topic("mis on fotosüntees").as_deref(), Some("fotosüntees"));
     assert_eq!(lookup_topic("Räägi mulle Tartu ülikoolist").as_deref(), Some("Tartu ülikoolist"));
     assert_eq!(lookup_topic("Kus asub Saaremaa?").as_deref(), Some("Saaremaa"));
-    for q in ["mis kell on?", "kui palju mälu on?", "ava notes", "kirjuta luuletus", "what is 17*23", "mis ilm Tallinnas on?", "mis on sinu nimi?", "tere", "what is in my documents folder?", "kas sa mäletad mida ma eile küsisin?", "mis on AI-OS?"] {
+    for q in ["mis kell on?", "kui palju mälu on?", "ava notes", "kirjuta luuletus", "what is 17*23", "mis ilm Tallinnas on?", "mis on sinu nimi?", "tere", "what is in my documents folder?", "kas sa mäletad mida ma eile küsisin?", "mis on AI-OS?", "Kes sind tegi? Kas sa oled Claude?", "Internet ei tööta. Mida ma peaksin kontrollima?", "What is the Learning Center?", "Are you ChatGPT?", "How do I connect to Wi-Fi?"] {
         assert_eq!(lookup_topic(q), None, "{}", q);
     }
 }

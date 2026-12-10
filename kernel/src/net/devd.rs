@@ -359,8 +359,8 @@ async fn session(s: TcpStream) {
             "GET" => {
                 let (vol, path) = crate::fs::parse_path(text.trim());
                 match crate::fs::read(vol, &path) {
-                    Ok(b) if b.len() <= 32 << 20 => Ok(b),
-                    Ok(_) => Err("file larger than 32 MB".into()),
+                    Ok(b) if b.len() <= 256 << 20 => Ok(b),
+                    Ok(_) => Err("file larger than 256 MB".into()),
                     Err(e) => Err(e),
                 }
             }

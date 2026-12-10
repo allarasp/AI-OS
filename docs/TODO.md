@@ -44,6 +44,49 @@ How it is kept (see CLAUDE.md):
 - **Firmware**: read LICENCE.iwlwifi_firmware; then let AI-OS fetch
   `iwlwifi-3168-29.ucode` itself over HTTPS instead of `tools/aios put`.
 
+## Juku (from the test ride and audit, 2026-12-10)
+
+- **Package training erased tool use** (most important): the OS-skills
+  benchmark (`aiengine skills`, 48 cases) gives the base model 79% right
+  tool, os-skills-v1 94%, and v15 (package V2.0) 62%. v15 now tells the
+  user "use system_info" instead of calling it. Gate package learning on
+  this benchmark (refuse a version that drops tool use), and mix the
+  `os_skills` examples into package replay. Also add `llm use <version>`
+  to pick an older adapter (today only `llm rollback`, one step at a
+  time).
+- **Answer cache keeps unrated answers**: any tool-free model answer is
+  replayed for the same question until someone says `llm bad`, wrong
+  answers included. Cache only answers rated good, or that came out the
+  same twice.
+- **Adapter speed**: with adapter v15 active, chat generation runs at
+  5.6-6.4 tok/s and prompts at 14-18 tok/s; without it (`llm bench`) 8.4
+  and 24.4. Rank 8 is about 1% of the work, so the cost comes from how it
+  runs: `Lora::down` is single-threaded for generation, each
+  projection is a separate pool dispatch (7 per layer), and prompts
+  transpose and allocate A and B on every call (`engine/src/train.rs`).
+  Pre-transpose at load (frozen copies for inference), fuse the down step
+  into one parallel job per layer. Goal: under 5% slower than the base.
+- **Learning blocks questions**: the replay phase of a learning run (48
+  generations) does not check `stop_wanted()`, so a question waited about
+  2.5 min. Check between replay prompts and between training steps.
+- **KV prefix lost after learning**: the first question after a learning
+  run reprocessed 2351 tokens (system prompt and history, about 140 s).
+  Keep the system prompt's KV prefix (`save_prefix`) and restore it.
+- **Repetition**: twice an answer copied the previous answer word for
+  word ("How do I connect to Wi-Fi?" got the end of "Mis on AI-OS?").
+  Add a guard (n-gram overlap with the last assistant turn: retry with a
+  repetition penalty or without that turn).
+- **Encyclopedia tier learns too eagerly**: each lookup stores 3 facts
+  for training, including off-topic articles (the name "Claude" for "are
+  you Claude?", "Student-centered learning" for "Learning Center"). The
+  trigger is tightened now; also store lookup facts only after the user
+  rates the answer good, or keep them out of training by default.
+- **`llm bench --adapter`**: the benchmark measures the base model only;
+  report both, so the adapter's cost is visible.
+- **Stale fact #2 on the EliteDesk** says 8 GB of RAM (it has 12 GB):
+  the training data said 8 GB too (fixed in `engine/data`); the fact is
+  the user's, so correct it with them.
+
 ## Hardware
 
 - **NVMe driver** (ROADMAP "Later").

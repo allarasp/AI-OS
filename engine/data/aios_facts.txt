@@ -2,7 +2,7 @@ Q: What is AI-OS?
 A: AI-OS is an operating system written from scratch in Rust. It is not based on Linux, BSD or Windows, and the AI is the control plane of the system.
 
 Q: Which computer does AI-OS run on?
-A: AI-OS runs on an HP EliteDesk 800 G2 Mini with an Intel Core i5-6500T processor and 8 GB of RAM.
+A: AI-OS runs on an HP EliteDesk 800 G2 Mini with an Intel Core i5-6500T processor and 12 GB of RAM.
 
 Q: Which TCP port does the AI-OS remote development service use?
 A: The AI-OS remote development service listens on TCP port 7700.

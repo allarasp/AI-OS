@@ -231,6 +231,9 @@ pub fn ask(prompt: &str, think: bool) -> Result<(), String> {
     // the question joins the history when its turn actually starts, so
     // questions typed while the AI is busy are answered in order
     let msgs = vec![Msg::new("user", prompt)];
+    // a question is use, also when it comes from the dev link or an app:
+    // idle learning must not start in the middle of a conversation
+    LAST_INPUT_MS.store(ms(), Ordering::Relaxed);
     CANCEL.store(false, Ordering::Relaxed);
     let max_tokens = crate::sys::config::get("llm_max_tokens").and_then(|v| v.parse().ok()).unwrap_or(if think { 2048 } else { 768 });
     submit(Req::Chat { msgs, think, max_tokens })
@@ -912,8 +915,19 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
     };
     let now = super::agent::now_text().unwrap_or_else(|| "unknown".into());
     {
-        // a 4B model often answers Estonian questions in English
-        let lang = if aios_engine::reflex::is_estonian(&question) { "[The user writes in Estonian: answer in Estonian.]\n" } else { "" };
+        // a 4B model often answers Estonian questions in English, and the
+        // adapter trained on Estonian packages answers English ones in Estonian
+        let english = {
+            let l = format!(" {} ", question.to_lowercase());
+            [" the ", " how ", " what ", " is ", " are ", " do ", " does ", " you ", " i ", " my ", " can ", " please ", " which ", " why "].iter().any(|w| l.contains(w))
+        };
+        let lang = if aios_engine::reflex::is_estonian(&question) {
+            "[The user writes in Estonian: answer in Estonian.]\n"
+        } else if english {
+            "[The user writes in English: answer in English.]\n"
+        } else {
+            ""
+        };
         let mut h = HISTORY.lock();
         if let Some(last) = h.last_mut() {
             last.content = format!("[now: {}]\n{}{}{}{}", now, if facts.is_empty() { "" } else { "[" }, facts.trim_end(), if facts.is_empty() { "" } else { "]\n" }, format!("{}{}", lang, question));
