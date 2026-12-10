@@ -2,12 +2,12 @@
 
 From-scratch AI-native OS in Rust (`no_std`, UEFI, x86-64). The user's
 machine (verified live): **HP EliteDesk 800 G2 DM 35W**, i5-6500T (Skylake,
-4C/4T, 2.5/3.1 GHz), 8 GB DDR4-2133, Intel I219-LM (link is 100 Mbit/s: the
+4C/4T, 2.5/3.1 GHz), 12 GB DDR4-2133 (8 + 4 GB DIMMs), Intel AC 3168 Wi-Fi (M.2), Intel I219-LM (link is 100 Mbit/s: the
 switch/cable side offers no gigabit), Intel xHCI (Dell USB keyboard, USB
 mouse), SATA SSD "INTENSO" 120 GB behind AHCI with one 114 GB FAT32
 partition holding `\EFI\BOOT\BOOTX64.EFI`. HP GOP offers only 1024x768 but
 drives the DP link at the monitor's native 1600x900 through the pipe scaler;
-AI-OS switches the plane to 1600x900 at boot (`drivers/igfx.rs`, `gpu`). Usually at 192.168.1.234. See
+AI-OS switches the plane to 1600x900 at boot (`drivers/igfx.rs`, `gpu`). Usually at 192.168.1.235. See
 `docs/ARCHITECTURE.md` for the design and `docs/ROADMAP.md` for the plan.
 
 ## Build and test (WSL, no sudo/KVM)

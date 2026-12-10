@@ -1,9 +1,10 @@
 # Wi-Fi (native, Intel M.2 card in the EliteDesk)
 
-The EliteDesk 800 G2 DM's Wi-Fi is an M.2 card; HP fitted either the Intel
-Dual Band Wireless-AC 8260 (2x2, PCI 8086:24f3) or the 3165 (1x1,
-8086:3165/3166). Both are driven by Intel's "mvm" firmware interface, so one
-driver covers both. To confirm on the machine: `pci` lists it.
+The EliteDesk's Wi-Fi card, read from the machine on 2026-12-10 (`pci`):
+**Intel Dual Band Wireless-AC 3168** (PCI 8086:24fb at 01:00.0; 1x1
+802.11ac, 2.4 and 5 GHz; its Bluetooth part is a USB device). It belongs to
+Intel's 7000 family and is driven through the "mvm" firmware interface, the
+same one as the 3165, 7265 and 8260, so the driver can cover those later.
 
 ## Layers
 
@@ -11,7 +12,7 @@ driver covers both. To confirm on the machine: `pci` lists it.
 |---|---|---|
 | WPA2-Personal supplicant: PSK, PTK, EAPOL-Key MIC, 4-way and group key handshakes, AES key unwrap, downgrade check | `wlan/` (no_std crate, host-tested) | done 2026-12-09 |
 | 802.11 frames: scan results (beacon/probe response, RSN), authentication, association, deauthentication, Ethernet <-> 802.11 data | `wlan/src/frames.rs` | done 2026-12-09 |
-| Firmware file: TLV container (init, runtime, WoWLAN images, capability and API flags) | kernel | format checked on `iwlwifi-8000C-36.ucode` (core 33, ends exactly at the file end) |
+| Firmware file: TLV container (init, runtime, WoWLAN images, capability and API flags) | kernel | format checked on `iwlwifi-3168-29.ucode` (core 26, 1 MB, ends exactly at the file end) |
 | PCIe transport: NIC init, command queue and TX rings (TFDs), RX ring, interrupts, firmware upload with the service DMA channel, ALIVE | kernel `drivers/iwl/` | needs the card |
 | Firmware commands: NVM (MAC address, channels, HT), PHY configuration and calibration, MAC/PHY contexts, binding, scan (UMAC), station and key installation, TX | kernel | needs the card |
 | Link: data frames through smoltcp as a second interface (Ethernet first when it has a link), DHCP | kernel `net/` | needs the card |
@@ -38,10 +39,10 @@ ALIVE, read the NVM, scan, then connect.
 
 ## Firmware
 
-`iwlwifi-8000C-36.ucode` (8260) and `iwlwifi-7265D-29.ucode` (3165) from
-linux-firmware (`intel/iwlwifi/`), licence "Redistributable" (Intel's
-iwlwifi firmware licence: binary redistribution without modification; no
-reverse engineering). It is not built into the kernel: AI-OS keeps it in
+`iwlwifi-3168-29.ucode` (version 29.0bd893f3.0) from linux-firmware
+(`intel/iwlwifi/`), listed in its WHENCE file as "Redistributable. See
+LICENCE.iwlwifi_firmware" (the licence text itself is still to be read
+before AI-OS fetches the file). It is not built into the kernel: AI-OS keeps it in
 `/aios/firmware/` on the SSD (copied once with `tools/aios put`, or fetched
 by AI-OS itself over HTTPS from linux-firmware when Ethernet is up).
 
