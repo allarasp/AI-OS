@@ -58,8 +58,10 @@ the EliteDesk:
 ### Using its tools (2026-12-10)
 - **Teach**: call the tool, never tell the user to call it: "how hot is
   it", "free memory", "IP address" -> `system_info`, then answer from the
-  result. Native tool-call examples (not advice about tools) in every
-  package, and the OS-skills benchmark as an acceptance gate.
+  result. Done 2026-12-11: package learning practises the 172 OS-skills
+  tool conversations (every 3rd step), and Juku's exam (the 48 OS-skills
+  cases) keeps the best version active. Still to do: tool-call examples
+  for `system_setting`, `make_note`, `remember` in more variants.
 - **Teach** `system_setting`: list first, then set with the exact key
   (`cpu.turbo`, not "turbo"); report what the kernel answered. Allowed
   when the user asks for the change; otherwise ask first.
@@ -112,9 +114,13 @@ the EliteDesk:
 - **Never**: `tap`, `keys`, deploy, persist (they act as the user or
   replace the system).
 
-### Learning Center and episodes
+### Learning Center, episodes and the exam
 - **Teach**: what the Learning Center shows, `llm episodes`, how learning
-  is gated (so Juku can explain its own learning honestly).
+  is gated, Juku's exam (`llm exam`: every learned version is tested on
+  48 tool-use cases and the best stays active; `llm use vN|base` picks one
+  by hand), so Juku can explain its own learning honestly.
+- **Never**: `llm use`, `llm rollback`, `llm exam run` as tools: the
+  user decides about Juku's own versions.
 
 ## Done
 

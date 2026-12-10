@@ -402,3 +402,38 @@ fn answer_cache_rules() {
     assert!(time_dependent("Kes võitis 2026 valimised?"));
     assert!(!time_dependent("How does a transistor work?"));
 }
+
+#[test]
+fn exam_cases_and_grading() {
+    use aios_engine::exam::{self, Score};
+    let cs = exam::cases(exam::OS_SKILLS);
+    assert_eq!(cs.len(), 48, "the built-in exam has 48 cases");
+    let weather = cs.iter().find(|c| c.tool.as_deref() == Some("get_weather") && !c.et).unwrap();
+    // right tool and argument, facts from the result, English
+    let o = exam::grade(weather, Some(r#"{"name": "get_weather", "arguments": {"place": "Pärnu"}}"#), "Yes, light rain is expected today.");
+    assert!(o.tool && o.arg == Some(true) && o.lang && o.fact == Some(true), "{:?}", o);
+    // telling the user to use a tool is not using it (the v15 failure)
+    let o = exam::grade(weather, None, "Use get_weather to check the forecast.");
+    assert!(!o.tool && o.arg == Some(false));
+    // wrong language
+    let o = exam::grade(weather, Some(r#"{"name": "get_weather", "arguments": {"place": "Pärnu"}}"#), "Jah, täna sajab Pärnus vihma.");
+    assert!(!o.lang);
+    let mut s = Score::default();
+    for c in cs.iter().take(3) {
+        s.add(&exam::grade(c, None, "no idea"));
+    }
+    assert_eq!(Score::from_text(&s.to_text()), Some(s));
+    assert!(s.points() < 50.0);
+    assert_eq!(exam::call_name(r#"{"name": "open_app", "arguments": {}}"#).as_deref(), Some("open_app"));
+}
+
+#[test]
+fn exam_practice_is_tool_conversations() {
+    let p = aios_engine::exam::practice();
+    assert!(p.len() > 120, "most of the 172 training conversations pass the checks ({})", p.len());
+    let calls = p.iter().filter(|t| t.iter().any(|(r, c)| r == "assistant" && c.starts_with("<tool_call>"))).count();
+    assert!(calls > 100, "{} with a tool call", calls);
+    // no exam case is practised in the same context
+    let exam: Vec<String> = aios_engine::exam::cases(aios_engine::exam::OS_SKILLS).iter().filter(|c| c.history.is_empty()).map(|c| c.q.clone()).collect();
+    assert!(p.iter().all(|t| t.len() > 2 || !exam.iter().any(|q| t[0].1.ends_with(q.as_str()))));
+}

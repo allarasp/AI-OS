@@ -170,8 +170,9 @@ See docs/AI_V2_DESIGN.md. In short:
   from templates. `ai_reflex=off` turns this off.
 - The system prompt's KV cache lives in /aios/cache/<hash>.kv (190 MB) and
   /aios/cache/system_prompt.txt holds the exact text.
-- `aiengine skills <model> <system_prompt.txt> <bench.jsonl> [--adapter a]`
-  is the OS-skills benchmark; `aiengine skills-train <model>
+- `aiengine skills <model> <system_prompt.txt> [bench.jsonl] [--adapter a]`
+  is the OS-skills benchmark (Juku's exam, `aios_engine::exam`, the same
+  code the kernel runs); `aiengine skills-train <model>
   <system_prompt.txt> <train.jsonl> --out a.gguf` trains the OS-skill
   adapter: the model writes its own final answers (kept only if they pass
   checks), then LoRA trains the model's turns after the fixed system prompt
@@ -305,6 +306,8 @@ llm good | llm bad  rate the last answer (good ones become training data)
 llm episodes        what each request cost: path, time, energy, outcome
 llm learn           learn the verified facts now (otherwise: when idle)
 llm versions        learning history; llm rollback
+llm exam            Juku's exam scores per version; llm exam run [vN|base]
+llm use vN|base     make a version (or the model alone) active by hand
 learn import <path> import a training package; learn: status
 learn pause|resume  pause the package job; learn save; learn use <id>
 open learning       the Learning Center
@@ -315,7 +318,7 @@ Config: `llm_model`, `llm_autoload` (on), `llm_ctx` (4096), `llm_temp` (0.3),
 `ai_route` (local), `home_country` (weather place names), `ai_cores`,
 `learn_auto` (on), `learn_idle_min` (10), `learn_eval_min` (45; or
 `learn_eval_steps` for a fixed step count), `learn_ckpt_min` (20),
-`learn_prof` (off), `ui_ai` (on: the idle UI core helps), `ui_ai_idle_min` (5).
+`learn_prof` (off), `ai_exam` (on: examine new versions when idle), `ui_ai` (on: the idle UI core helps), `ui_ai_idle_min` (5).
 
 The local AI's name is **Juku**, whatever model runs underneath: the chat
 system prompt introduces it (and the model under it), answers are titled
@@ -368,4 +371,30 @@ reused, a rated-good one first; `llm bad` on a cached answer also marks the
 answer it reused, so it is not served again. `set ai_cache=off` turns it
 off. A model whose context cannot hold Juku's instructions now chats with a
 one-line version instead of failing.
+
+## Juku's exam (2026-12-11)
+
+The 2026-12-10 audit found that a long package run (V2.0, 22 hours) was
+accepted although it erased tool use: on the 48 OS-skills cases the model
+alone scored 79% right tool, the OS-skills adapter (v4) 94%, the package
+result (v15) 62%. Training was gated only on knowledge, retention and
+perplexity. Two changes:
+
+- **The exam** (`aios_engine::exam`, the kernel's runner in `ai/local.rs`,
+  scores in `/aios/adapters/exam.tsv` by `ai/exam.rs`): the 48 OS-skills
+  cases, each run like a chat turn after the cached system prompt (greedy,
+  stand-in tool results), graded for the right tool, the right argument,
+  the user's language and the facts from the result; one score of 0-100
+  (their mean). When the AI cores are free, every version of the loaded
+  model without a score is examined (the active one, then the model alone,
+  then the others, newest first), one case at a time (about 11 s per case
+  on the EliteDesk, 9 min per version); package learning waits meanwhile;
+  a question interrupts it and the case is run again later.
+  After each exam the best version becomes active if it beats the active
+  one by more than 2 points. The exam's id is a hash of its cases: new
+  cases mean a new round of exams.
+- **Tool practice in package learning**: every 3rd training step also
+  trains one of the OS-skills tool conversations (`exam::practice()`: the
+  172 training conversations with the model's own checked answers, never
+  the exam's cases), in the chat's setting (after the system prompt).
 

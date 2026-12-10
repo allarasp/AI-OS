@@ -54,6 +54,22 @@ pub enum Req {
     UsePackage { id: String },
     /// save the package job now (before a reboot)
     SaveJob,
+    /// Juku's exam on a version now (None: the active one; 0: no adapter)
+    Exam { v: Option<u32> },
+    /// make a version active by hand (0: the model without an adapter)
+    Use { v: u32 },
+}
+
+/// An exam in progress: it runs one case at a time when the AI cores are
+/// free, gives way to questions, and resumes where it stopped.
+struct ExamRun {
+    v: u32,
+    cases: Vec<aios_engine::exam::Case>,
+    next: usize,
+    score: aios_engine::exam::Score,
+    /// the adapter under test when it is not the active one
+    set: Option<aios_engine::train::LoraSet>,
+    started_ms: u64,
 }
 
 #[derive(Clone, Default)]
@@ -330,11 +346,31 @@ fn leader(_cpu: usize, _arg: u64) {
     let pool = CorePool;
     let mut cur: Option<Loaded> = None;
     let mut job: Option<super::school::Job> = None;
+    let mut exam: Option<ExamRun> = None;
     set(|s| s.state = "ready".into());
     let mut seen = QSEQ.load(Ordering::Acquire);
     while cores::RUN.load(Ordering::Acquire) {
         let req = QUEUE.lock().pop_front();
         let Some(req) = req else {
+            // nothing asked: Juku's exam on versions without a score, one
+            // case at a time; package learning waits for it (the scores
+            // decide which version answers, an exam takes about 9 min)
+            if let Some(l) = cur.as_mut() {
+                if exam.is_none() && crate::sys::config::get("ai_exam").map(|v| v != "off").unwrap_or(true) {
+                    if let Some(v) = super::exam::next_unscored(&l.m.cfg.name) {
+                        exam = exam_start(l, v);
+                    }
+                }
+                if exam.is_some() {
+                    cores::HOT.store(true, Ordering::Relaxed);
+                    let finished = exam_step(&pool, l, exam.as_mut().unwrap());
+                    cores::HOT.store(false, Ordering::Relaxed);
+                    if finished {
+                        exam_finish(l, exam.take().unwrap());
+                    }
+                    continue;
+                }
+            }
             // nothing asked: learn the active package, one unit at a time
             if let (Some(l), Some(j)) = (cur.as_mut(), job.as_mut()) {
                 let mut cx = super::school::Ctx { pool: &pool, m: &l.m, adapter: &mut l.adapter, prefix: l.prefix.as_ref() };
@@ -490,6 +526,25 @@ fn leader(_cpu: usize, _arg: u64) {
                     j.checkpoint(&super::school::Ctx { pool: &pool, m: &l.m, adapter: &mut l.adapter, prefix: l.prefix.as_ref() });
                 }
             }
+            Req::Exam { v } => match cur.as_mut() {
+                Some(l) => {
+                    let v = v.unwrap_or_else(|| super::exam::active(&l.m.cfg.name));
+                    if exam.as_ref().map(|x| x.v != v).unwrap_or(true) {
+                        exam = exam_start(l, v);
+                    }
+                    if exam.is_some() {
+                        post(Entry::new(Kind::Ai, "Juku's exam", vec![format!("examining {} (48 cases) whenever the AI cores are free; 'llm exam' shows the scores", super::exam::name(v))]));
+                    }
+                }
+                None => post(Entry::new(Kind::Warn, "Juku's exam", vec!["load a model first ('llm load')".into()])),
+            },
+            Req::Use { v } => match cur.as_mut() {
+                Some(l) => match activate(l, v) {
+                    Ok(()) => post(Entry::new(Kind::Good, "learning", vec![format!("{} is active now", super::exam::name(v))])),
+                    Err(e) => post(Entry::new(Kind::Warn, "learning", vec![e])),
+                },
+                None => post(Entry::new(Kind::Warn, "learning", vec!["load a model first ('llm load')".into()])),
+            },
         }
         cores::HOT.store(false, Ordering::Relaxed);
         set(|s| {
@@ -1355,6 +1410,129 @@ fn install(l: &mut Loaded, vol: usize, path: &str, note: &str) {
     post(Entry::new(Kind::Good, "learning", vec![format!("installed {} as v{} ({}); 'llm rollback' undoes it", path, next, if note.is_empty() { "adapter" } else { note })]));
 }
 
+/// Make version `v` the active one (0: the model without an adapter).
+/// The registry keeps every version; only the statuses change.
+fn activate(l: &mut Loaded, v: u32) -> Result<(), String> {
+    use super::knowledge as kn;
+    let model = l.m.cfg.name.clone();
+    let mut vs = kn::versions();
+    let set = if v == 0 {
+        None
+    } else {
+        let x = vs.iter().find(|x| x.v == v && x.model == model).ok_or_else(|| format!("no version v{} for {}", v, model))?;
+        if x.status == "rejected" {
+            return Err(format!("v{} was rejected when it was trained", v));
+        }
+        Some(crate::fs::read(l.vol, &kn::adapter_path(v)).map_err(String::from).and_then(|b| aios_engine::train::LoraSet::from_gguf(&l.m, &b))?)
+    };
+    for x in vs.iter_mut().filter(|x| x.model == model) {
+        if x.status == "active" {
+            x.status = "kept".into();
+        }
+        if x.v == v {
+            x.status = "active".into();
+        }
+    }
+    kn::save_versions(vs)?;
+    l.adapter = set.map(|s| (v, s));
+    // what was computed with the old adapter is stale; the system prompt
+    // (processed without an adapter) stays
+    let keep = l.prefix.as_ref().map(|p| p.2).unwrap_or(0).min(l.s.pos);
+    l.s.truncate(keep);
+    crate::info!("llm: {} active", super::exam::name(v));
+    Ok(())
+}
+
+fn exam_start(l: &Loaded, v: u32) -> Option<ExamRun> {
+    if l.prefix.is_none() {
+        return None; // the exam needs the chat's system prompt
+    }
+    let set = if v == 0 || l.adapter.as_ref().map(|a| a.0) == Some(v) {
+        None
+    } else {
+        match crate::fs::read(l.vol, &super::knowledge::adapter_path(v)).map_err(String::from).and_then(|b| aios_engine::train::LoraSet::from_gguf(&l.m, &b)) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                crate::warn!("exam: v{} not loadable: {}", v, e);
+                // a zero score keeps it from being examined again and chosen
+                super::exam::record(&l.m.cfg.name, v, aios_engine::exam::Score::default());
+                return None;
+            }
+        }
+    };
+    let cases = aios_engine::exam::cases(aios_engine::exam::OS_SKILLS);
+    crate::info!("exam: {} starts ({} cases)", super::exam::name(v), cases.len());
+    *super::exam::RUNNING.lock() = Some((v, 0, cases.len()));
+    Some(ExamRun { v, cases, next: 0, score: Default::default(), set, started_ms: ms() })
+}
+
+/// One case. True when the exam is finished.
+fn exam_step(pool: &CorePool, l: &mut Loaded, x: &mut ExamRun) -> bool {
+    if x.next >= x.cases.len() {
+        return true;
+    }
+    // the session must start with the system prompt as the chat has it
+    // (processed without an adapter)
+    let Some((bytes, key, n)) = l.prefix.as_ref().map(|p| (p.0.clone(), p.1, p.2)) else { return true };
+    if l.s.pos < n || l.s.tokens.len() < n {
+        if !l.s.load_prefix(&bytes, key) {
+            return true;
+        }
+    }
+    let system = chat_system(&l.m.cfg.name);
+    // the adapter under test: the active one, a loaded other one, or none
+    let ad: Option<&dyn aios_engine::qwen3::Adapter> = if x.v == 0 {
+        None
+    } else if let Some(s) = x.set.as_ref() {
+        Some(s)
+    } else {
+        l.adapter.as_ref().filter(|a| a.0 == x.v).map(|a| &a.1 as &dyn aios_engine::qwen3::Adapter)
+    };
+    let t0 = ms();
+    let stop = || ai_wanted() || !cores::RUN.load(Ordering::Acquire);
+    let c = &x.cases[x.next];
+    let Some(o) = aios_engine::exam::run(pool, &l.m, &mut l.s, &system, ad, c, &stop) else {
+        return false; // a question came: resume this case later
+    };
+    // the exam's turns are not the user's conversation
+    let keep = n.min(l.s.pos);
+    l.s.truncate(keep);
+    x.score.add(&o);
+    x.next += 1;
+    *super::exam::RUNNING.lock() = Some((x.v, x.next, x.cases.len()));
+    let mark = |b: bool| if b { "ok" } else { "--" };
+    crate::info!(
+        "exam: {} case {}/{} tool {} arg {} lang {} fact {} {} ms",
+        super::exam::name(x.v),
+        x.next,
+        x.cases.len(),
+        mark(o.tool),
+        mark(o.arg.unwrap_or(true)),
+        mark(o.lang),
+        mark(o.fact.unwrap_or(true)),
+        ms() - t0
+    );
+    x.next >= x.cases.len()
+}
+
+fn exam_finish(l: &mut Loaded, x: ExamRun) {
+    use super::exam as ex;
+    *ex::RUNNING.lock() = None;
+    let model = l.m.cfg.name.clone();
+    ex::record(&model, x.v, x.score);
+    let min = (ms() - x.started_ms) / 60_000;
+    crate::info!("exam: {} {} ({} min)", ex::name(x.v), x.score.describe(), min);
+    let mut lines = vec![format!("{}: {} ({} min)", ex::name(x.v), x.score.describe(), min)];
+    if let Some((v, best, now)) = ex::better_choice(&model) {
+        let from = ex::active(&model);
+        match activate(l, v) {
+            Ok(()) => lines.push(format!("{} scores {:.0} against {:.0} for {}: {} is active now ('llm use' changes it)", ex::name(v), best.points(), now.points(), ex::name(from), ex::name(v))),
+            Err(e) => lines.push(format!("{} would be better, but: {}", ex::name(v), e)),
+        }
+    }
+    post(Entry::new(Kind::Ai, "Juku's exam", lines));
+}
+
 fn rollback(l: &mut Loaded) {
     use super::knowledge as kn;
     let model = l.m.cfg.name.clone();
@@ -1466,6 +1644,6 @@ pub fn describe() -> Vec<String> {
             v.push(format!("  {}:{} ({} MB)", vol, p, mb));
         }
     }
-    v.push("commands: llm load [path], llm <question>, llm think <question>, llm stop, llm reset, llm bench, llm unload".into());
+    v.push("commands: llm load [path], llm <question>, llm think <question>, llm stop, llm reset, llm bench, llm unload, llm versions, llm exam [run vN|base], llm use vN|base".into());
     v
 }

@@ -46,6 +46,9 @@ const REPLAY_EVERY: usize = 3;
 /// ones, and those taken from looked-up articles), so they are learned
 /// while a package runs.
 const FACT_EVERY: usize = 4;
+/// Every 3rd step also practises a tool conversation (OS skills), so a
+/// package does not wear tool use away (the 2026-12-10 audit: 94% -> 62%).
+const TOOLS_EVERY: usize = 3;
 
 /// A verified fact being learned: practice questions answered by the fact.
 struct FactTrain {
@@ -297,6 +300,8 @@ pub struct Job {
     recent: Vec<(u64, usize)>,
     /// training time when the last evaluation round started
     eval_mark: u64,
+    /// tool-use practice (`aios_engine::exam::practice`), encoded on first use
+    tools: Vec<Example>,
 }
 
 /// The pieces of the loaded model the job uses.
@@ -428,7 +433,7 @@ impl Job {
         }
         let n = pkg.convs.len();
         let replay_q: Vec<String> = include_str!("../../../engine/data/general_prompts.txt").lines().filter_map(|q| q.strip_prefix("Q: ").map(String::from)).collect();
-        let j = Job { vol, pkg, prog, exs: (0..n).map(|_| None).collect(), encoded: 0, train, val, fin, replay_q, replay: Vec::new(), held: Vec::new(), replay_ans: Vec::new(), text: Vec::new(), set: None, px: None, ready: false, round: None, last_save: ms(), opened: ms(), losses: Vec::new(), facts: Vec::new(), facts_seen: 0, recent: Vec::new(), eval_mark: u64::MAX };
+        let j = Job { vol, pkg, prog, exs: (0..n).map(|_| None).collect(), encoded: 0, train, val, fin, replay_q, replay: Vec::new(), held: Vec::new(), replay_ans: Vec::new(), text: Vec::new(), set: None, px: None, ready: false, round: None, last_save: ms(), opened: ms(), losses: Vec::new(), facts: Vec::new(), facts_seen: 0, recent: Vec::new(), eval_mark: u64::MAX, tools: Vec::new() };
         crate::info!("learn: package {} for {}: {} conversations, step {}", j.pkg.id, model, n, j.prog.step);
         Ok(Some(j))
     }
@@ -927,6 +932,19 @@ impl Job {
             let x = &self.replay[(self.prog.step / REPLAY_EVERY) % self.replay.len()];
             aios_engine::train::step(&pool, cx.m, set, &x.toks, &x.mask, true);
             toks += x.toks.len();
+        }
+        if self.prog.step % TOOLS_EVERY == 0 && !stop_wanted() {
+            if self.tools.is_empty() {
+                self.tools = aios_engine::exam::practice().iter().map(|t| {
+                    let (toks, mask) = encode_chat(cx.m, t);
+                    Example { toks, mask }
+                }).collect();
+            }
+            if !self.tools.is_empty() {
+                let x = &self.tools[(self.prog.step / TOOLS_EVERY) % self.tools.len()];
+                aios_engine::train::step_with(&pool, cx.m, set, px, &x.toks, &x.mask, true);
+                toks += x.toks.len();
+            }
         }
         if self.prog.step % FACT_EVERY == 1 && !stop_wanted() {
             let least = (0..self.facts.len()).filter(|&k| !self.facts[k].exs.is_empty()).min_by_key(|&k| self.facts[k].trained);

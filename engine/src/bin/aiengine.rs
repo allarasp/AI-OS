@@ -85,211 +85,7 @@ impl Pool for SpinPool {
 }
 
 
-// ------------------------------------------------------------ tiny JSON
-
-#[derive(Clone, Debug)]
-enum J {
-    Null,
-    B(bool),
-    N(f64),
-    S(String),
-    A(Vec<J>),
-    O(Vec<(String, J)>),
-}
-
-impl J {
-    fn get(&self, k: &str) -> &J {
-        match self {
-            J::O(v) => v.iter().find(|(kk, _)| kk == k).map(|(_, v)| v).unwrap_or(&J::Null),
-            _ => &J::Null,
-        }
-    }
-    fn s(&self) -> Option<&str> {
-        if let J::S(s) = self { Some(s) } else { None }
-    }
-    fn arr(&self) -> &[J] {
-        if let J::A(v) = self { v } else { &[] }
-    }
-    fn b(&self) -> bool {
-        matches!(self, J::B(true))
-    }
-}
-
-fn jparse(t: &str) -> Option<J> {
-    let c: Vec<char> = t.chars().collect();
-    let mut i = 0;
-    let v = jval(&c, &mut i)?;
-    Some(v)
-}
-
-fn jws(c: &[char], i: &mut usize) {
-    while *i < c.len() && c[*i].is_whitespace() {
-        *i += 1;
-    }
-}
-
-fn jval(c: &[char], i: &mut usize) -> Option<J> {
-    jws(c, i);
-    match *c.get(*i)? {
-        '{' => {
-            *i += 1;
-            let mut o = Vec::new();
-            loop {
-                jws(c, i);
-                if c.get(*i) == Some(&'}') {
-                    *i += 1;
-                    return Some(J::O(o));
-                }
-                let J::S(k) = jval(c, i)? else { return None };
-                jws(c, i);
-                if c.get(*i) != Some(&':') {
-                    return None;
-                }
-                *i += 1;
-                o.push((k, jval(c, i)?));
-                jws(c, i);
-                if c.get(*i) == Some(&',') {
-                    *i += 1;
-                }
-            }
-        }
-        '[' => {
-            *i += 1;
-            let mut a = Vec::new();
-            loop {
-                jws(c, i);
-                if c.get(*i) == Some(&']') {
-                    *i += 1;
-                    return Some(J::A(a));
-                }
-                a.push(jval(c, i)?);
-                jws(c, i);
-                if c.get(*i) == Some(&',') {
-                    *i += 1;
-                }
-            }
-        }
-        '"' => {
-            *i += 1;
-            let mut s = String::new();
-            while *i < c.len() && c[*i] != '"' {
-                if c[*i] == '\\' {
-                    *i += 1;
-                    match c.get(*i)? {
-                        'n' => s.push('\n'),
-                        't' => s.push('\t'),
-                        'u' => {
-                            let h: String = c.get(*i + 1..*i + 5)?.iter().collect();
-                            s.push(char::from_u32(u32::from_str_radix(&h, 16).ok()?).unwrap_or('?'));
-                            *i += 4;
-                        }
-                        x => s.push(*x),
-                    }
-                } else {
-                    s.push(c[*i]);
-                }
-                *i += 1;
-            }
-            *i += 1;
-            Some(J::S(s))
-        }
-        't' => {
-            *i += 4;
-            Some(J::B(true))
-        }
-        'f' => {
-            *i += 5;
-            Some(J::B(false))
-        }
-        'n' => {
-            *i += 4;
-            Some(J::Null)
-        }
-        _ => {
-            let st = *i;
-            while *i < c.len() && (c[*i].is_ascii_digit() || "+-.eE".contains(c[*i])) {
-                *i += 1;
-            }
-            c[st..*i].iter().collect::<String>().parse().ok().map(J::N)
-        }
-    }
-}
-
-/// One benchmark item, run the way the kernel runs a chat turn after the
-/// cached system prompt: returns (raw first reply, final answer).
-fn skills_turn(pool: &dyn Pool, m: &Model, prefix: &[u8], ad: Option<&dyn aios_engine::qwen3::Adapter>, history: &[(String, String)], q: &str, result: &str) -> (String, String, Option<String>) {
-    let now = "[now: Sunday 6 December 2026, 13:30 (EET)]\n";
-    let lang = |t: &str| if aios_engine::reflex::is_estonian(t) { "[The user writes in Estonian: answer in Estonian.]\n" } else { "" };
-    let mut msgs: Vec<Msg> = Vec::new();
-    for (role, text) in history {
-        msgs.push(Msg::new(role, &if role == "user" { format!("{}{}", now, text) } else { text.clone() }));
-    }
-    msgs.push(Msg::new("user", &format!("{}{}{}", now, lang(q), q)));
-    let calltok = chat::call_tokens(&m.tok);
-    let foreign = chat::foreign_tokens(&m.tok);
-    let ban_foreign = !q.chars().any(chat::foreign_script);
-    let gen = |msgs: &[Msg], allow: bool| -> String {
-        let mut s = m.session(4096);
-        assert!(s.load_prefix(prefix, 0));
-        let p = s.pos;
-        let text = chat::render(&m.tok, msgs, false);
-        let ids = m.tok.encode(&text, true);
-        assert_eq!(&ids[..p], &s.tokens[..p], "system prompt tokens differ");
-        let mut lg = m.forward_with(pool, &mut s, &ids[p..], false, ad).unwrap();
-        let mut out = Vec::new();
-        for _ in 0..160 {
-            if !allow {
-                for &t in &calltok { lg[t as usize] = f32::NEG_INFINITY; }
-            }
-            if ban_foreign {
-                for &t in &foreign { lg[t as usize] = f32::NEG_INFINITY; }
-            }
-            let t = sampler::argmax(&lg);
-            if m.tok.eot.contains(&t) { break; }
-            out.push(t);
-            lg = m.forward_with(pool, &mut s, &[t], false, ad).unwrap();
-        }
-        m.tok.decode(&out)
-    };
-    // the system prompt as messages: render() puts it first
-    let sys = std::fs::read_to_string(std::env::var("AIOS_SYSTEM").unwrap()).unwrap();
-    let sys_body = sys.trim_start_matches("<|im_start|>system\n").trim_end_matches('\n').trim_end_matches("<|im_end|>").to_string();
-    let mut full = vec![Msg::new("system", &sys_body)];
-    full.extend(msgs.iter().cloned());
-    let first = gen(&full, true);
-    let call = chat::tool_calls(&first).into_iter().next().map(|c| c.to_string());
-    if call.is_none() {
-        return (first.clone(), chat::strip_tool_calls(&first).trim().to_string(), None);
-    }
-    full.push(Msg::new("assistant", &first));
-    full.push(Msg::new("tool", result));
-    let ans = gen(&full, false);
-    (first, ans.trim().to_string(), call)
-}
-
-/// JSON text in the model's own style: {"name": "x", "arguments": {"a": 1}}
-fn jdump(v: &J) -> String {
-    match v {
-        J::Null => "null".into(),
-        J::B(b) => b.to_string(),
-        J::N(n) => if n.fract() == 0.0 { format!("{}", *n as i64) } else { n.to_string() },
-        J::S(s) => {
-            let mut o = String::from("\"");
-            for c in s.chars() {
-                match c {
-                    '"' => o.push_str("\\\""),
-                    '\\' => o.push_str("\\\\"),
-                    '\n' => o.push_str("\\n"),
-                    c => o.push(c),
-                }
-            }
-            o.push('"');
-            o
-        }
-        J::A(a) => format!("[{}]", a.iter().map(jdump).collect::<Vec<_>>().join(", ")),
-        J::O(o) => format!("{{{}}}", o.iter().map(|(k, v)| format!("{}: {}", jdump(&J::S(k.clone())), jdump(v))).collect::<Vec<_>>().join(", ")),
-    }
-}
+use aios_engine::json::{dump as jdump, parse as jparse, J};
 
 fn is_english(t: &str) -> bool {
     t.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| ["the", "is", "are", "you", "your", "and", "of", "to", "it", "this", "that", "with", "for", "i"].contains(&w))
@@ -752,63 +548,42 @@ fn main() {
             println!("trained {} steps on {} samples in {:.0}s, adapter written to {}", total, samples.len(), t1.elapsed().as_secs_f64(), out);
         }
         "skills" => {
-            // aiengine skills <model> <system_prompt.txt> <bench.jsonl> [--adapter a.gguf] [--only N]
-            // the OS-skills benchmark: right tool, right argument, answer in
-            // the user's language with the facts from the tool result
+            // aiengine skills <model> <system_prompt.txt> [bench.jsonl] [--adapter a.gguf] [--only N]
+            // Juku's exam (engine/src/exam.rs), the same code the kernel
+            // runs: right tool, right argument, the user's language, the
+            // facts from the tool result. The bench file defaults to the
+            // built-in OS-skills cases.
+            use aios_engine::exam;
             let m = load(&a[2]);
-            std::env::set_var("AIOS_SYSTEM", &a[3]);
             let sys = std::fs::read_to_string(&a[3]).unwrap();
+            let body = sys.trim_start_matches("<|im_start|>system\n").trim_end_matches('\n').trim_end_matches("<|im_end|>").to_string();
             let lora = a.iter().position(|x| x == "--adapter").map(|i| aios_engine::train::LoraSet::from_gguf(&m, &std::fs::read(&a[i + 1]).unwrap()).unwrap());
             let ad = lora.as_ref().map(|l| l as &dyn aios_engine::qwen3::Adapter);
             let only: usize = arg(&a, "--only", usize::MAX);
+            let text = match a.get(4).filter(|x| !x.starts_with('-')) {
+                Some(p) => std::fs::read_to_string(p).unwrap(),
+                None => exam::OS_SKILLS.to_string(),
+            };
             let t0 = Instant::now();
-            let mut s0 = m.session(4096);
-            let ids = m.tok.encode(&sys, true);
-            m.forward_with(&pool, &mut s0, &ids, false, None).unwrap();
-            let prefix = s0.save_prefix(0);
+            // the system prompt by the base model alone, as the kernel does
+            let mut s = m.session(4096);
+            let ids = m.tok.encode(&format!("<|im_start|>system\n{}<|im_end|>\n", body), true);
+            m.forward_with(&pool, &mut s, &ids, false, None).unwrap();
             eprintln!("system prompt {} tokens in {:.1}s", ids.len(), t0.elapsed().as_secs_f64());
-            let (mut n, mut tool_ok, mut arg_ok, mut arg_n, mut lang_ok, mut must_ok, mut must_n, mut reflexed) = (0, 0, 0, 0, 0, 0, 0, 0);
-            for line in std::fs::read_to_string(&a[4]).unwrap().lines().take(only) {
-                let it = jparse(line).expect("bench line");
-                let q = it.get("q").s().unwrap().to_string();
-                if aios_engine::reflex::reflex(&q).is_some() {
+            let mut score = exam::Score::default();
+            let mut reflexed = 0;
+            for (i, c) in exam::cases(&text).iter().take(only).enumerate() {
+                if aios_engine::reflex::reflex(&c.q).is_some() {
                     reflexed += 1;
                 }
-                let hist: Vec<(String, String)> = it.get("history").arr().iter().map(|p| (p.arr()[0].s().unwrap().to_string(), p.arr()[1].s().unwrap().to_string())).collect();
-                let want = it.get("tool").s().map(String::from);
                 let ti = Instant::now();
-                let (first, ans, call) = skills_turn(&pool, &m, &prefix, ad, &hist, &q, it.get("result").s().unwrap_or(""));
-                let name = call.as_ref().and_then(|c| c.split("\"name\"").nth(1)).and_then(|r| r.split('"').nth(1)).map(String::from);
-                n += 1;
-                let must0: Vec<String> = it.get("must").arr().iter().filter_map(|v| v.s()).map(|v| v.to_lowercase()).collect();
-                // arithmetic done right without the calculator also counts
-                let tok = name == want || (want.as_deref() == Some("calculate") && name.is_none() && must0.iter().any(|x| ans.to_lowercase().contains(x.as_str())));
-                tool_ok += tok as usize;
-                let args: Vec<String> = it.get("arg").arr().iter().filter_map(|v| v.s()).map(|v| v.to_lowercase()).collect();
-                let mut aok = true;
-                if !args.is_empty() {
-                    arg_n += 1;
-                    let c = call.clone().unwrap_or_default().to_lowercase();
-                    aok = tok && (name.is_none() || args.iter().any(|x| c.contains(x.as_str())));
-                    arg_ok += aok as usize;
-                }
-                let et = it.get("et").b();
-                let english = ans.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| ["the", "is", "are", "you", "your", "and", "of", "to", "it", "this", "that", "with", "for", "i"].contains(&w));
-                let lok = if et { !english } else { english || !aios_engine::reflex::is_estonian(&ans) };
-                lang_ok += lok as usize;
-                let must: Vec<String> = it.get("must").arr().iter().filter_map(|v| v.s()).map(|v| v.to_lowercase()).collect();
-                let mut mok = true;
-                if !must.is_empty() {
-                    must_n += 1;
-                    mok = must.iter().any(|x| ans.to_lowercase().contains(x.as_str()));
-                    must_ok += mok as usize;
-                }
+                s.truncate(ids.len());
+                let o = exam::run(&pool, &m, &mut s, &body, ad, c, &|| false).unwrap();
+                score.add(&o);
                 let mark = |b: bool| if b { "ok" } else { "--" };
-                println!("{:>2} tool {} arg {} lang {} fact {}  {:>4.1}s  {}\n      call: {}\n      answer: {}", n, mark(tok), mark(aok), mark(lok), mark(mok), ti.elapsed().as_secs_f64(), q, call.as_deref().unwrap_or(if first.contains("tool_call") { "(malformed)" } else { "-" }).replace('\n', " "), ans.replace('\n', " ").chars().take(220).collect::<String>());
+                println!("{:>2} tool {} arg {} lang {} fact {}  {:>4.1}s  {}\n      call: {}\n      answer: {}", i + 1, mark(o.tool), mark(o.arg.unwrap_or(true)), mark(o.lang), mark(o.fact.unwrap_or(true)), ti.elapsed().as_secs_f64(), c.q, o.call.as_deref().unwrap_or("-").replace('\n', " "), o.answer.replace('\n', " ").chars().take(220).collect::<String>());
             }
-            let pc = |a: usize, b: usize| 100.0 * a as f64 / b.max(1) as f64;
-            println!("\nRESULT  tool {:.0}% ({}/{})  argument {:.0}% ({}/{})  language {:.0}% ({}/{})  facts {:.0}% ({}/{})  [{} of {} would be reflexes]  {:.0}s",
-                pc(tool_ok, n), tool_ok, n, pc(arg_ok, arg_n), arg_ok, arg_n, pc(lang_ok, n), lang_ok, n, pc(must_ok, must_n), must_ok, must_n, reflexed, n, t0.elapsed().as_secs_f64());
+            println!("\nRESULT  {}  [{} of {} would be reflexes]  {:.0}s  score {}", score.describe(), reflexed, score.n, t0.elapsed().as_secs_f64(), score.to_text());
         }
         "agent" => {
             // aiengine agent <model> "<question>"... : tool-calling dry run with

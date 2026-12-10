@@ -124,6 +124,35 @@ fn llm(rest: &str) -> Outcome {
             };
         }
         "versions" => return card(Kind::Ai, crate::ai::knowledge::describe_versions()),
+        "exam" | "use" => {
+            // llm exam | llm exam run [vN|base] | llm use vN|base
+            let model = match local::status().model {
+                Some(m) => m.name,
+                None => return card(Kind::Warn, vec!["load a model first ('llm load')".into()]),
+            };
+            let pick = |t: &str| -> Option<u32> {
+                match t.trim() {
+                    "base" | "none" | "0" => Some(0),
+                    t => t.trim_start_matches('v').parse().ok(),
+                }
+            };
+            if cmd == "exam" {
+                let (sub, which) = arg.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((arg, ""));
+                if sub != "run" {
+                    return Outcome::Entries(vec![e(Kind::Ai, "Juku's exam", crate::ai::exam::describe(&model))]);
+                }
+                let v = if which.is_empty() { None } else { pick(which) };
+                if !which.is_empty() && v.is_none() {
+                    return card(Kind::Warn, vec!["usage: llm exam run [vN|base]".into()]);
+                }
+                local::submit(local::Req::Exam { v }).map(|_| String::new())
+            } else {
+                match pick(arg) {
+                    Some(v) => local::submit(local::Req::Use { v }).map(|_| String::new()),
+                    None => return card(Kind::Warn, vec!["usage: llm use vN|base".into()]),
+                }
+            }
+        }
         "think" => local::ask(arg, true).map(|_| String::new()),
         "raw" => local::submit(local::Req::Raw { text: arg.to_string(), n: 12 }).map(|_| String::new()),
         _ => local::ask(rest, false).map(|_| String::new()),

@@ -43,10 +43,11 @@ EliteDesk where the hardware matters.
    past conversations (phase B). There already: fact retrieval
    (`knowledge::search_hybrid`), the answer cache, recall of past chats
    (`agent::recall`). Missing: the typed store of decision 11 (keyword
-   index, small embedding model, links, forgetting), caching only answers
-   rated good, and Juku's exam (decision 8) as the gate that decides which
-   adapter stays active (the 2026-12-10 audit: v15 was accepted though its
-   tool use fell from 94% to 62%; see TODO.md).
+   index, small embedding model, links, forgetting) and caching only
+   answers rated good. Done 2026-12-11: Juku's exam (decision 8), first
+   version, as the gate that keeps the best adapter active (the 2026-12-10
+   audit: v15 was accepted though its tool use fell from 94% to 62%), and
+   tool-use practice mixed into package learning.
 3. Juhans: about 10 specialist profiles with test sets, native routing and
    prompt caches (phase C).
 4. Prompt-lookup, then speculative decoding (phase D).
@@ -221,7 +222,10 @@ to test with):
    tokenizer hash, file hash), so two quantizations of a model are told apart.
 2. **Juku's exam.** A fixed, model-independent evaluation built from the
    record: fact questions, package eval sets, OS-skill and tool-use tasks,
-   the user's rated examples. Run on the old and the new model, it shows
+   the user's rated examples. First version done 2026-12-11
+   (`aios_engine::exam`, `ai/exam.rs`): the 48 OS-skills cases, run at idle
+   time on every learned version; the best one stays active (`llm exam`,
+   `llm use`). Run on the old and the new model, it shows
    what the new model already knows (skip it) and what it lacks (the
    migration curriculum), and later shows whether the migration worked.
 3. **Distillation before the switch.** While the old model is still loaded,

@@ -46,14 +46,13 @@ How it is kept (see CLAUDE.md):
 
 ## Juku (from the test ride and audit, 2026-12-10)
 
-- **Package training erased tool use** (most important): the OS-skills
-  benchmark (`aiengine skills`, 48 cases) gives the base model 79% right
-  tool, os-skills-v1 94%, and v15 (package V2.0) 62%. v15 now tells the
-  user "use system_info" instead of calling it. Gate package learning on
-  this benchmark (refuse a version that drops tool use), and mix the
-  `os_skills` examples into package replay. Also add `llm use <version>`
-  to pick an older adapter (today only `llm rollback`, one step at a
-  time).
+- **Juku's exam, next parts**: today it is the 48 OS-skills cases. Add
+  the package exam questions (graded by key facts) and the user's rated
+  answers, and a few AI-OS how-to questions, so knowledge counts as well
+  as tool use (ROADMAP decision 8). Also run the exam before a new version
+  is made active, not after (today a worse version is active for about
+  10 minutes until its exam ends). An exam in progress is kept in memory
+  only: a reboot or deploy starts that version's exam again. (2026-12-11)
 - **Answer cache keeps unrated answers**: any tool-free model answer is
   replayed for the same question until someone says `llm bad`, wrong
   answers included. Cache only answers rated good, or that came out the

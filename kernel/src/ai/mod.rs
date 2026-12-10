@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 pub mod agent;
 pub mod cores;
 pub mod episodes;
+pub mod exam;
 pub mod knowledge;
 pub mod local;
 pub mod packages;
