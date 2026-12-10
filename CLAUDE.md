@@ -34,6 +34,11 @@ AI-OS switches the plane to 1600x900 at boot (`drivers/igfx.rs`, `gpu`). Usually
 - `tools/aios shot out.png` — screenshot (then Read the PNG to look at it)
 - `tools/aios log [N]`, `tools/aios model`, `tools/aios feed --since N --wait S`
 - `tools/aios keys 'text\n'` — type into the UI
+- Away from home: `devices.json` has `"via": "incomecompass-tailscale"` (an
+  SSH host alias in `~/.ssh/config`: the IncomeCompass VM, 192.168.1.141 on
+  the LAN, reached over Tailscale). When the machine is not directly
+  reachable, `tools/aios` (and so `make deploy`/`persist`) tunnels port 7700
+  through it on 127.0.0.1:17700 by itself; `--via HOST`/`AIOS_VIA` force it.
 - `make deploy` — build and hot-boot the new kernel from RAM (~2.3 s). The
   disk image is untouched: a crash reboots into it (rollback) and
   `tools/aios crash` returns the panic message. Use this for every

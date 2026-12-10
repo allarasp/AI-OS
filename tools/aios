@@ -18,8 +18,14 @@
   aios reboot
 
 Device: --host IP, $AIOS_HOST, or the last paired machine (~/.config/aios/devices.json).
+Away from home: --via SSH_HOST or $AIOS_VIA=SSH_HOST reaches the machine
+through an SSH tunnel to a host on its LAN (e.g. over Tailscale). The tunnel
+is opened once (ssh -f -N -L) and reused by later commands. With "via" set
+in devices.json, the tunnel is used whenever the machine is not reachable
+directly.
 Standard library only.
 """
+import subprocess
 import hashlib
 import hmac
 import json
@@ -31,6 +37,39 @@ import time
 import zlib
 
 PORT = int(os.environ.get("AIOS_PORT", "7700"))
+VIA = os.environ.get("AIOS_VIA")
+TUNNEL_PORT = int(os.environ.get("AIOS_TUNNEL_PORT", "17700"))
+
+
+def tunnel(host):
+    """A local port forwarded to host:PORT through the SSH host VIA."""
+    def greets():
+        """True: the machine answers; False: the tunnel is up but the
+        machine is not (rebooting); None: no tunnel listens."""
+        try:
+            with socket.create_connection(("127.0.0.1", TUNNEL_PORT), timeout=8) as s:
+                s.settimeout(8)
+                return s.recv(9) == b"AIOS-DEV "
+        except ConnectionRefusedError:
+            return None
+        except OSError:
+            return False
+    g = greets()
+    if g:
+        return ("127.0.0.1", TUNNEL_PORT)
+    if g is False:
+        raise ConnectionRefusedError(f"{host} does not answer through the tunnel")
+    fwd = f"127.0.0.1:{TUNNEL_PORT}:{host}:{PORT}"
+    r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+                        "-o", "ServerAliveInterval=15", "-f", "-N", "-L", fwd, VIA],
+                       capture_output=True, text=True, timeout=30)
+    if r.returncode != 0:
+        raise Err(f"ssh tunnel through {VIA} failed: {r.stderr.strip()}")
+    for _ in range(20):
+        if greets():
+            return ("127.0.0.1", TUNNEL_PORT)
+        time.sleep(0.5)
+    raise Err(f"the tunnel through {VIA} is up, but {host}:{PORT} does not answer")
 CFG = os.environ.get("AIOS_CONFIG") or os.path.expanduser("~/.config/aios/devices.json")
 EFI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "kernel/target/x86_64-aios/release/aios.efi")
 
@@ -56,7 +95,19 @@ class Err(Exception):
 
 class Conn:
     def __init__(self, host, timeout=20):
-        self.s = socket.create_connection((host, PORT), timeout=timeout)
+        if VIA:
+            self.s = socket.create_connection(tunnel(host), timeout=timeout)
+        else:
+            via = load_cfg().get("via")
+            try:
+                self.s = socket.create_connection((host, PORT), timeout=3 if via else timeout)
+            except OSError:
+                if not via:
+                    raise
+                # not on the machine's LAN: through the configured SSH host
+                globals()["VIA"] = via
+                self.s = socket.create_connection(tunnel(host), timeout=timeout)
+            self.s.settimeout(timeout)
         self.buf = b""
         greet = self.line().split()
         if len(greet) < 3 or greet[0] != "AIOS-DEV":
@@ -101,6 +152,11 @@ class Conn:
 
 
 def resolve(args):
+    global VIA
+    if "--via" in args:
+        i = args.index("--via")
+        VIA = args[i + 1]
+        del args[i:i + 2]
     c = load_cfg()
     host = None
     if "--host" in args:
