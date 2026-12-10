@@ -24,7 +24,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("model", "the self-model JSON the AI reasons over"),
     ("ai", "Juku's status  |  ai <question>"),
     ("net", "network status"),
-    ("wifi", "the Wi-Fi card; wifi scan, wifi join <network> <password>, wifi connect [network], wifi networks, wifi forget <network>, wifi start"),
+    ("wifi", "the Wi-Fi card; wifi scan, wifi join <network> <password>, wifi connect [network], wifi disconnect, wifi ping [ip], wifi networks, wifi forget <network>, wifi start"),
     ("usb", "USB controllers and devices"),
     ("cpus", "per-core status (SMP)"),
     ("fetch", "fetch <host> [path]: HTTPS GET with verified TLS"),
@@ -194,6 +194,20 @@ pub fn run(line: &str) -> Outcome {
         "wifi" | "wlan" if rest.starts_with("join ") || rest == "join" => Outcome::Entries(vec![e(Kind::System, "Wi-Fi network", crate::drivers::iwl::join_cmd(rest[4..].trim()))]),
         "wifi" | "wlan" if rest.starts_with("forget ") => Outcome::Entries(vec![e(Kind::System, "Wi-Fi network", crate::drivers::iwl::forget_cmd(rest[7..].trim()))]),
         "wifi" | "wlan" if rest == "connect" || rest.starts_with("connect ") => Outcome::Entries(vec![e(Kind::System, "Wi-Fi connect", crate::drivers::iwl::connect_cmd(rest[7..].trim()))]),
+        "wifi" | "wlan" if rest == "disconnect" => Outcome::Entries(vec![e(Kind::System, "Wi-Fi", crate::drivers::iwl::disconnect_cmd())]),
+        "wifi" | "wlan" if rest == "ping" || rest.starts_with("ping ") => {
+            let target = rest[4..].trim();
+            let ip = if target.is_empty() { crate::net::wlan::gateway() } else { target.parse().ok() };
+            let Some(ip) = ip else {
+                return Outcome::Entries(vec![e(Kind::Warn, "Wi-Fi ping", vec!["no address over Wi-Fi yet (wifi shows the state); usage: wifi ping [ip]".into()])]);
+            };
+            crate::sys::task::spawn("wifi ping", async move {
+                let lines = crate::net::wlan::ping(ip, 4).await;
+                let ok = lines.iter().any(|l| l.starts_with("reply"));
+                crate::ai::OUTBOX.lock().push(e(if ok { Kind::Good } else { Kind::Warn }, "Wi-Fi ping", lines));
+            });
+            Outcome::Entries(vec![])
+        }
         "wifi" | "wlan" if rest == "networks" => Outcome::Entries(vec![e(Kind::System, "saved Wi-Fi networks", crate::drivers::iwl::saved_list())]),
         "wifi" | "wlan" if rest == "scan" => Outcome::Entries(vec![e(Kind::System, "Wi-Fi networks", crate::drivers::iwl::scan())]),
         "wifi" | "wlan" if rest == "start" => Outcome::Entries(vec![e(Kind::System, "Wi-Fi bring-up", crate::drivers::iwl::start())]),

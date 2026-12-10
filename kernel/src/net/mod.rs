@@ -10,6 +10,7 @@ pub mod e1000e;
 pub mod https;
 pub mod tcp;
 pub mod web;
+pub mod wlan;
 
 use crate::sys::sync::IrqLock;
 use alloc::format;
@@ -295,6 +296,7 @@ fn diagnose(n: &Net) -> String {
 
 /// Drive the stack: move packets, run DHCP, update configuration.
 pub fn poll() {
+    wlan::poll();
     let mut g = NET.lock();
     let Some(n) = g.as_mut() else { return };
     let t = now();
