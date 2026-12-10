@@ -101,6 +101,14 @@ const CALIB_RES_NOTIF_PHY_DB: u8 = 0x6b;
 const PHY_DB_CMD: u8 = 0x6c;
 const TX_ANT_CONFIGURATION_CMD: u8 = 0x98;
 const BT_CONFIG: u8 = 0x9b;
+const SCAN_OFFLOAD_REQUEST_CMD: u8 = 0x51;
+const SCAN_OFFLOAD_COMPLETE: u8 = 0x6d;
+const REPLY_RX_PHY_CMD: u8 = 0xc0;
+const REPLY_RX_MPDU_CMD: u8 = 0xc1;
+/// channel slots in the LMAC scan request (TLV 31 of this firmware)
+const SCAN_CHANNEL_SLOTS: usize = 40;
+const CHANNELS_24: [u8; 13] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+const CHANNELS_5: [u8; 17] = [36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132];
 /// firmware image TLV types and their ucode_type in DEF_CALIB
 const IMG_REGULAR: (u32, u32) = (19, 0);
 const IMG_INIT: (u32, u32) = (20, 1);
@@ -158,6 +166,8 @@ pub struct Card {
     base: u64,
     dma: Option<Dma>,
     pub mac: Option<[u8; 6]>,
+    /// networks from the last scan
+    pub networks: Vec<aios_wlan::frames::Bss>,
     pub hw_rev: u32,
     pub clock_us: Option<u64>,
     pub rf_kill: bool,
@@ -280,7 +290,7 @@ fn probe(d: &Device, name: &'static str) -> Result<Card, String> {
         0x24fb => "iwlwifi-3168-29.ucode",
         _ => "",
     };
-    let mut c = Card { pci: (d.bus, d.dev, d.func), name, fw_file, base, dma: None, mac: None, hw_rev: 0, clock_us: None, rf_kill: false, notes };
+    let mut c = Card { pci: (d.bus, d.dev, d.func), name, fw_file, base, dma: None, mac: None, networks: Vec::new(), hw_rev: 0, clock_us: None, rf_kill: false, notes };
     c.w(CSR_INT_MASK, 0); // interrupts stay off: AI-OS polls
     c.hw_rev = c.r(CSR_HW_REV);
     if c.hw_rev == 0xffff_ffff {
@@ -898,10 +908,133 @@ impl Card {
             self.phy_cfg(&mut rings, phy, calib, log)?;
             self.bt_config(&mut rings, log)?;
             log.push("runtime firmware configured: antennas, PHY, Bluetooth coexistence".into());
-            Ok(())
+            self.scan(&mut rings, phy, log)
         })();
         self.release();
         r
+    }
+
+    /// Step 5: a passive LMAC scan (the card only listens for beacons; no
+    /// frame is transmitted), 2.4 GHz channels 1-13 and 5 GHz 36-64, 100-132.
+    fn scan(&mut self, rings: &mut Rings, phy: u32, log: &mut Vec<String>) -> Result<(), String> {
+        let chans: Vec<u8> = CHANNELS_24.iter().chain(CHANNELS_5.iter()).copied().collect();
+        let rx_ant = ((phy >> 20) & 0xf) as u16;
+        let mut c = alloc::vec![0u8; 764 + SCAN_CHANNEL_SLOTS * 12 + 528];
+        let put32 = |c: &mut Vec<u8>, at: usize, v: u32| c[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        let put16 = |c: &mut Vec<u8>, at: usize, v: u16| c[at..at + 2].copy_from_slice(&v.to_le_bytes());
+        c[4] = chans.len() as u8;
+        c[5] = 10; // active dwell
+        c[6] = 110; // passive dwell
+        c[7] = 44; // fragmented dwell
+        c[8] = 90; // extended dwell
+        put16(&mut c, 10, (rx_ant << 1) | (rx_ant << 7) | (rx_ant << 4) | 1);
+        put32(&mut c, 12, 0x1 | 0x2 | 0x80); // pass all, passive, extended dwell
+        // max_out_time, suspend_time: 0 (not associated)
+        put32(&mut c, 24, 1); // flags: band of the first channel (2.4 GHz)
+        put32(&mut c, 28, (1 << 2) | (1 << 6)); // accept group, foreign beacons
+        // two TX commands (2.4 / 5 GHz probes): unused in a passive scan
+        let ant_a = 1u32 << 14;
+        put32(&mut c, 32, (1 << 13) | (1 << 12));
+        put32(&mut c, 36, 10 | (1 << 9) | ant_a); // 1 Mbit/s CCK
+        c[40] = 0xff;
+        put32(&mut c, 44, (1 << 13) | (1 << 12));
+        put32(&mut c, 48, 13 | ant_a); // 6 Mbit/s OFDM
+        c[52] = 0xff;
+        // direct_scan[20] stays empty (56..736)
+        put32(&mut c, 736, 6); // priority EXT_6
+        put32(&mut c, 740, 1); // one iteration
+        // delay 0; schedule[0]: delay 0, 1 iteration, full scan multiplier 1
+        c[750] = 1;
+        c[751] = 1;
+        // channel configurations
+        for (i, ch) in chans.iter().enumerate() {
+            let at = 764 + i * 12;
+            put32(&mut c, at, 1 << 28); // partial scan bit, no SSIDs
+            put16(&mut c, at + 4, *ch as u16);
+            put16(&mut c, at + 6, 1);
+        }
+        // probe request template (not sent while passive): header + empty SSID
+        let pr = 764 + SCAN_CHANNEL_SLOTS * 12;
+        put16(&mut c, pr, 0);
+        put16(&mut c, pr + 2, 26);
+        let mac = self.mac.unwrap_or([0; 6]);
+        let buf = pr + 16;
+        c[buf] = 0x40; // probe request
+        c[buf + 4..buf + 10].copy_from_slice(&[0xff; 6]);
+        c[buf + 10..buf + 16].copy_from_slice(&mac);
+        c[buf + 16..buf + 22].copy_from_slice(&[0xff; 6]);
+        // c[buf+24] = 0 (SSID element), c[buf+25] = 0 (length)
+        let r = self.command(rings, SCAN_OFFLOAD_REQUEST_CMD, &c, log)?;
+        let st = if r.len() >= 4 { u32::from_le_bytes(r[..4].try_into().unwrap()) } else { 0 };
+        if st != 0 {
+            return Err(format!("the scan request was refused (status {:#x})", st));
+        }
+        log.push(format!("passive scan of {} channels started", chans.len()));
+        let t0 = crate::time::uptime_ms();
+        let mut found: Vec<aios_wlan::frames::Bss> = Vec::new();
+        let mut frames = 0;
+        let mut last_phy: Option<(u16, i8)> = None;
+        loop {
+            if crate::time::uptime_ms() - t0 > 15_000 {
+                return Err(format!("the scan did not complete within 15 s ({} frames)", frames));
+            }
+            if self.r(CSR_INT) & (1 << 25) != 0 {
+                return Err("the firmware reported an error during the scan".into());
+            }
+            match self.next_rx(rings, 100) {
+                Some((REPLY_RX_PHY_CMD, _, _, p)) if p.len() >= 32 => {
+                    let ch = u16::from_le_bytes([p[22], p[23]]);
+                    let e = u32::from_le_bytes(p[28..32].try_into().unwrap()); // non_cfg_phy[1]: energy A/B
+                    let ea = (e & 0xff) as i32;
+                    let eb = ((e >> 8) & 0xff) as i32;
+                    let energy = [ea, eb].into_iter().filter(|x| *x > 0).min().unwrap_or(0);
+                    last_phy = Some((ch, if energy > 0 { (-energy).max(-127) as i8 } else { -100 }));
+                }
+                Some((REPLY_RX_MPDU_CMD, _, _, p)) if p.len() >= 4 => {
+                    frames += 1;
+                    let n = u16::from_le_bytes([p[0], p[1]]) as usize;
+                    let f = &p[4..(4 + n).min(p.len())];
+                    let (ch, sig) = last_phy.unwrap_or((0, -100));
+                    if let Some(mut b) = aios_wlan::frames::parse_bss(f, sig) {
+                        if b.channel == 0 {
+                            b.channel = ch as u8;
+                        }
+                        match found.iter_mut().find(|x| x.bssid == b.bssid) {
+                            Some(x) => {
+                                if b.signal > x.signal {
+                                    x.signal = b.signal;
+                                }
+                            }
+                            None => found.push(b),
+                        }
+                    }
+                }
+                Some((SCAN_OFFLOAD_COMPLETE, _, _, p)) => {
+                    let status = p.get(2).copied().unwrap_or(0);
+                    log.push(format!("scan complete in {} ms (status {}): {} frames, {} networks", crate::time::uptime_ms() - t0, status, frames, found.len()));
+                    break;
+                }
+                Some((c, g, _, p)) => {
+                    if log.len() < 80 {
+                        log.push(format!("notification {:#x} (group {}, {} bytes)", c, g, p.len()));
+                    }
+                }
+                None => {}
+            }
+        }
+        found.sort_by(|a, b| b.signal.cmp(&a.signal));
+        for b in &found {
+            let sec = match b.security {
+                aios_wlan::frames::Security::Open => "open",
+                aios_wlan::frames::Security::Wpa2Psk => "WPA2",
+                aios_wlan::frames::Security::Wpa3Sae => "WPA3 only",
+                aios_wlan::frames::Security::Other => "other security",
+            };
+            let name = if b.ssid.is_empty() || b.ssid.bytes().all(|x| x == 0) { "(hidden)".into() } else { b.ssid.clone() };
+            log.push(format!("  {:>4} dBm  ch {:>3}  {:<9}  {}", b.signal, b.channel, sec, name));
+        }
+        self.networks = found;
+        Ok(())
     }
 
     /// The NVM: all sections, the version and the MAC address.
@@ -1032,4 +1165,14 @@ pub fn start() -> Vec<String> {
         crate::info!("wifi: {}", l);
     }
     log
+}
+
+/// `wifi scan`: the whole bring-up, then only the networks found.
+pub fn scan() -> Vec<String> {
+    let log = start();
+    let mut out: Vec<String> = log.iter().filter(|l| l.starts_with("scan complete") || l.starts_with("  ") || l.starts_with("stopped:")).cloned().collect();
+    if out.is_empty() {
+        out = log;
+    }
+    out
 }

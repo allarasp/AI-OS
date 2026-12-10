@@ -24,7 +24,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("model", "the self-model JSON the AI reasons over"),
     ("ai", "Juku's status  |  ai <question>"),
     ("net", "network status"),
-    ("wifi", "the Wi-Fi card (driver in progress)"),
+    ("wifi", "the Wi-Fi card; wifi scan lists networks, wifi start shows the bring-up"),
     ("usb", "USB controllers and devices"),
     ("cpus", "per-core status (SMP)"),
     ("fetch", "fetch <host> [path]: HTTPS GET with verified TLS"),
@@ -191,7 +191,8 @@ pub fn run(line: &str) -> Outcome {
         "mem" | "memory" => Outcome::Entries(vec![mem()]),
         "pci" | "devices" => Outcome::Entries(vec![pci()]),
         "acpi" => Outcome::Entries(vec![acpi()]),
-        "wifi" | "wlan" if rest == "start" => Outcome::Entries(vec![e(Kind::System, "Wi-Fi: firmware boot test", crate::drivers::iwl::start())]),
+        "wifi" | "wlan" if rest == "scan" => Outcome::Entries(vec![e(Kind::System, "Wi-Fi networks", crate::drivers::iwl::scan())]),
+        "wifi" | "wlan" if rest == "start" => Outcome::Entries(vec![e(Kind::System, "Wi-Fi bring-up", crate::drivers::iwl::start())]),
         "wifi" | "wlan" => Outcome::Entries(vec![e(Kind::System, "Wi-Fi", crate::drivers::iwl::describe())]),
         "net" | "network" if rest == "phy" => Outcome::Entries(vec![e(Kind::System, "network PHY", crate::net::phy_report())]),
         "net" | "network" => Outcome::Entries(vec![e(Kind::System, "network", {
