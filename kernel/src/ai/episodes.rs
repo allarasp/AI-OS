@@ -8,7 +8,7 @@
 //!
 //! Records are made on the AI cores and written to
 //! `/aios/memory/episodes.tsv` by the UI core (`flush`). Lines:
-//!   E id when tier juhan model tools memory tok_in tok_out ms mJ outcome question
+//!   E id when tier juhan model tools memory tok_in tok_out ms mJ outcome question answer
 //!   R id good|bad          (a later rating of episode id)
 
 use crate::sys::sync::IrqLock;
@@ -47,6 +47,8 @@ pub struct Episode {
     /// "answered", "no answer", "stopped", "error", then "good" or "bad"
     pub outcome: String,
     pub question: String,
+    /// the answer shown (shortened), for recall and the answer cache
+    pub answer: String,
 }
 
 fn clean(s: &str, n: usize) -> String {
@@ -56,7 +58,7 @@ fn clean(s: &str, n: usize) -> String {
 impl Episode {
     fn line(&self) -> String {
         format!(
-            "E\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "E\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             self.id,
             self.when,
             self.tier,
@@ -69,7 +71,8 @@ impl Episode {
             self.ms,
             self.mj.map(|m| m.to_string()).unwrap_or_else(|| "-".into()),
             self.outcome,
-            clean(&self.question, 300)
+            clean(&self.question, 300),
+            self.answer.replace('\t', " ").replace('\r', "").replace('\n', " / ").chars().take(1500).collect::<String>()
         )
     }
 
@@ -92,6 +95,7 @@ impl Episode {
             mj: f[11].parse().ok(),
             outcome: f[12].into(),
             question: f[13].into(),
+            answer: f.get(14).map(|a| a.replace(" / ", "\n")).unwrap_or_default(),
         })
     }
 
@@ -111,10 +115,13 @@ pub struct Done<'a> {
     pub tok_out: usize,
     pub outcome: &'a str,
     pub question: &'a str,
+    pub answer: &'a str,
 }
 
 static PENDING: IrqLock<Vec<String>> = IrqLock::new(Vec::new());
 static LAST: IrqLock<Option<String>> = IrqLock::new(None);
+/// When the latest answer came from the cache: the episode it came from.
+static LAST_ORIGIN: IrqLock<Option<String>> = IrqLock::new(None);
 static STATS: IrqLock<Option<Stats>> = IrqLock::new(None);
 
 /// Record a finished request (any core). Returns the episode id.
@@ -140,10 +147,12 @@ pub fn record(m: Meter, d: Done) -> String {
         mj,
         outcome: d.outcome.into(),
         question: d.question.into(),
+        answer: d.answer.into(),
     };
     crate::info!("episode {}: {} {} ms {} {}", id, e.tier, ms, mj.map(|m| format!("{} mJ", m)).unwrap_or_else(|| "energy n/a".into()), e.outcome);
     PENDING.lock().push(e.line());
     *LAST.lock() = Some(id.clone());
+    *LAST_ORIGIN.lock() = e.tools.iter().find_map(|t| t.strip_prefix("cache:").map(String::from));
     id
 }
 
@@ -151,6 +160,11 @@ pub fn record(m: Meter, d: Done) -> String {
 pub fn rate_last(good: bool) {
     if let Some(id) = LAST.lock().clone() {
         PENDING.lock().push(format!("R\t{}\t{}", id, if good { "good" } else { "bad" }));
+    }
+    // a bad answer from the cache: the answer it reused is bad too, so it
+    // is not served again
+    if let Some(origin) = LAST_ORIGIN.lock().clone().filter(|_| !good) {
+        PENDING.lock().push(format!("R\t{}\tbad", origin));
     }
 }
 
@@ -195,7 +209,7 @@ impl Stats {
                 t.measured += 1;
             }
             self.recent.push(e);
-            if self.recent.len() > 200 {
+            if self.recent.len() > 1000 {
                 self.recent.remove(0);
             }
         } else if let Some(r) = l.strip_prefix("R\t") {
@@ -351,4 +365,40 @@ pub fn describe() -> Vec<String> {
         v.push(format!("  {} {} [{}] {} {}: {}", e.when, e.tier, e.juhan, secs(e.ms), e.outcome, e.question.chars().take(60).collect::<String>()));
     }
     v
+}
+
+/// An earlier answer to the same question that may be reused: (episode id,
+/// when, answer). Only for questions whose answer does not depend on time
+/// or on this machine, answered by the model (with at most an encyclopedia
+/// lookup), never rated bad; a rated-good answer is preferred.
+pub fn cached(question: &str) -> Option<(String, String, String)> {
+    if !aios_engine::memory::cacheable(question) {
+        return None;
+    }
+    if STATS.lock().is_none() {
+        let st = load();
+        let mut g = STATS.lock();
+        if g.is_none() {
+            *g = Some(st);
+        }
+    }
+    let q = aios_engine::memory::normalize_question(question);
+    let mut st = STATS.lock().clone().unwrap_or_default();
+    for l in PENDING.lock().iter() {
+        st.apply(l);
+    }
+    let fits = |e: &&Episode| {
+        e.tier.starts_with("model")
+            && e.ok()
+            && !e.answer.trim().is_empty()
+            && e.tools.iter().all(|t| t == "encyclopedia")
+            && aios_engine::memory::normalize_question(&e.question) == q
+    };
+    // the latest verdict on this question counts: a later bad rating of any
+    // answer to it stops reuse of all of them
+    if st.recent.iter().rev().find(|e| aios_engine::memory::normalize_question(&e.question) == q && e.tier != "cache").map(|e| e.outcome == "bad").unwrap_or(false) {
+        return None;
+    }
+    let best = st.recent.iter().rev().filter(fits).find(|e| e.outcome == "good").or_else(|| st.recent.iter().rev().find(fits))?;
+    Some((best.id.clone(), best.when.clone(), best.answer.clone()))
 }

@@ -387,3 +387,18 @@ fn par_for_covers_everything_when_a_helper_leaves() {
     });
     assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1));
 }
+
+#[test]
+fn answer_cache_rules() {
+    use aios_engine::memory::{cacheable, normalize_question, time_dependent};
+    assert_eq!(normalize_question("  What is RUST?! "), "what is rust");
+    assert_eq!(normalize_question("Mis on Tartu?"), normalize_question("mis on tartu"));
+    assert!(cacheable("What is the capital of Estonia?"));
+    assert!(cacheable("Mis on fotosüntees?"));
+    assert!(!cacheable("hello"));
+    assert!(time_dependent("What is the weather in Tartu?"));
+    assert!(time_dependent("Mis kell on?"));
+    assert!(time_dependent("How hot is my CPU now"));
+    assert!(time_dependent("Kes võitis 2026 valimised?"));
+    assert!(!time_dependent("How does a transistor work?"));
+}

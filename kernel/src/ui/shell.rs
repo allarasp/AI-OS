@@ -24,6 +24,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("model", "the self-model JSON the AI reasons over"),
     ("ai", "Juku's status  |  ai <question>"),
     ("net", "network status"),
+    ("wifi", "the Wi-Fi card (driver in progress)"),
     ("usb", "USB controllers and devices"),
     ("cpus", "per-core status (SMP)"),
     ("fetch", "fetch <host> [path]: HTTPS GET with verified TLS"),
@@ -190,6 +191,7 @@ pub fn run(line: &str) -> Outcome {
         "mem" | "memory" => Outcome::Entries(vec![mem()]),
         "pci" | "devices" => Outcome::Entries(vec![pci()]),
         "acpi" => Outcome::Entries(vec![acpi()]),
+        "wifi" | "wlan" => Outcome::Entries(vec![e(Kind::System, "Wi-Fi", crate::drivers::iwl::describe())]),
         "net" | "network" if rest == "phy" => Outcome::Entries(vec![e(Kind::System, "network PHY", crate::net::phy_report())]),
         "net" | "network" => Outcome::Entries(vec![e(Kind::System, "network", {
             let mut v = crate::net::describe();

@@ -227,6 +227,16 @@ pub fn class_name(c: u8, s: u8, p: u8) -> &'static str {
 /// + 200-series PCH) and in the QEMU test machine.
 pub fn device_name(v: u16, d: u16) -> Option<&'static str> {
     Some(match (v, d) {
+        (0x8086, 0x1912) => "Intel HD Graphics 530",
+        (0x8086, 0x191f) => "Intel Skylake host bridge",
+        (0x8086, 0xa12f) => "Intel 100-series xHCI USB 3.0",
+        (0x8086, 0xa102) => "Intel 100-series SATA AHCI",
+        (0x8086, 0xa170) => "Intel 100-series HD Audio",
+        (0x8086, 0xa13a) => "Intel 100-series ME interface",
+        (0x8086, 0xa121) => "Intel 100-series PMC",
+        (0x8086, 0xa123) => "Intel 100-series SMBus",
+        (0x8086, 0xa146) => "Intel Q170 LPC",
+        (0x8086, 0x24fb) => "Intel Dual Band Wireless-AC 3168",
         (0x8086, 0x5912) => "Intel HD Graphics 630",
         (0x8086, 0x591f) => "Intel Kaby Lake host bridge",
         (0x8086, 0x5904) | (0x8086, 0x5910) | (0x8086, 0x590c) => "Intel Kaby Lake host bridge",

@@ -354,3 +354,18 @@ made on the AI cores and written by the UI core; the file keeps its newest
 share answered without the model, time and energy per request by path, and
 Wh per successful request. These numbers decide the later phases.
 
+### Answer cache (phase B, first part, 2026-12-10)
+
+Episodes keep the answer (shortened to 1,500 characters). When a question
+is asked again (same words after lowercasing and dropping punctuation),
+Juku answers with the earlier answer at once, marked "from memory", and
+records a `cache` episode. Only standalone questions of three or more
+words qualify, and never ones whose answer depends on time or on this
+machine (words such as now, today, weather, price, my, CPU, täna, praegu,
+ilm, kell: `aios_engine::memory::time_dependent`). Only answers made by the
+model (with at most an encyclopedia lookup) that were not rated bad are
+reused, a rated-good one first; `llm bad` on a cached answer also marks the
+answer it reused, so it is not served again. `set ai_cache=off` turns it
+off. A model whose context cannot hold Juku's instructions now chats with a
+one-line version instead of failing.
+

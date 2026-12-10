@@ -84,6 +84,22 @@ if vm.wait_for(": reflex ", 120) != "ok":
 vm.type("please say hello in one word\n")
 if vm.wait_for(": model", 300) != "ok":
     fails.append("model episode")
+# the same question again: answered from the earlier answer, no model
+time.sleep(1)
+vm.type("Please say hello, in one word!\n")
+if vm.wait_for(": cache ", 120) != "ok":
+    fails.append("answer cache")
+# rated bad: the cached answer is not served again
+time.sleep(0.5)
+vm.type("llm bad\n")
+time.sleep(1)
+vm.type("please say hello in one word\n")
+for _ in range(240):
+    if len(re.findall(r"episode \d+: model", vm.log())) >= 2:
+        break
+    time.sleep(0.5)
+else:
+    fails.append("model after a bad cached answer")
 time.sleep(0.5)
 vm.type("llm good\n")
 time.sleep(0.5)
@@ -150,7 +166,7 @@ if not reg.startswith("1\t"):
     fails.append("registry on disk")
 mem = subprocess.run(["mtype", "-i", models, "::/aios/memory/facts.tsv"], capture_output=True, text=True).stdout
 eps = subprocess.run(["mtype", "-i", models, "::/aios/memory/episodes.tsv"], capture_output=True, text=True).stdout
-if "\treflex\t" not in eps or "\tmodel" not in eps or not re.search(r"^R\t\d+\tgood$", eps, re.M):
+if "\treflex\t" not in eps or "\tmodel" not in eps or "\tcache\t" not in eps or not re.search(r"^R\t\d+\tgood$", eps, re.M) or len(re.findall(r"^R\t\d+\tbad$", eps, re.M)) < 2:
     fails.append("episodes on disk")
 if "Kiri" not in mem:
     fails.append("memory on disk")

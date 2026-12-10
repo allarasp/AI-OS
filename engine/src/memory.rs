@@ -237,3 +237,43 @@ pub fn source_facts(title: &str, text: &str, max: usize) -> Vec<String> {
     }
     out
 }
+
+// ------------------------------------------------------------ answer cache
+
+/// A question reduced to its words (lowercase, punctuation dropped), for
+/// recognising the same question asked again.
+pub fn normalize_question(s: &str) -> String {
+    let mut out = String::new();
+    for w in s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.extend(w.chars().flat_map(|c| c.to_lowercase()));
+    }
+    out
+}
+
+/// Words whose answer changes with time or with the machine's state: such
+/// a question is never answered from an earlier answer.
+const TIME_WORDS: &[&str] = &[
+    // English
+    "now", "today", "tonight", "tomorrow", "yesterday", "current", "currently", "latest", "recent", "recently", "news",
+    "weather", "forecast", "price", "prices", "cost", "time", "date", "week", "month", "year", "score", "status", "running",
+    "temperature", "load", "free", "memory", "cpu", "disk", "network", "battery", "my", "me", "mine", "this", "here",
+    // Estonian
+    "nüüd", "täna", "praegu", "homme", "eile", "hetkel", "viimased", "viimane", "uudised", "ilm", "ilma", "ilmateade",
+    "hind", "hinnad", "hinda", "kell", "kuupäev", "nädal", "nädalal", "kuu", "aasta", "olek", "temperatuur", "mälu",
+    "protsessor", "ketas", "võrk", "minu", "mu", "mind", "see", "siin",
+];
+
+pub fn time_dependent(question: &str) -> bool {
+    let q = normalize_question(question);
+    q.split(' ').any(|w| TIME_WORDS.contains(&w) || w.chars().any(|c| c.is_ascii_digit()) && w.len() == 4)
+}
+
+/// May an answer to `question` be reused later? Only standalone questions
+/// of a few words whose answer does not depend on time or on this machine.
+pub fn cacheable(question: &str) -> bool {
+    let q = normalize_question(question);
+    q.split(' ').count() >= 3 && q.chars().count() <= 200 && !time_dependent(question)
+}

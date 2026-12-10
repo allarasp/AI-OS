@@ -835,9 +835,25 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
     if crate::sys::config::get("ai_reflex").map(|v| v != "off").unwrap_or(true) {
         if let Some(rx) = aios_engine::reflex::reflex(&question) {
             if reflex(l, &title, &question, rx, think, &stop) {
-                super::episodes::record(meter, super::episodes::Done { tier: "reflex", juhan: "general", model: &model_name, tools: &[], memory: false, tok_in: 0, tok_out: 0, outcome: "answered", question: &question });
+                super::episodes::record(meter, super::episodes::Done { tier: "reflex", juhan: "general", model: &model_name, tools: &[], memory: false, tok_in: 0, tok_out: 0, outcome: "answered", question: &question, answer: &LAST_QA.lock().as_ref().map(|x| x.1.clone()).unwrap_or_default() });
                 return;
             }
+        }
+    }
+    // the same question answered before, and its answer cannot have changed
+    if crate::sys::config::get("ai_cache").map(|v| v != "off").unwrap_or(true) {
+        if let Some((origin, when, answer)) = super::episodes::cached(&question) {
+            let now = super::agent::now_text().unwrap_or_else(|| "unknown".into());
+            super::agent::log_chat(format!("{}\tuser\t{}", now, question.replace('\n', " ")));
+            super::agent::log_chat(format!("{}\tassistant\t{}\t[from memory]", now, answer.replace('\n', " ")));
+            HISTORY.lock().push(Msg::new("assistant", &answer));
+            *LAST_QA.lock() = Some((question.clone(), answer.clone()));
+            let tools = vec![format!("cache:{}", origin)];
+            super::episodes::record(meter, super::episodes::Done { tier: "cache", juhan: "general", model: &model_name, tools: &tools, memory: false, tok_in: 0, tok_out: 0, outcome: "answered", question: &question, answer: &answer });
+            super::set_live(None);
+            post(Entry::new(Kind::Ai, &title, lines_of(&answer, Some(format!("from memory: answered on {}  ·  'llm bad' if it is wrong", when)))));
+            set(|s| s.state = "ready".into());
+            return;
         }
     }
     super::set_live(Some(Entry::new(Kind::Ai, &title, vec!["thinking...".into()])));
@@ -904,7 +920,12 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
         }
     }
     super::agent::log_chat(format!("{}\tuser\t{}", now, question.replace('\n', " ")));
-    let system = chat_system(&l.m.cfg.name);
+    let mut system = chat_system(&l.m.cfg.name);
+    // a model whose context cannot hold the instructions gets a short version
+    // (warm() said so when it loaded)
+    if l.prefix.is_none() && l.m.tok.encode(&system, true).len() + 512 > l.s.ctx {
+        system = String::from("You are Juku, the built-in AI of AI-OS. Answer briefly.");
+    }
     let ad = l.adapter.as_ref().map(|a| &a.1 as &dyn aios_engine::qwen3::Adapter);
     let params = if think {
         Params::thinking()
@@ -950,7 +971,7 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
             super::set_live(None);
             reset();
             post(Entry::new(Kind::Warn, &title, vec![format!("that message does not fit the {}-token context", l.s.ctx)]));
-            super::episodes::record(meter, super::episodes::Done { tier: "model", juhan: "general", model: &model_name, tools: &tools_used, memory: used_memory, tok_in: new_prompt, tok_out: n, outcome: "error", question: &question });
+            super::episodes::record(meter, super::episodes::Done { tier: "model", juhan: "general", model: &model_name, tools: &tools_used, memory: used_memory, tok_in: new_prompt, tok_out: n, outcome: "error", question: &question, answer: "" });
             return;
         };
         let common = l.s.tokens.iter().zip(ids.iter()).take_while(|(a, b)| a == b).count().min(ids.len().saturating_sub(1));
@@ -961,7 +982,7 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
             Err(e) => {
                 super::set_live(None);
                 post(Entry::new(Kind::Error, &title, vec![e]));
-                super::episodes::record(meter, super::episodes::Done { tier: "model", juhan: "general", model: &model_name, tools: &tools_used, memory: used_memory, tok_in: new_prompt, tok_out: n, outcome: "error", question: &question });
+                super::episodes::record(meter, super::episodes::Done { tier: "model", juhan: "general", model: &model_name, tools: &tools_used, memory: used_memory, tok_in: new_prompt, tok_out: n, outcome: "error", question: &question, answer: "" });
                 return;
             }
         };
@@ -1132,7 +1153,7 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
         tools.dedup();
         let outcome = if !stopped.is_empty() { "stopped" } else if answer.is_empty() { "no answer" } else { "answered" };
         let tier = if tools.is_empty() { "model" } else { "model+tools" };
-        super::episodes::record(meter, super::episodes::Done { tier, juhan: "general", model: &model_name, tools: &tools, memory: used_memory, tok_in: new_prompt, tok_out: n, outcome, question: &question });
+        super::episodes::record(meter, super::episodes::Done { tier, juhan: "general", model: &model_name, tools: &tools, memory: used_memory, tok_in: new_prompt, tok_out: n, outcome, question: &question, answer: &answer });
     }
     *LAST_QA.lock() = Some((question, answer.clone()));
     let mut footer = format!(

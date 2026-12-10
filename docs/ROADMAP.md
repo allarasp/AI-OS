@@ -35,7 +35,7 @@ EliteDesk where the hardware matters.
    2026-12-10 (episodes, `llm episodes`, Learning Center); real watts need
    the EliteDesk.
 2. Memory first: facts answered from retrieval, an answer cache, searchable
-   past conversations (phase B).
+   past conversations (phase B; the answer cache is done, 2026-12-10).
 3. Juhans: about 10 specialist profiles with test sets, native routing and
    prompt caches (phase C).
 4. Prompt-lookup, then speculative decoding (phase D).

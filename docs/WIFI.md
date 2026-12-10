@@ -13,7 +13,8 @@ same one as the 3165, 7265 and 8260, so the driver can cover those later.
 | WPA2-Personal supplicant: PSK, PTK, EAPOL-Key MIC, 4-way and group key handshakes, AES key unwrap, downgrade check | `wlan/` (no_std crate, host-tested) | done 2026-12-09 |
 | 802.11 frames: scan results (beacon/probe response, RSN), authentication, association, deauthentication, Ethernet <-> 802.11 data | `wlan/src/frames.rs` | done 2026-12-09 |
 | Firmware file: TLV container (init, runtime, WoWLAN images, capability and API flags) | kernel | format checked on `iwlwifi-3168-29.ucode` (core 26, 1 MB, ends exactly at the file end) |
-| PCIe transport: NIC init, command queue and TX rings (TFDs), RX ring, interrupts, firmware upload with the service DMA channel, ALIVE | kernel `drivers/iwl/` | needs the card |
+| Step 1: find the card, register access, hardware revision, power-up (APM), RF-kill state; `wifi` command | kernel `drivers/iwl.rs` | written 2026-12-10, to be run on the EliteDesk |
+| PCIe transport: NIC init, command queue and TX rings (TFDs), RX ring, interrupts, firmware upload with the service DMA channel, ALIVE | kernel `drivers/iwl.rs` | needs the card |
 | Firmware commands: NVM (MAC address, channels, HT), PHY configuration and calibration, MAC/PHY contexts, binding, scan (UMAC), station and key installation, TX | kernel | needs the card |
 | Link: data frames through smoltcp as a second interface (Ethernet first when it has a link), DHCP | kernel `net/` | needs the card |
 | Settings: network list, password, auto-connect; the PSK (not the passphrase) stored like the Claude key | `ui/apps/settings.rs` | after the link |

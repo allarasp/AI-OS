@@ -421,6 +421,7 @@ extern "sysv64" fn kernel_main() -> ! {
     drivers::xhci::init();
     drivers::ahci::init();
     drivers::hda::init();
+    drivers::iwl::init();
     let usb_kbds = drivers::xhci::keyboards();
     if usb_kbds > 0 {
         hw::machine_mut().keyboard = if kbd == "none" { "USB keyboard (xHCI, native driver)" } else { "USB keyboard (xHCI) + PS/2" };
