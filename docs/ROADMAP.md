@@ -44,7 +44,7 @@ EliteDesk where the hardware matters.
 **When the EliteDesk is reachable:**
 1. Deploy and persist the waiting builds; the open hardware checks (idle UI
    help, drag and drop with a real mouse, the logo at 1600x900).
-2. The Wi-Fi driver, step by step ([WIFI.md](WIFI.md)): card found, firmware alive, host commands and NVM read (steps 1-3, 2026-12-10); next calibration, runtime firmware, scan, connect.
+2. The Wi-Fi driver, step by step ([WIFI.md](WIFI.md)): card found, firmware alive, host commands, NVM read, calibration and runtime firmware (steps 1-4, 2026-12-10); next scan, then connect.
 3. Real watt-hour numbers for phases A-D.
 
 **Next:**

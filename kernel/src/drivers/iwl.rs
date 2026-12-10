@@ -93,8 +93,17 @@ const SCD_CHAINEXT_EN: u32 = SCD_BASE + 0x244;
 const CMD_QUEUE: u32 = 0;
 const CMD_FIFO: u32 = 7;
 const CMD_SLOTS: usize = 32;
-const CMD_BUF: usize = 1024;
+const CMD_BUF: usize = 4096;
 const NVM_ACCESS_CMD: u8 = 0x88;
+const INIT_COMPLETE_NOTIF: u8 = 0x04;
+const PHY_CONFIGURATION_CMD: u8 = 0x6a;
+const CALIB_RES_NOTIF_PHY_DB: u8 = 0x6b;
+const PHY_DB_CMD: u8 = 0x6c;
+const TX_ANT_CONFIGURATION_CMD: u8 = 0x98;
+const BT_CONFIG: u8 = 0x9b;
+/// firmware image TLV types and their ucode_type in DEF_CALIB
+const IMG_REGULAR: (u32, u32) = (19, 0);
+const IMG_INIT: (u32, u32) = (20, 1);
 const LMPM_CHICK: u32 = 0xa0_1ff8;
 const FW_EXT_START: u32 = 0x4_0000;
 const FW_EXT_END: u32 = 0x5_7fff;
@@ -374,6 +383,23 @@ fn image_sections(fw: &[u8], tlv: u32) -> Result<Vec<(u32, &[u8])>, String> {
     Ok(v)
 }
 
+/// The default calibration triggers (TLV 22) of one image: (flow, event).
+fn def_calib(fw: &[u8], ucode_type: u32) -> (u32, u32) {
+    let mut off = 88;
+    while off + 8 <= fw.len() {
+        let t = u32::from_le_bytes(fw[off..off + 4].try_into().unwrap());
+        let l = u32::from_le_bytes(fw[off + 4..off + 8].try_into().unwrap()) as usize;
+        if t == 22 && l == 12 && off + 20 <= fw.len() {
+            let w = |i: usize| u32::from_le_bytes(fw[off + 8 + i..off + 12 + i].try_into().unwrap());
+            if w(0) == ucode_type {
+                return (w(4), w(8));
+            }
+        }
+        off += 8 + ((l + 3) & !3);
+    }
+    (0, 0)
+}
+
 /// The PHY_SKU value of the firmware file (TLV 23): radio type, step, dash.
 fn phy_sku(fw: &[u8]) -> Option<u32> {
     let mut off = 88;
@@ -612,7 +638,7 @@ impl Card {
         let buf = cmd_bufs + (slot * CMD_BUF) as u64;
         let seq = ((CMD_QUEUE as u16 & 0x1f) << 8) | idx as u16;
         let len = 4 + payload.len();
-        if len > CMD_BUF {
+        if len >= CMD_BUF {
             return Err("command too long".into());
         }
         unsafe {
@@ -754,47 +780,158 @@ impl Card {
         Ok(out)
     }
 
-    /// Step 3, with the INIT firmware alive: commands, the NVM, the MAC address.
-    fn talk(&mut self, log: &mut Vec<String>) -> Result<(), String> {
+    /// After ALIVE (MAC access held): the scheduler, then fresh ring state
+    /// with the ALIVE buffer (descriptor 0) given back.
+    fn rings_after_alive(&mut self, log: &mut Vec<String>) -> Result<Rings, String> {
+        let scd = self.tx_start()?;
+        log.push(format!("scheduler at SRAM {:#x}, command queue {} on FIFO {}", scd, CMD_QUEUE, CMD_FIFO));
+        let mut rings = Rings { rx_write: RX_BUFS as u32, ..Default::default() };
+        let rbd = self.dma.as_ref().map(|d| d.rbd).unwrap_or(0);
+        self.recycle(&mut rings, rbd);
+        Ok(rings)
+    }
+
+    fn bt_config(&mut self, rings: &mut Rings, log: &mut Vec<String>) -> Result<(), String> {
+        // mode "NW", modules: MPLUT (the firmware has it), SYNC2SCO, high band
+        let modules: u32 = (1 << 0) | (1 << 2) | (1 << 4);
+        let mut c = Vec::new();
+        c.extend_from_slice(&1u32.to_le_bytes());
+        c.extend_from_slice(&modules.to_le_bytes());
+        self.command(rings, BT_CONFIG, &c, log)?;
+        Ok(())
+    }
+
+    fn tx_ant(&mut self, rings: &mut Rings, phy: u32, log: &mut Vec<String>) -> Result<(), String> {
+        let valid = (phy >> 16) & 0xf;
+        self.command(rings, TX_ANT_CONFIGURATION_CMD, &valid.to_le_bytes(), log)?;
+        Ok(())
+    }
+
+    fn phy_cfg(&mut self, rings: &mut Rings, phy: u32, calib: (u32, u32), log: &mut Vec<String>) -> Result<(), String> {
+        let mut c = Vec::new();
+        c.extend_from_slice(&phy.to_le_bytes());
+        c.extend_from_slice(&calib.0.to_le_bytes()); // flow trigger
+        c.extend_from_slice(&calib.1.to_le_bytes()); // event trigger
+        self.command(rings, PHY_CONFIGURATION_CMD, &c, log)?;
+        Ok(())
+    }
+
+    /// The INIT image (alive): Bluetooth coexistence, NVM, antennas, PHY
+    /// configuration, then the calibration results until INIT_COMPLETE.
+    fn init_phase(&mut self, fw: &[u8], log: &mut Vec<String>) -> Result<Vec<(u16, Vec<u8>)>, String> {
         if !self.grab() {
             return Err("no access to the card after ALIVE".into());
         }
         let r = (|| {
-            let scd = self.tx_start()?;
-            log.push(format!("scheduler at SRAM {:#x}, command queue {} on FIFO {}", scd, CMD_QUEUE, CMD_FIFO));
-            // the ALIVE buffer (descriptor 0) was already read: give it back
-            let mut rings = Rings { rx_write: RX_BUFS as u32, ..Default::default() };
-            let rbd = self.dma.as_ref().map(|d| d.rbd).unwrap_or(0);
-            self.recycle(&mut rings, rbd);
+            let mut rings = self.rings_after_alive(log)?;
+            let phy = phy_sku(fw).unwrap_or(0);
+            self.bt_config(&mut rings, log)?;
+            self.read_nvm(&mut rings, log)?;
+            if self.r(CSR_GP_CNTRL) & GP_HW_RF_KILL_SW == 0 {
+                return Err("the radio is switched off (RF kill): no calibration".into());
+            }
+            self.tx_ant(&mut rings, phy, log)?;
+            let calib = def_calib(fw, IMG_INIT.1);
+            self.phy_cfg(&mut rings, phy, calib, log)?;
+            log.push(format!("calibration started (PHY config {:#x}, triggers {:#x}/{:#x})", phy, calib.0, calib.1));
             let t0 = crate::time::uptime_ms();
-            let mut sizes = Vec::new();
-            let mut hw = Vec::new();
-            let mut sw = Vec::new();
-            for sec in 0..13u16 {
-                let d = self.nvm_section(&mut rings, sec, log)?;
-                if !d.is_empty() {
-                    sizes.push(format!("{}:{}", sec, d.len()));
+            let mut db: Vec<(u16, Vec<u8>)> = Vec::new();
+            loop {
+                if crate::time::uptime_ms() - t0 > 4000 {
+                    return Err(format!("no INIT_COMPLETE within 4 s ({} calibration results)", db.len()));
                 }
-                match sec {
-                    0 => hw = d,
-                    1 => sw = d,
-                    _ => {}
+                if self.r(CSR_INT) & (1 << 25) != 0 {
+                    return Err("the firmware reported an error during calibration".into());
+                }
+                match self.next_rx(&mut rings, 100) {
+                    Some((CALIB_RES_NOTIF_PHY_DB, _, _, p)) if p.len() >= 4 => {
+                        let ty = u16::from_le_bytes([p[0], p[1]]);
+                        let n = u16::from_le_bytes([p[2], p[3]]) as usize;
+                        db.push((ty, p[4..(4 + n).min(p.len())].to_vec()));
+                    }
+                    Some((INIT_COMPLETE_NOTIF, _, _, _)) => break,
+                    Some((c, g, _, p)) => log.push(format!("notification {:#x} (group {}, {} bytes)", c, g, p.len())),
+                    None => {}
                 }
             }
-            log.push(format!("NVM read in {} ms, sections (number:bytes) {}", crate::time::uptime_ms() - t0, sizes.join(" ")));
-            if sw.len() >= 2 {
-                log.push(format!("NVM version {:#x} (Intel's driver needs at least {:#x} for the 3168)", u16::from_le_bytes([sw[0], sw[1]]), 0xd01));
+            let mut kinds = [0usize; 6];
+            for (t, _) in &db {
+                kinds[(*t as usize).min(5)] += 1;
             }
-            if hw.len() >= 0x2a + 6 {
-                let a = &hw[0x2a..0x30];
-                let mac = [a[1], a[0], a[3], a[2], a[5], a[4]];
-                self.mac = Some(mac);
-                log.push(format!("MAC address {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]));
+            log.push(format!("calibration complete in {} ms: {} results (config {}, non-channel {}, PAPD groups {}, TX power groups {})", crate::time::uptime_ms() - t0, db.len(), kinds[1], kinds[2], kinds[4], kinds[5]));
+            Ok(db)
+        })();
+        self.release();
+        r
+    }
+
+    /// The runtime image (alive): antennas, the calibration results (in
+    /// Intel's order: config, non-channel, PAPD groups, TX power groups), the
+    /// PHY configuration, Bluetooth coexistence.
+    fn rt_phase(&mut self, fw: &[u8], db: &[(u16, Vec<u8>)], log: &mut Vec<String>) -> Result<(), String> {
+        if !self.grab() {
+            return Err("no access to the card after ALIVE".into());
+        }
+        let r = (|| {
+            let mut rings = self.rings_after_alive(log)?;
+            let phy = phy_sku(fw).unwrap_or(0);
+            self.tx_ant(&mut rings, phy, log)?;
+            let mut sent = 0;
+            for ty in [1u16, 2, 4, 5] {
+                let mut group: Vec<&(u16, Vec<u8>)> = db.iter().filter(|(t, _)| *t == ty).collect();
+                // channel groups by their id (the first 16-bit word)
+                group.sort_by_key(|(_, d)| if d.len() >= 2 { u16::from_le_bytes([d[0], d[1]]) } else { 0 });
+                if (ty == 1 || ty == 2) && group.is_empty() {
+                    return Err(format!("calibration result type {} is missing", ty));
+                }
+                for (_, d) in group {
+                    let mut c = Vec::with_capacity(4 + d.len());
+                    c.extend_from_slice(&ty.to_le_bytes());
+                    c.extend_from_slice(&(d.len() as u16).to_le_bytes());
+                    c.extend_from_slice(d);
+                    self.command(&mut rings, PHY_DB_CMD, &c, log)?;
+                    sent += 1;
+                }
             }
+            log.push(format!("{} calibration results handed to the runtime firmware", sent));
+            let calib = def_calib(fw, IMG_REGULAR.1);
+            self.phy_cfg(&mut rings, phy, calib, log)?;
+            self.bt_config(&mut rings, log)?;
+            log.push("runtime firmware configured: antennas, PHY, Bluetooth coexistence".into());
             Ok(())
         })();
         self.release();
         r
+    }
+
+    /// The NVM: all sections, the version and the MAC address.
+    fn read_nvm(&mut self, rings: &mut Rings, log: &mut Vec<String>) -> Result<(), String> {
+        let t0 = crate::time::uptime_ms();
+        let mut sizes = Vec::new();
+        let mut hw = Vec::new();
+        let mut sw = Vec::new();
+        for sec in 0..13u16 {
+            let d = self.nvm_section(rings, sec, log)?;
+            if !d.is_empty() {
+                sizes.push(format!("{}:{}", sec, d.len()));
+            }
+            match sec {
+                0 => hw = d,
+                1 => sw = d,
+                _ => {}
+            }
+        }
+        log.push(format!("NVM read in {} ms, sections (number:bytes) {}", crate::time::uptime_ms() - t0, sizes.join(" ")));
+        if sw.len() >= 2 {
+            log.push(format!("NVM version {:#x} (Intel's driver needs at least {:#x} for the 3168)", u16::from_le_bytes([sw[0], sw[1]]), 0xd01));
+        }
+        if hw.len() >= 0x2a + 6 {
+            let a = &hw[0x2a..0x30];
+            let mac = [a[1], a[0], a[3], a[2], a[5], a[4]];
+            self.mac = Some(mac);
+            log.push(format!("MAC address {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]));
+        }
+        Ok(())
     }
 
     fn stop(&self) {
@@ -808,13 +945,10 @@ impl Card {
     }
 
     /// Step 2: boot the INIT firmware and read its ALIVE notification.
-    fn boot_init(&mut self, log: &mut Vec<String>) -> Result<(), String> {
-        if self.fw_file.is_empty() {
-            return Err("no firmware file is known for this card yet".into());
-        }
-        let fw = read_firmware(self.fw_file)?;
-        let secs = image_sections(&fw, 20)?;
-        log.push(format!("{}: {} KB, INIT image of {} sections", self.fw_file, fw.len() / 1024, secs.len()));
+    fn boot_image(&mut self, fw: &[u8], img: (u32, u32), log: &mut Vec<String>) -> Result<(), String> {
+        let fw = fw;
+        let secs = image_sections(fw, img.0)?;
+        log.push(format!("{} image: {} sections", if img == IMG_INIT { "INIT" } else { "runtime" }, secs.len()));
         // take the card from the firmware/management engine
         self.set(CSR_HW_IF_CONFIG, HW_IF_PCI_OWN_SET);
         if self.poll(CSR_HW_IF_CONFIG, HW_IF_PCI_OWN_SET, HW_IF_PCI_OWN_SET, 200).is_none() {
@@ -835,7 +969,7 @@ impl Card {
         self.w(CSR_UCODE_DRV_GP1_CLR, 0x4);
         self.w(CSR_INT, 0xffff_ffff);
         self.apm_init()?;
-        let phy = phy_sku(&fw).ok_or("the firmware file has no PHY_SKU")?;
+        let phy = phy_sku(fw).ok_or("the firmware file has no PHY_SKU")?;
         self.nic_config(phy);
         log.push(format!("radio config from PHY_SKU {:#x}: HW_IF_CONFIG {:#x}", phy, self.r(CSR_HW_IF_CONFIG)));
         self.rx_init()?;
@@ -862,23 +996,36 @@ impl Card {
                 if cmd != 1 || status != 0xcafe {
                     return Err("the first notification is not ALIVE with status OK".into());
                 }
-                self.talk(log)
+                Ok(())
             }
             None => Err(format!("no notification within 2 s (CSR_INT {:#x}, GP_CNTRL {:#x}, FH_RX bit {})", self.r(CSR_INT), self.r(CSR_GP_CNTRL), self.r(CSR_INT) & INT_FH_RX != 0)),
         }
     }
 }
 
-/// `wifi start`: step 2 of the bring-up. The card is stopped afterwards.
+/// `wifi start`: the bring-up so far (steps 2-4): INIT firmware, NVM,
+/// calibration; runtime firmware with the calibration results. The card is
+/// stopped afterwards.
 pub fn start() -> Vec<String> {
     let mut g = CARD.lock();
     let Some(c) = g.as_mut() else { return alloc::vec!["no supported Wi-Fi card".into()] };
     let mut log = Vec::new();
     let t0 = crate::time::uptime_ms();
-    let r = c.boot_init(&mut log);
+    let r = (|| {
+        if c.fw_file.is_empty() {
+            return Err("no firmware file is known for this card yet".into());
+        }
+        let fw = read_firmware(c.fw_file)?;
+        log.push(format!("{}: {} KB", c.fw_file, fw.len() / 1024));
+        c.boot_image(&fw, IMG_INIT, &mut log)?;
+        let db = c.init_phase(&fw, &mut log)?;
+        c.stop();
+        c.boot_image(&fw, IMG_REGULAR, &mut log)?;
+        c.rt_phase(&fw, &db, &mut log)
+    })();
     c.stop();
     match r {
-        Ok(()) => log.push(format!("the firmware is alive ({} ms in all); the card is stopped again", crate::time::uptime_ms() - t0)),
+        Ok(()) => log.push(format!("the runtime firmware is up and configured ({} ms in all); the card is stopped again", crate::time::uptime_ms() - t0)),
         Err(e) => log.push(format!("stopped: {}", e)),
     }
     for l in &log {
