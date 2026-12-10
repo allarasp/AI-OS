@@ -48,6 +48,14 @@ AI-OS switches the plane to 1600x900 at boot (`drivers/igfx.rs`, `gpu`). Usually
   the firmware (~10 s). Needed for firmware-phase changes (`efi_main`, GOP
   mode, installer). Only persist builds that already ran fine via `make deploy`
   and passed the regression suite: a broken disk image needs a USB reflash.
+- UI testing: `tools/aios run "tap X Y"` clicks at screen coordinates (take
+  a `shot` first to find them); `tools/aios keys` types into the focused
+  window, with `\ue000`-`\ue003` for the arrow keys up/down/left/right.
+- Wi-Fi: AI-OS joins the saved network by itself 3 s after boot (also after
+  each `make deploy`; the old kernel stops the card first). `wifi uplink
+  test N` moves the main stack to Wi-Fi for N s (the Ethernet address goes
+  silent meanwhile, `tools/aios` reconnects after). Never print or commit
+  Wi-Fi passwords, keys, network names or MAC addresses.
 - Pairing (`tools/aios pair <ip>`) needs the 6-digit code from the AI-OS
   screen: ask the user to read it out.
 

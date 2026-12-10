@@ -20,19 +20,118 @@ enum Act {
     Reboot,
     Shutdown,
     Section(usize),
+    WifiConnect(String),
+    WifiForget(String),
+    WifiJoin(String),
+    WifiDisconnect,
+    WifiScan,
+    WifiCancel,
 }
 
-const SECTIONS: [&str; 7] = ["Keyboard", "Mouse", "Date & time", "Display", "Network", "Juku", "System"];
+const SECTIONS: [&str; 8] = ["Keyboard", "Mouse", "Date & time", "Display", "Network", "Wi-Fi", "Juku", "System"];
+const WIFI: usize = 5;
 
 pub struct Settings {
     section: usize,
     hits: Vec<(i32, i32, i32, i32, Act)>,
     note: String,
+    /// the network a password is being typed for, and the password (shown
+    /// as dots, wiped after use)
+    pw_for: Option<String>,
+    pw: String,
 }
 
 impl Settings {
     pub fn new() -> Self {
-        Settings { section: 0, hits: Vec::new(), note: String::new() }
+        Settings { section: 0, hits: Vec::new(), note: String::new(), pw_for: None, pw: String::new() }
+    }
+
+    fn wipe_pw(&mut self) {
+        // overwrite the bytes before letting the buffer go
+        unsafe { self.pw.as_bytes_mut().fill(0) };
+        self.pw.clear();
+        self.pw_for = None;
+    }
+
+    fn wifi(&mut self, cv: &mut Canvas, x: i32, y: &mut i32) {
+        heading(cv, x, y, "Wi-Fi");
+        if !crate::drivers::iwl::card_present() {
+            label(cv, x, y, "No supported Wi-Fi card.");
+            return;
+        }
+        let status = crate::drivers::iwl::link_lines();
+        match &status {
+            Some(l) => {
+                for (i, t) in l.iter().enumerate() {
+                    cv.text(x, *y, t, if i == 0 { TEXT } else { DIM }, Size::S16, i == 0);
+                    *y += 24;
+                }
+                let addr = if crate::net::WIFI_UPLINK.load(core::sync::atomic::Ordering::Relaxed) {
+                    alloc::vec![format!("carries the network (no Ethernet link): {}", crate::net::status())]
+                } else {
+                    crate::net::wlan::describe()
+                };
+                for l in addr {
+                    cv.text(x, *y, &l, DIM, Size::S16, false);
+                    *y += 22;
+                }
+                *y += 6;
+                let mut bx = x;
+                self.button(cv, &mut bx, *y, "Disconnect", true, Act::WifiDisconnect);
+                *y += 44;
+            }
+            None => {
+                label(cv, x, y, "Not connected.");
+                let mut bx = x;
+                self.button(cv, &mut bx, *y, "Scan for networks", false, Act::WifiScan);
+                *y += 44;
+            }
+        }
+        label(cv, x, y, "Connect automatically at start and after a lost link");
+        let auto = crate::drivers::iwl::auto_enabled();
+        self.chips(cv, x, y, &[(String::from("On"), auto, Act::Set("wifi_auto", "on".into())), (String::from("Off"), !auto, Act::Set("wifi_auto", "off".into()))]);
+        label(cv, x, y, "Saved networks (only a key derived from the password is stored)");
+        let saved = crate::drivers::iwl::saved_names();
+        if saved.is_empty() {
+            cv.text(x, *y, "none yet: join one below", FAINT, Size::S16, false);
+            *y += 28;
+        }
+        for n in &saved {
+            cv.text(x, *y + 7, n, TEXT, Size::S16, true);
+            let mut bx = x + 240;
+            if status.is_none() {
+                self.button(cv, &mut bx, *y, "Connect", false, Act::WifiConnect(n.clone()));
+            }
+            self.button(cv, &mut bx, *y, "Forget", true, Act::WifiForget(n.clone()));
+            *y += 38;
+        }
+        *y += 8;
+        if let Some(net) = self.pw_for.clone() {
+            label(cv, x, y, &format!("Password for '{}' (Enter to save and connect, Esc to cancel)", net));
+            let w = 360;
+            cv.round_rect(x, *y, w, 30, 6, PANEL_HI);
+            let dots: String = core::iter::repeat('•').take(self.pw.chars().count()).collect();
+            cv.text(x + 10, *y + 7, &format!("{}|", dots), TEXT, Size::S16, false);
+            let mut bx = x + w + 10;
+            self.button(cv, &mut bx, *y, "Cancel", false, Act::WifiCancel);
+            *y += 44;
+        }
+        let found = crate::drivers::iwl::last_scan();
+        if !found.is_empty() {
+            label(cv, x, y, "Networks found in the last scan");
+            for (n, ch, sig, secured) in found.iter().take(8) {
+                if *y > cv.h - 70 {
+                    break; // the rows that fit (the window can be enlarged)
+                }
+                cv.text(x, *y + 7, &format!("{:>4} dBm  ch {:>3}  {}", sig, ch, if *secured { "WPA2" } else { "open" }), DIM, Size::S16, false);
+                cv.text(x + 190, *y + 7, n, TEXT, Size::S16, false);
+                if !saved.contains(n) && *secured {
+                    let mut bx = x + 450;
+                    self.button(cv, &mut bx, *y, "Join", false, Act::WifiJoin(n.clone()));
+                }
+                *y += 36;
+            }
+        }
     }
 }
 
@@ -159,7 +258,8 @@ impl Surface for Settings {
                     y += 22;
                 }
             }
-            5 => {
+            WIFI => self.wifi(cv, x, &mut y),
+            6 => {
                 heading(cv, x, &mut y, "Juku");
                 label(cv, x, &mut y, &crate::ai::status_line());
                 label(cv, x, &mut y, "Runs on this machine only. The Learning Center shows what it learns.");
@@ -217,6 +317,29 @@ impl Surface for Settings {
                 crate::net::resync_time();
                 self.note = String::from("syncing with pool.ntp.org...");
             }
+            Act::WifiConnect(n) => {
+                let log = crate::drivers::iwl::connect_cmd(&n);
+                self.note = if crate::drivers::iwl::link_mac().is_some() {
+                    format!("connected to '{}'", n)
+                } else {
+                    log.iter().rev().find(|l| l.starts_with("stopped")).cloned().unwrap_or("could not connect".into())
+                };
+            }
+            Act::WifiForget(n) => {
+                self.note = crate::drivers::iwl::forget_cmd(&n).join(" ");
+            }
+            Act::WifiJoin(n) => {
+                self.wipe_pw();
+                self.pw_for = Some(n);
+            }
+            Act::WifiCancel => self.wipe_pw(),
+            Act::WifiDisconnect => {
+                self.note = crate::drivers::iwl::disconnect_cmd().join(" ");
+            }
+            Act::WifiScan => {
+                let log = crate::drivers::iwl::scan();
+                self.note = log.first().cloned().unwrap_or_default();
+            }
             Act::Reboot => return Some(Outcome::Reboot),
             Act::Shutdown => return Some(Outcome::Shutdown),
         }
@@ -224,6 +347,33 @@ impl Surface for Settings {
     }
 
     fn key(&mut self, ev: KeyEvent) -> Option<Outcome> {
+        if self.section == WIFI && self.pw_for.is_some() {
+            match ev.key {
+                Key::Char(c) if self.pw.len() < 63 => self.pw.push(c),
+                Key::Backspace => {
+                    self.pw.pop();
+                }
+                Key::Esc => self.wipe_pw(),
+                Key::Enter => {
+                    let net = self.pw_for.clone().unwrap_or_default();
+                    let r = crate::drivers::iwl::save_network(&net, &self.pw);
+                    self.wipe_pw();
+                    self.note = match r {
+                        Ok(_) => {
+                            crate::drivers::iwl::connect_cmd(&net);
+                            if crate::drivers::iwl::link_mac().is_some() {
+                                format!("saved and connected to '{}'", net)
+                            } else {
+                                format!("saved '{}', but connecting failed (wrong password?)", net)
+                            }
+                        }
+                        Err(e) => e,
+                    };
+                }
+                _ => {}
+            }
+            return None;
+        }
         match ev.key {
             Key::Up => self.section = self.section.saturating_sub(1),
             Key::Down => self.section = (self.section + 1).min(SECTIONS.len() - 1),

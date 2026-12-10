@@ -579,6 +579,7 @@ fn run_loop(mut app: ui::App) -> ! {
         app.service();
         drivers::xhci::poll();
         drivers::hda::poll();
+        drivers::iwl::maybe_autoconnect();
         net::poll();
         if sys::task::poll_all() {
             net::poll();

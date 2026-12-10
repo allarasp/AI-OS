@@ -92,6 +92,19 @@ pub fn stop() {
 /// From the main loop: frames through the card, the interface, DHCP.
 pub fn poll() {
     let mut g = WNET.lock();
+    if super::WIFI_UPLINK.load(core::sync::atomic::Ordering::Relaxed) {
+        // the main stack runs over the link
+        *g = None;
+        return;
+    }
+    if g.is_none() {
+        // a link without this interface (e.g. back on Ethernet): start it
+        if let Some(mac) = iwl::link_mac() {
+            drop(g);
+            start(mac);
+            g = WNET.lock();
+        }
+    }
     let Some(w) = g.as_mut() else { return };
     let alive = iwl::with_link(|c| {
         c.poll_link();

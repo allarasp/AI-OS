@@ -44,7 +44,7 @@ EliteDesk where the hardware matters.
 **When the EliteDesk is reachable:**
 1. Deploy and persist the waiting builds; the open hardware checks (idle UI
    help, drag and drop with a real mouse, the logo at 1600x900).
-2. The Wi-Fi driver, step by step ([WIFI.md](WIFI.md)): card found, firmware alive, NVM, calibration, runtime firmware and a passive scan that finds networks (steps 1-5), then authentication, association, the WPA2 handshake and an encrypted data path with its own DHCP lease (step 6, 2026-12-10); next rate scaling, Wi-Fi as the main route without Ethernet, auto-connect.
+2. The Wi-Fi driver, step by step ([WIFI.md](WIFI.md)): card found, firmware alive, NVM, calibration, runtime firmware and a passive scan that finds networks (steps 1-5), then authentication, association, the WPA2 handshake and an encrypted data path with its own DHCP lease (step 6), rate control with HT, Wi-Fi as the main route when Ethernet has no link, automatic connect, Settings > Wi-Fi (step 7, 2026-12-10); later aggregation, 802.11ac, WPA3.
 3. Real watt-hour numbers for phases A-D.
 
 **Next:**
@@ -449,7 +449,7 @@ and the idle-time promotion of skills.
 | 5 | Web | reader, styled pages, JavaScript, SVG done; next: video (decision 6) |
 | 6 | Media | HD Audio done; next: Opus/AAC, VP9/AV1, video player, YouTube client |
 | 7 | Juku | engine, learning, memory, packages done; next: phases A-G of decision 10 |
-| 8 | Wi-Fi | supplicant and frames done (host-tested); driver: joins a WPA2 network on the EliteDesk, DHCP and ping over Wi-Fi ([WIFI.md](WIFI.md)) |
+| 8 | Wi-Fi | supplicant and frames done (host-tested); done on the EliteDesk: WPA2, HT rates, main route without Ethernet, auto-connect, Settings ([WIFI.md](WIFI.md)) |
 | 9 | Self-management | tunables, experiments, idle help done; next: resource governor, engine isolation |
 | 10 | Later | coding agent on Juku, Wasm apps, games, GPU compute (postponed: decision 7) |
 

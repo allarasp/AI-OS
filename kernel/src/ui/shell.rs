@@ -194,6 +194,31 @@ pub fn run(line: &str) -> Outcome {
         "wifi" | "wlan" if rest.starts_with("join ") || rest == "join" => Outcome::Entries(vec![e(Kind::System, "Wi-Fi network", crate::drivers::iwl::join_cmd(rest[4..].trim()))]),
         "wifi" | "wlan" if rest.starts_with("forget ") => Outcome::Entries(vec![e(Kind::System, "Wi-Fi network", crate::drivers::iwl::forget_cmd(rest[7..].trim()))]),
         "wifi" | "wlan" if rest == "connect" || rest.starts_with("connect ") => Outcome::Entries(vec![e(Kind::System, "Wi-Fi connect", crate::drivers::iwl::connect_cmd(rest[7..].trim()))]),
+        "wifi" | "wlan" if rest.starts_with("uplink test") => {
+            let secs: u64 = rest["uplink test".len()..].trim().parse().unwrap_or(60).clamp(10, 600);
+            if crate::drivers::iwl::link_mac().is_none() {
+                return Outcome::Entries(vec![e(Kind::Warn, "Wi-Fi uplink test", vec!["not connected (wifi connect first)".into()])]);
+            }
+            crate::net::force_wifi_for(secs * 1000);
+            crate::sys::task::spawn("wifi uplink test", async move {
+                // wait for the lease over Wi-Fi, then the whole path out
+                let t0 = crate::time::uptime_ms();
+                while !(crate::net::is_up() && crate::net::WIFI_UPLINK.load(core::sync::atomic::Ordering::Relaxed)) {
+                    if crate::time::uptime_ms() - t0 > 20_000 {
+                        crate::warn!("uplink test: no lease over Wi-Fi within 20 s");
+                        return;
+                    }
+                    crate::sys::task::yield_now().await;
+                }
+                crate::info!("uplink test: {} after {} ms", crate::net::status(), crate::time::uptime_ms() - t0);
+                let t1 = crate::time::uptime_ms();
+                match crate::net::https::request("GET", "example.com", "/", &[], &[], |_| {}).await {
+                    Ok(r) => crate::info!("uplink test: https://example.com/ over Wi-Fi: HTTP {}, {} bytes, {} ms, certificate verified", r.status, r.body.len(), crate::time::uptime_ms() - t1),
+                    Err(e) => crate::warn!("uplink test: fetch over Wi-Fi failed: {}", e),
+                }
+            });
+            Outcome::Entries(vec![e(Kind::System, "Wi-Fi uplink test", vec![format!("the network runs over Wi-Fi for {} s, then returns to Ethernet; results in the log", secs)])])
+        }
         "wifi" | "wlan" if rest == "disconnect" => Outcome::Entries(vec![e(Kind::System, "Wi-Fi", crate::drivers::iwl::disconnect_cmd())]),
         "wifi" | "wlan" if rest == "ping" || rest.starts_with("ping ") => {
             let target = rest[4..].trim();

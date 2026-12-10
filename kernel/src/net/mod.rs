@@ -37,18 +37,38 @@ pub struct Net {
     next_port: u16,
     pub graveyard: Vec<(SocketHandle, u64)>,
     dhcp_bound: bool,
+    /// the static configuration (net_ip, net_gw, net_dns), for Ethernet
+    fixed: Option<(Ipv4Cidr, Option<Ipv4Address>, Vec<Ipv4Address>)>,
+    /// the stack runs over the Wi-Fi link (Ethernet has no link)
+    pub on_wifi: bool,
+    /// when the stack last started on Ethernet (for the DHCP fallback)
+    eth_since: u64,
 }
 
 pub static NET: IrqLock<Option<Net>> = IrqLock::new(None);
 static UP: AtomicBool = AtomicBool::new(false);
+/// the main stack uses the Wi-Fi link (net/wlan.rs stands aside)
+pub static WIFI_UPLINK: AtomicBool = AtomicBool::new(false);
+/// `wifi uplink test N`: use Wi-Fi even with an Ethernet link, until then
+static FORCE_WIFI_UNTIL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub fn force_wifi_for(ms: u64) {
+    FORCE_WIFI_UNTIL.store(crate::time::uptime_ms() + ms, Ordering::Relaxed);
+}
 
 fn now() -> Instant {
     Instant::from_millis(crate::time::uptime_ms() as i64)
 }
 
-struct Dev<'a>(&'a mut e1000e::E1000);
+enum Dev<'a> {
+    Eth(&'a mut e1000e::E1000),
+    Wifi(&'a mut crate::drivers::iwl::Card),
+}
 pub struct Rx(Vec<u8>);
-pub struct Tx<'a>(&'a mut e1000e::E1000);
+pub enum Tx<'a> {
+    Eth(&'a mut e1000e::E1000),
+    Wifi(&'a mut crate::drivers::iwl::Card),
+}
 
 impl phy::RxToken for Rx {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
@@ -57,7 +77,15 @@ impl phy::RxToken for Rx {
 }
 impl<'a> phy::TxToken for Tx<'a> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
-        self.0.send_with(len, f)
+        match self {
+            Tx::Eth(n) => n.send_with(len, f),
+            Tx::Wifi(c) => {
+                let mut b = vec![0u8; len];
+                let r = f(&mut b);
+                c.link_send(&b);
+                r
+            }
+        }
     }
 }
 impl<'d> Device for Dev<'d> {
@@ -70,17 +98,27 @@ impl<'d> Device for Dev<'d> {
     where
         Self: 'a;
     fn receive(&mut self, _t: Instant) -> Option<(Rx, Tx<'_>)> {
-        if !self.0.can_send() {
-            return None;
+        match self {
+            Dev::Eth(n) => {
+                if !n.can_send() {
+                    return None;
+                }
+                let f = n.recv()?;
+                Some((Rx(f), Tx::Eth(n)))
+            }
+            Dev::Wifi(c) => {
+                if !c.link_can_send() {
+                    return None;
+                }
+                let f = c.link_recv()?;
+                Some((Rx(f), Tx::Wifi(c)))
+            }
         }
-        let f = self.0.recv()?;
-        Some((Rx(f), Tx(self.0)))
     }
     fn transmit(&mut self, _t: Instant) -> Option<Tx<'_>> {
-        if self.0.can_send() {
-            Some(Tx(self.0))
-        } else {
-            None
+        match self {
+            Dev::Eth(n) => n.can_send().then(|| Tx::Eth(n)),
+            Dev::Wifi(c) => c.link_can_send().then(|| Tx::Wifi(c)),
         }
     }
     fn capabilities(&self) -> DeviceCapabilities {
@@ -109,7 +147,7 @@ pub fn init() {
     crate::info!("net: {} {} link {}", nic.model, mac, if nic.link_up() { "up" } else { "down" });
     let mut cfg = Config::new(HardwareAddress::Ethernet(mac));
     cfg.random_seed = crate::sys::rng::u64();
-    let iface = Interface::new(cfg, &mut Dev(&mut nic), now());
+    let iface = Interface::new(cfg, &mut Dev::Eth(&mut nic), now());
     let mut sockets = SocketSet::new(vec![]);
     // static configuration (set net_ip=192.168.1.50/24, net_gw=, net_dns=)
     // skips DHCP entirely
@@ -128,6 +166,9 @@ pub fn init() {
         next_port: 49152 + (crate::sys::rng::u64() % 8192) as u16,
         graveyard: Vec::new(),
         dhcp_bound: false,
+        fixed: None,
+        on_wifi: false,
+        eth_since: 0,
     });
     // hot deploy: start with the previous kernel's lease (DHCP renews it)
     if fixed.is_none() {
@@ -147,8 +188,52 @@ pub fn init() {
         let dns: Vec<Ipv4Address> = crate::sys::config::get("net_dns").map(|v| v.split(',').filter_map(|d| d.trim().parse().ok()).collect()).unwrap_or_default();
         let mut g = NET.lock();
         let n = g.as_mut().unwrap();
+        n.fixed = Some((addr, gw, dns.clone()));
         apply(n, addr, gw, dns);
         crate::info!("net: static address {} gw {:?}", addr, gw);
+    }
+}
+
+/// Move the stack between Ethernet and the Wi-Fi link: the interface takes
+/// that adapter's MAC address and gets a new lease (or the static one back).
+fn switch_uplink(n: &mut Net, to_wifi: bool, wifi_mac: Option<[u8; 6]>) {
+    n.iface.update_ip_addrs(|a| a.clear());
+    n.iface.routes_mut().remove_default_ipv4_route();
+    n.ip = None;
+    n.gateway = None;
+    n.dhcp_bound = false;
+    UP.store(false, Ordering::Relaxed);
+    let mac = if to_wifi { wifi_mac.unwrap_or(n.nic.mac) } else { n.nic.mac };
+    n.iface.set_hardware_addr(HardwareAddress::Ethernet(EthernetAddress(mac)));
+    n.on_wifi = to_wifi;
+    WIFI_UPLINK.store(to_wifi, Ordering::Relaxed);
+    if to_wifi {
+        let h = match n.dhcp {
+            Some(h) => h,
+            None => {
+                let h = n.sockets.add(dhcpv4::Socket::new());
+                n.dhcp = Some(h);
+                h
+            }
+        };
+        n.sockets.get_mut::<dhcpv4::Socket>(h).reset();
+        crate::info!("net: the network now runs over Wi-Fi");
+    } else {
+        match n.fixed.clone() {
+            Some((addr, gw, dns)) => {
+                if let Some(h) = n.dhcp.take() {
+                    n.sockets.remove(h);
+                }
+                apply(n, addr, gw, dns);
+            }
+            None => {
+                if let Some(h) = n.dhcp {
+                    n.sockets.get_mut::<dhcpv4::Socket>(h).reset();
+                }
+            }
+        }
+        n.eth_since = crate::time::uptime_ms();
+        crate::info!("net: back on Ethernet");
     }
 }
 
@@ -215,6 +300,9 @@ pub fn owns(d: &crate::hw::pci::Device) -> bool {
 pub fn lease_string() -> Option<String> {
     let g = NET.lock();
     let n = g.as_ref()?;
+    if n.on_wifi {
+        return None; // the next kernel starts on Ethernet
+    }
     let ip = n.ip?;
     let mut s = format!("{},{}", ip, n.gateway.map(|g| format!("{}", g)).unwrap_or_default());
     for d in &n.dns_servers {
@@ -231,6 +319,10 @@ pub fn present() -> bool {
     NET.lock().is_some()
 }
 
+pub fn ethernet_link() -> bool {
+    NET.lock().as_ref().map(|n| n.nic.link_up()).unwrap_or(false)
+}
+
 pub fn is_up() -> bool {
     UP.load(Ordering::Relaxed)
 }
@@ -242,6 +334,10 @@ pub fn status() -> String {
 fn status_inner() -> String {
     match NET.lock().as_ref() {
         None => String::from("no supported network adapter"),
+        Some(n) if n.on_wifi => match n.ip {
+            Some(ip) => format!("Wi-Fi, {} via {}", ip, n.gateway.map(|g| format!("{}", g)).unwrap_or("-".into())),
+            None => String::from("Wi-Fi, waiting for DHCP"),
+        },
         Some(n) if !n.nic.link_up() => format!("{}: cable unplugged / no link", n.nic.model),
         Some(n) => match n.ip {
             Some(ip) => format!("{} {} Mbit/s, {} via {}", n.nic.model, n.nic.speed_mbps(), ip, n.gateway.map(|g| format!("{}", g)).unwrap_or("-".into())),
@@ -259,6 +355,7 @@ pub fn describe() -> Vec<String> {
         return vec![String::from("no supported network adapter found")];
     };
     let v: Vec<String> = vec![
+        format!("uplink    {}", if n.on_wifi { "Wi-Fi" } else { "Ethernet" }),
         format!("adapter   {}  MAC {}", n.nic.model, EthernetAddress(n.nic.mac)),
         format!("link      {}", if n.nic.link_up() { format!("up, {} Mbit/s", n.nic.speed_mbps()) } else { String::from("down") }),
         format!("address   {}", n.ip.map(|i| format!("{}", i)).unwrap_or("(DHCP pending)".into())),
@@ -300,7 +397,30 @@ pub fn poll() {
     let mut g = NET.lock();
     let Some(n) = g.as_mut() else { return };
     let t = now();
-    n.iface.poll(t, &mut Dev(&mut n.nic), &mut n.sockets);
+    // the uplink: Ethernet while it has a link, else the Wi-Fi link
+    let ms0 = crate::time::uptime_ms();
+    let forced = ms0 < FORCE_WIFI_UNTIL.load(Ordering::Relaxed);
+    let wifi = crate::drivers::iwl::link_mac();
+    let want_wifi = match wifi {
+        Some(_) => forced || !n.nic.link_up(),
+        // card busy (a Wi-Fi command runs): keep what we have
+        None if n.on_wifi && crate::drivers::iwl::busy() => true,
+        None => false,
+    };
+    if want_wifi != n.on_wifi {
+        switch_uplink(n, want_wifi, wifi);
+    }
+    if n.on_wifi {
+        let (iface, sockets) = (&mut n.iface, &mut n.sockets);
+        crate::drivers::iwl::with_link(|c| {
+            c.poll_link();
+            if c.linked() {
+                iface.poll(t, &mut Dev::Wifi(c), sockets);
+            }
+        });
+    } else {
+        n.iface.poll(t, &mut Dev::Eth(&mut n.nic), &mut n.sockets);
+    }
     let ms = crate::time::uptime_ms();
     let mut i = 0;
     while i < n.graveyard.len() {
@@ -315,13 +435,13 @@ pub fn poll() {
     }
     // No lease after 15 s with the link up: open the receive filter in case
     // the firmware left it in a state that drops our unicast DHCP offers.
-    if n.ip.is_none() && !n.nic.promisc && ms > 15_000 && n.nic.link_up() {
+    if n.ip.is_none() && !n.on_wifi && !n.nic.promisc && ms > n.eth_since + 15_000 && n.nic.link_up() {
         n.nic.set_promisc(true);
         crate::warn!("net: no DHCP lease after 15 s (rx {} tx {} pkts); receive filter opened", n.nic.rx_packets, n.nic.tx_packets);
         crate::info!("net: {}", n.nic.regs());
     }
     // transmitter stuck (frames queued, none completed): restart it
-    let stall = n.nic.tx_stalled_ms();
+    let stall = if n.on_wifi { 0 } else { n.nic.tx_stalled_ms() };
     if stall > 3000 && n.nic.tx_recoveries < 5 {
         crate::warn!("net: transmit stalled for {} ms (hw sent {} of {}), restarting the transmitter", stall, n.nic.tx_done, n.nic.tx_packets);
         crate::info!("net: {}", n.nic.regs());

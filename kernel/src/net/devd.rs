@@ -451,6 +451,11 @@ async fn keys(t: &str) {
             '\u{8}' => Key::Backspace,
             '\t' => Key::Tab,
             '\u{1b}' => Key::Esc,
+            // private-use characters for the arrow keys (tools/aios keys '\ue001')
+            '\u{e000}' => Key::Up,
+            '\u{e001}' => Key::Down,
+            '\u{e002}' => Key::Left,
+            '\u{e003}' => Key::Right,
             c => Key::Char(c),
         };
         // other control characters are Ctrl+letter (\x13 = Ctrl+S)

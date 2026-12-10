@@ -184,6 +184,10 @@ struct Rings {
     rx_write: u32,
     /// packets already taken from a receive buffer, not yet consumed
     pending: alloc::collections::VecDeque<(u8, u8, u16, Vec<u8>)>,
+    /// while a link runs: packets a command saw while waiting for its own
+    /// answer (TX responses, data), for poll_link
+    keep: bool,
+    held: alloc::collections::VecDeque<(u8, u8, u16, Vec<u8>)>,
 }
 
 pub struct Card {
@@ -241,6 +245,13 @@ fn mac_ctx_cmd(action: u32, own: &[u8; 6], bss: &aios_wlan::frames::Bss, assoc: 
         m[at + 5] = 1 << i;
         m[at + 6..at + 8].copy_from_slice(&txop.to_le_bytes());
     }
+    if bss.capability & 0x20 != 0 {
+        p32(&mut m, 44, 1 << 5); // short preamble
+    }
+    if bss.capability & 0x400 != 0 {
+        p32(&mut m, 48, 1 << 4); // short slot
+    }
+    p32(&mut m, 56, if bss.wmm { 1 } else { 0 } | if bss.ht { 2 } else { 0 });
     let bi = bss.beacon_interval as u32;
     p32(&mut m, 116, bi);
     p32(&mut m, 132, 1); // listen interval
@@ -263,8 +274,102 @@ fn mac_ctx_cmd(action: u32, own: &[u8; 6], bss: &aios_wlan::frames::Bss, assoc: 
 /// TX frames on queue 4 not yet answered by a TX response (each has one of
 /// DATA_SLOTS buffers)
 const TX_INFLIGHT_MAX: u32 = 32;
-/// 12 Mbit/s OFDM on antenna A for data (no rate scaling yet)
-const RATE_DATA: u32 = 5 | (1 << 14);
+const LQ_CMD: u8 = 0x4e;
+const ANT_A: u32 = 1 << 14;
+
+/// Rate control on the host (the 7000-series firmware only walks the table
+/// it is given): a ladder of rates, the current one first in the table,
+/// then each lower one. Every 40 frames (or second): down on failures or
+/// many retries, up when nearly every frame goes through at once.
+struct RateCtl {
+    ladder: Vec<(u32, &'static str)>,
+    cur: usize,
+    ht: bool,
+    n: u32,
+    fails: u32,
+    retries: u32,
+    t0: u64,
+    /// no probing up before this time (after a step down)
+    hold: u64,
+}
+
+impl RateCtl {
+    fn new(bss: &aios_wlan::frames::Bss) -> RateCtl {
+        let band24 = bss.channel <= 14;
+        let mut ladder: Vec<(u32, &'static str)> = Vec::new();
+        if band24 {
+            ladder.push((10 | (1 << 9) | ANT_A, "1 Mbit/s"));
+        }
+        if bss.ht {
+            ladder.push((13 | ANT_A, "6 Mbit/s"));
+            for (m, name) in ["MCS0 6.5", "MCS1 13", "MCS2 19.5", "MCS3 26", "MCS4 39", "MCS5 52", "MCS6 58.5", "MCS7 65"].iter().enumerate() {
+                ladder.push((m as u32 | (1 << 8) | ANT_A, name));
+            }
+        } else {
+            for (code, name) in [(13u32, "6 Mbit/s"), (15, "9 Mbit/s"), (5, "12 Mbit/s"), (7, "18 Mbit/s"), (9, "24 Mbit/s"), (11, "36 Mbit/s"), (1, "48 Mbit/s"), (3, "54 Mbit/s")] {
+                ladder.push((code | ANT_A, name));
+            }
+        }
+        // start in the middle, higher with a strong signal
+        let top = ladder.len() - 1;
+        let cur = if bss.signal > -55 { top - 2 } else if bss.signal > -70 { top - 4 } else { top / 3 };
+        RateCtl { ladder, cur, ht: bss.ht, n: 0, fails: 0, retries: 0, t0: crate::time::uptime_ms(), hold: 0 }
+    }
+
+    fn name(&self) -> &'static str {
+        self.ladder[self.cur].1
+    }
+
+    /// LQ_CMD (88 bytes) for the access point's station.
+    fn lq(&self) -> Vec<u8> {
+        let mut q = alloc::vec![0u8; 88];
+        q[0] = AP_STA;
+        q[6] = 1; // single stream: antenna A
+        q[7] = 3;
+        q[12..14].copy_from_slice(&4000u16.to_le_bytes()); // aggregation time limit
+        q[14] = 3;
+        q[15] = 63;
+        let mut rates = Vec::new();
+        for _ in 0..if self.ht { 3 } else { 2 } {
+            rates.push(self.ladder[self.cur].0);
+        }
+        for i in (0..self.cur).rev() {
+            rates.push(self.ladder[i].0);
+        }
+        while rates.len() < 16 {
+            rates.push(self.ladder[0].0);
+        }
+        for (i, r) in rates.iter().take(16).enumerate() {
+            q[20 + i * 4..24 + i * 4].copy_from_slice(&r.to_le_bytes());
+        }
+        q
+    }
+
+    /// One TX result; true when the rate changed (send a new table).
+    fn record(&mut self, ok: bool, retries: u8) -> bool {
+        self.n += 1;
+        self.retries += retries as u32;
+        if !ok {
+            self.fails += 1;
+        }
+        let now = crate::time::uptime_ms();
+        if self.n < 40 && !(self.n >= 10 && now - self.t0 > 1000) {
+            return false;
+        }
+        let before = self.cur;
+        if (self.fails * 10 > self.n || self.retries >= self.n) && self.cur > 0 {
+            self.cur -= 1;
+            self.hold = now + 10_000;
+        } else if now >= self.hold && self.fails == 0 && self.retries * 5 < self.n && self.cur + 1 < self.ladder.len() {
+            self.cur += 1;
+        }
+        self.n = 0;
+        self.fails = 0;
+        self.retries = 0;
+        self.t0 = now;
+        self.cur != before
+    }
+}
 
 /// A joined network: the card runs, frames move through `poll_link`.
 struct Link {
@@ -282,6 +387,8 @@ struct Link {
     group_pn: u64,
     rx_queue: VecDeque<Vec<u8>>,
     inflight: u32,
+    rc: RateCtl,
+    rate_changes: u32,
     since: u64,
     pub rx_frames: u64,
     pub tx_frames: u64,
@@ -458,9 +565,9 @@ pub fn describe() -> Vec<String> {
     ];
     v.extend(c.notes.iter().cloned());
     drop(g);
-    match link_status() {
+    match link_lines() {
         Some(l) => {
-            v.push(l);
+            v.extend(l);
             v.extend(crate::net::wlan::describe());
         }
         None => v.push("not connected (wifi connect [network])".into()),
@@ -873,6 +980,9 @@ impl Card {
 
     /// The next packet if one is there now (no waiting).
     fn poll_rx(&mut self, rings: &mut Rings) -> Option<(u8, u8, u16, Vec<u8>)> {
+        if let Some(p) = rings.held.pop_front() {
+            return Some(p);
+        }
         if let Some(p) = rings.pending.pop_front() {
             return Some(p);
         }
@@ -932,6 +1042,11 @@ impl Card {
         while crate::time::uptime_ms() - t0 < 2000 {
             match self.next_rx(rings, 100) {
                 Some((c, _, sq, p)) if c == id && sq == seq => return Ok(p),
+                Some(pk) if rings.keep => {
+                    if rings.held.len() < 512 {
+                        rings.held.push_back(pk);
+                    }
+                }
                 Some((c, g, sq, p)) => {
                     if log.len() < 40 {
                         log.push(format!("notification {:#x} (group {}, seq {:#x}, {} bytes)", c, g, sq, p.len()));
@@ -1106,8 +1221,12 @@ impl Card {
 
     /// Step 5: a passive LMAC scan (the card only listens for beacons; no
     /// frame is transmitted), 2.4 GHz channels 1-13 and 5 GHz 36-64, 100-132.
-    fn scan(&mut self, rings: &mut Rings, phy: u32, log: &mut Vec<String>) -> Result<(), String> {
-        let chans: Vec<u8> = CHANNELS_24.iter().chain(CHANNELS_5.iter()).copied().collect();
+    /// `only`: scan just these channels (a known network's), else all.
+    fn scan(&mut self, rings: &mut Rings, phy: u32, log: &mut Vec<String>, only: Option<&[u8]>) -> Result<(), String> {
+        let chans: Vec<u8> = match only {
+            Some(c) => c.to_vec(),
+            None => CHANNELS_24.iter().chain(CHANNELS_5.iter()).copied().collect(),
+        };
         let rx_ant = ((phy >> 20) & 0xf) as u16;
         let mut c = alloc::vec![0u8; 764 + SCAN_CHANNEL_SLOTS * 12 + 528];
         let put32 = |c: &mut Vec<u8>, at: usize, v: u32| c[at..at + 4].copy_from_slice(&v.to_le_bytes());
@@ -1298,12 +1417,13 @@ impl Card {
     /// entry for the scheduler, then the write pointer. Returns the sequence
     /// its TX response carries.
     fn send_frame(&mut self, rings: &mut Rings, frame: &[u8], rate: u32, pm_timeout: u16) -> Result<u16, String> {
-        self.send_frame_k(rings, frame, rate, pm_timeout, None)
+        self.send_frame_k(rings, frame, Some(rate), pm_timeout, None)
     }
 
     /// `ccm`: encrypt with this pairwise key (the frame carries the CCMP
     /// header with its packet number; the card appends the MIC).
-    fn send_frame_k(&mut self, rings: &mut Rings, frame: &[u8], rate: u32, pm_timeout: u16, ccm: Option<&[u8; 16]>) -> Result<u16, String> {
+    /// `rate` None: the station's rate table (LQ_CMD), walked on retries.
+    fn send_frame_k(&mut self, rings: &mut Rings, frame: &[u8], rate: Option<u32>, pm_timeout: u16, ccm: Option<&[u8; 16]>) -> Result<u16, String> {
         let (tfd_ring, bufs, bc) = {
             let d = self.dma.as_ref().ok_or("no DMA memory")?;
             (d.q4_tfd, d.q4_bufs, d.bc)
@@ -1321,8 +1441,9 @@ impl Card {
         let t = 4;
         c[t..t + 2].copy_from_slice(&(frame.len() as u16).to_le_bytes());
         // ACK expected, the firmware assigns the sequence number
-        c[t + 4..t + 8].copy_from_slice(&((1u32 << 3) | (1 << 13)).to_le_bytes());
-        c[t + 12..t + 16].copy_from_slice(&rate.to_le_bytes());
+        let sta_rate = if rate.is_none() { 1u32 << 4 } else { 0 };
+        c[t + 4..t + 8].copy_from_slice(&((1u32 << 3) | (1 << 13) | sta_rate).to_le_bytes());
+        c[t + 12..t + 16].copy_from_slice(&rate.unwrap_or(0).to_le_bytes());
         c[t + 16] = AP_STA;
         if let Some(k) = ccm {
             c[t + 17] = 2; // TX_CMD_SEC_CCM
@@ -1421,11 +1542,14 @@ impl Card {
             self.command(&mut rings, MAC_CONTEXT_CMD, &m, log)?;
             log.push(format!("MAC context associated (DTIM period {}, beacon interval {} TU)", period, bss.beacon_interval));
             let band24 = bss.channel <= 14;
-            Ok((sup, tk, gpn, own, band24))
+            let rc = RateCtl::new(bss);
+            self.command(&mut rings, LQ_CMD, &rc.lq(), log)?;
+            log.push(format!("rate table set: starting at {}{}", rc.name(), if bss.ht { " (HT)" } else { "" }));
+            Ok((sup, tk, gpn, own, band24, rc))
         });
         match r {
-            Ok((sup, tk, gpn, own, band24)) => Ok(Link {
-                rings,
+            Ok((sup, tk, gpn, own, band24, rc)) => Ok(Link {
+                rings: Rings { keep: true, ..rings },
                 bss: bss.clone(),
                 own,
                 rate_mgmt: if band24 { 10 | (1 << 9) | (1 << 14) } else { 13 | (1 << 14) },
@@ -1436,6 +1560,8 @@ impl Card {
                 group_pn: gpn,
                 rx_queue: VecDeque::new(),
                 inflight: 0,
+                rc,
+                rate_changes: 0,
                 since: crate::time::uptime_ms(),
                 rx_frames: 0,
                 tx_frames: 0,
@@ -1492,7 +1618,7 @@ impl Card {
         f.splice(24..24, hdr);
         f[1] |= 0x40; // protected
         let tk = l.tk;
-        match self.send_frame_k(&mut l.rings, &f, RATE_DATA, 0, Some(&tk)) {
+        match self.send_frame_k(&mut l.rings, &f, None, 0, Some(&tk)) {
             Ok(_) => {
                 l.inflight += 1;
                 l.tx_frames += 1;
@@ -1519,8 +1645,16 @@ impl Card {
             match c {
                 TX_CMD if (sq >> 8) as u32 == AP_QUEUE => {
                     l.inflight = l.inflight.saturating_sub(1);
-                    if p.len() >= 38 && u16::from_le_bytes([p[36], p[37]]) & 0xff != 1 {
+                    let ok = p.len() >= 38 && u16::from_le_bytes([p[36], p[37]]) & 0xff == 1;
+                    if !ok {
                         l.tx_failed += 1;
+                    }
+                    if l.rc.record(ok, p.get(3).copied().unwrap_or(0)) {
+                        let q = l.rc.lq();
+                        let mut log = Vec::new();
+                        if self.command(&mut l.rings, LQ_CMD, &q, &mut log).is_ok() {
+                            l.rate_changes += 1;
+                        }
                     }
                 }
                 0xa2 => l.missed_beacons += 1, // MISSED_BEACONS_NOTIFICATION
@@ -1534,6 +1668,22 @@ impl Card {
                     if let Some(reason) = aios_wlan::frames::deauth_reason(f, &l.own) {
                         if f[16..22] == l.bss.bssid {
                             down = Some(format!("the access point ended the connection (reason {})", reason));
+                        }
+                        continue;
+                    }
+                    // block-ack session requests: declined (no aggregation yet),
+                    // so the access point sends single frames
+                    if f.len() >= 31 && f[0] == 0xd0 && f[24] == 3 && f[25] == 0 && f[4..10] == l.own && f[10..16] == l.bss.bssid {
+                        let mut a = Vec::with_capacity(33);
+                        a.extend_from_slice(&[0xd0, 0, 0, 0]);
+                        a.extend_from_slice(&l.bss.bssid);
+                        a.extend_from_slice(&l.own);
+                        a.extend_from_slice(&l.bss.bssid);
+                        a.extend_from_slice(&[0, 0]);
+                        a.extend_from_slice(&[3, 1, f[26], 37, 0, f[27], f[28], 0, 0]);
+                        let rate = l.rate_mgmt;
+                        if self.send_frame(&mut l.rings, &a, rate, 0).is_ok() {
+                            l.inflight += 1;
                         }
                         continue;
                     }
@@ -1754,7 +1904,14 @@ impl Card {
 
         // 6b: association (WPA2-PSK, CCMP; legacy rates for now)
         let own_rsn = aios_wlan::frames::Rsn::wpa2_psk_ccmp();
-        let req = aios_wlan::frames::assoc_request(&own, bss, &own_rsn, &[], 0);
+        // HT (802.11n) one stream, 20 MHz: short guard interval, SM power
+        // save off, MCS 0-7, A-MPDU up to 64 KB
+        let mut ht = alloc::vec![0u8; 26];
+        ht[0] = 0x2c;
+        ht[2] = 0x03;
+        ht[3] = 0xff;
+        ht[15] = 0x01;
+        let req = aios_wlan::frames::assoc_request(&own, bss, &own_rsn, &ht, 0);
         let seq = self.send_frame(rings, &req, rate, 3)?;
         let mut tx_status = None;
         let mut resp = None;
@@ -1958,6 +2115,12 @@ enum Mode {
 /// scan, and for Connect the steps of joining the network. The card is
 /// stopped afterwards.
 fn session(mode: Mode) -> Vec<String> {
+    session_with(mode, true)
+}
+
+/// `full_scan_ok` false: a known network that is not on its channel is
+/// given up at once (automatic retries stay short).
+fn session_with(mode: Mode, full_scan_ok: bool) -> Vec<String> {
     let mut g = CARD.lock();
     let Some(c) = g.as_mut() else { return alloc::vec!["no supported Wi-Fi card".into()] };
     let mut log = Vec::new();
@@ -1978,9 +2141,28 @@ fn session(mode: Mode) -> Vec<String> {
         c.boot_image(&fw, IMG_REGULAR, &mut log)?;
         let mut rings = c.rt_phase(&fw, &db, &mut log)?;
         let phy = phy_sku(&fw).unwrap_or(0);
-        if let Err(e) = c.scan(&mut rings, phy, &mut log) {
+        // a known network: its last channel first (a 0.1 s scan, not 3.6 s)
+        let known = match &mode {
+            Mode::Connect(ssid, _) => remembered_channel(ssid),
+            Mode::Scan => None,
+        };
+        let only = known.map(|ch| alloc::vec![ch]);
+        if let Err(e) = c.scan(&mut rings, phy, &mut log, only.as_deref()) {
             c.release();
             return Err(e);
+        }
+        if let Mode::Connect(ssid, _) = &mode {
+            if known.is_some() && !c.networks.iter().any(|b| &b.ssid == ssid) {
+                if !full_scan_ok {
+                    c.release();
+                    return Err(format!("'{}' is not on its usual channel", ssid));
+                }
+                log.push("not on its usual channel: scanning all".into());
+                if let Err(e) = c.scan(&mut rings, phy, &mut log, None) {
+                    c.release();
+                    return Err(e);
+                }
+            }
         }
         if let Mode::Connect(ssid, psk) = &mode {
             let bss = c.networks.iter().filter(|b| &b.ssid == ssid).max_by_key(|b| b.signal).cloned();
@@ -1989,7 +2171,12 @@ fn session(mode: Mode) -> Vec<String> {
                 return Err(format!("'{}' was not found in the scan", ssid));
             };
             match c.connect(rings, phy, &bss, psk, &mut log) {
-                Ok(l) => return Ok(Some(l)),
+                Ok(l) => {
+                    if known != Some(bss.channel) {
+                        remember_channel(ssid, bss.channel);
+                    }
+                    return Ok(Some(l));
+                }
                 Err(e) => {
                     c.release();
                     return Err(e);
@@ -2026,16 +2213,23 @@ pub fn start() -> Vec<String> {
 
 /// `wifi connect [network]`: join a saved network (the steps verified so far).
 pub fn connect_cmd(ssid: &str) -> Vec<String> {
+    USER_OFF.store(false, core::sync::atomic::Ordering::Relaxed);
+    connect_with(ssid, true)
+}
+
+fn connect_with(ssid: &str, full_scan_ok: bool) -> Vec<String> {
     let nets = saved();
     let pick = if ssid.is_empty() { nets.first().cloned() } else { nets.iter().find(|(s, _)| s == ssid).cloned() };
     crate::net::wlan::stop();
     match pick {
         Some((s, k)) => {
-            let mut log = session(Mode::Connect(s, k));
-            let mac = CARD.lock().as_ref().and_then(|c| c.link.as_ref().map(|l| l.own));
-            if let Some(mac) = mac {
-                crate::net::wlan::start(mac);
-                log.push("DHCP over Wi-Fi started (wifi shows the address; wifi ping tests the path)".into());
+            let mut log = session_with(Mode::Connect(s, k), full_scan_ok);
+            if link_mac().is_some() {
+                log.push(if crate::net::ethernet_link() {
+                    "DHCP over Wi-Fi starts beside Ethernet (wifi shows the address; wifi ping tests the path)".into()
+                } else {
+                    "DHCP over Wi-Fi starts: Wi-Fi carries the network (no Ethernet link)".into()
+                });
             }
             log
         }
@@ -2043,8 +2237,91 @@ pub fn connect_cmd(ssid: &str) -> Vec<String> {
     }
 }
 
+/// Channels where saved networks were last joined (not secret; beside
+/// the keys in the private folder).
+const CHANNELS_FILE: &str = "/aios/wifi/channels.tsv";
+
+fn remembered_channel(ssid: &str) -> Option<u8> {
+    let b = crate::fs::read(crate::ai::knowledge::data_vol(), CHANNELS_FILE).ok()?;
+    String::from_utf8_lossy(&b).lines().find_map(|l| {
+        let (s, c) = l.split_once('\t')?;
+        if s == ssid { c.trim().parse().ok() } else { None }
+    })
+}
+
+fn remember_channel(ssid: &str, ch: u8) {
+    let vol = crate::ai::knowledge::data_vol();
+    let old = crate::fs::read(vol, CHANNELS_FILE).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let mut text: String = old.lines().filter(|l| l.split('\t').next() != Some(ssid)).map(|l| format!("{}\n", l)).collect();
+    text.push_str(&format!("{}\t{}\n", ssid, ch));
+    let _ = crate::fs::mkdir(vol, "/aios/wifi");
+    let _ = crate::fs::write(vol, CHANNELS_FILE, text.as_bytes());
+}
+
+/// `wifi disconnect` was used: no automatic reconnecting until `wifi connect`
+static USER_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static AUTO: IrqLock<(u64, u64, u32)> = IrqLock::new((0, 0, 0)); // next try (ms), backoff (ms), attempts
+
+pub fn auto_enabled() -> bool {
+    crate::sys::config::get("wifi_auto").as_deref() != Some("off")
+}
+
+/// From the main loop: connect to the first saved network at boot (after
+/// 3 s, when the screen is up), and again with backoff when the link is
+/// lost: 30 s doubling to 10 min. Retries scan only the usual channel,
+/// except every 5th, so a missing network costs 0.1 s, not 3.6 s.
+pub fn maybe_autoconnect() {
+    use core::sync::atomic::Ordering;
+    let now = crate::time::uptime_ms();
+    if now < 3000 || USER_OFF.load(Ordering::Relaxed) || !auto_enabled() {
+        return;
+    }
+    {
+        let a = AUTO.lock();
+        if now < a.0 {
+            return;
+        }
+    }
+    let present = match CARD.try_lock() {
+        Some(g) => match g.as_ref() {
+            Some(c) => c.link.is_some(),
+            None => return, // no card
+        },
+        None => return, // busy
+    };
+    if present {
+        let mut a = AUTO.lock();
+        a.1 = 0;
+        a.2 = 0;
+        a.0 = now + 2000;
+        return;
+    }
+    if saved().is_empty() {
+        AUTO.lock().0 = now + 60_000;
+        return;
+    }
+    let attempts = AUTO.lock().2;
+    let log = connect_with("", attempts % 5 == 0);
+    let ok = link_mac().is_some();
+    crate::info!("wifi: automatic connect {}", if ok { "succeeded" } else { "failed" });
+    let mut a = AUTO.lock();
+    if ok {
+        a.1 = 0;
+        a.2 = 0;
+        a.0 = now + 2000;
+    } else {
+        a.1 = if a.1 == 0 { 30_000 } else { (a.1 * 2).min(600_000) };
+        a.2 += 1;
+        a.0 = crate::time::uptime_ms() + a.1;
+        if let Some(l) = log.last() {
+            crate::info!("wifi: next try in {} s ({})", a.1 / 1000, l);
+        }
+    }
+}
+
 /// `wifi disconnect`
 pub fn disconnect_cmd() -> Vec<String> {
+    USER_OFF.store(true, core::sync::atomic::Ordering::Relaxed);
     crate::net::wlan::stop();
     let mut g = CARD.lock();
     match g.as_mut() {
@@ -2067,26 +2344,39 @@ pub fn with_link<R>(f: impl FnOnce(&mut Card) -> R) -> Option<R> {
     Some(f(c))
 }
 
+/// Before a hot deploy or reboot: the card must not keep writing received
+/// frames into memory the next kernel owns. Leaves the network politely.
+pub fn quiesce() {
+    let mut g = CARD.lock();
+    if let Some(c) = g.as_mut() {
+        if c.link.is_some() {
+            c.disconnect();
+        } else {
+            c.stop();
+        }
+    }
+}
+
+/// The link's MAC address while connected (None when not, or busy).
+pub fn link_mac() -> Option<[u8; 6]> {
+    CARD.try_lock()?.as_ref()?.link.as_ref().map(|l| l.own)
+}
+
 /// True while a Wi-Fi command holds the card.
 pub fn busy() -> bool {
     CARD.try_lock().is_none()
 }
 
-/// One line about the connection, if there is one.
-pub fn link_status() -> Option<String> {
+/// Two lines about the connection, if there is one: where and how fast,
+/// then the traffic.
+pub fn link_lines() -> Option<Vec<String>> {
     let g = CARD.try_lock()?;
     let l = g.as_ref()?.link.as_ref()?;
-    Some(format!(
-        "connected to '{}' on channel {} for {} s: rx {} frames, tx {} ({} failed), {} dropped, {} missed beacons",
-        l.bss.ssid,
-        l.bss.channel,
-        (crate::time::uptime_ms() - l.since) / 1000,
-        l.rx_frames,
-        l.tx_frames,
-        l.tx_failed,
-        l.dropped,
-        l.missed_beacons
-    ))
+    Some(alloc::vec![
+        format!("connected to '{}' · channel {} · {} dBm · {}{}", l.bss.ssid, l.bss.channel, l.bss.signal, l.rc.name(), if l.rc.ht { " Mbit/s (HT)" } else { "" }),
+        format!("up {} s · received {} · sent {} ({} failed) · {} dropped", (crate::time::uptime_ms() - l.since) / 1000, l.rx_frames, l.tx_frames, l.tx_failed, l.dropped),
+        format!("{} rate changes · {} missed beacons", l.rate_changes, l.missed_beacons),
+    ])
 }
 
 /// `wifi scan`: the whole bring-up, then only the networks found.
@@ -2144,25 +2434,55 @@ pub fn join_cmd(args: &str) -> Vec<String> {
     let (Some(ssid), Some(secret)) = (it.next(), it.next()) else {
         return alloc::vec!["usage: wifi join <network> <password>".into()];
     };
-    let secret = secret.trim();
+    match save_network(ssid, secret.trim()) {
+        Ok(m) | Err(m) => alloc::vec![m],
+    }
+}
+
+/// Save a network: the password (8-63 characters) or `psk:<64 hex>` becomes
+/// the derived key; the password itself is not kept.
+pub fn save_network(ssid: &str, secret: &str) -> Result<String, String> {
     let key: [u8; 32] = if let Some(h) = secret.strip_prefix("psk:") {
-        match unhex(h).and_then(|v| v.try_into().ok()) {
-            Some(k) => k,
-            None => return alloc::vec!["a psk: key is 64 hexadecimal digits".into()],
-        }
+        unhex(h).and_then(|v| v.try_into().ok()).ok_or("a psk: key is 64 hexadecimal digits")?
     } else {
         if secret.len() < 8 || secret.len() > 63 {
-            return alloc::vec!["a WPA2 password has 8 to 63 characters".into()];
+            return Err("a WPA2 password has 8 to 63 characters".into());
         }
         aios_wlan::crypto::psk(secret.as_bytes(), ssid.as_bytes())
     };
     let mut v = saved();
     v.retain(|(s, _)| s != ssid);
     v.push((String::from(ssid), key));
-    match save_all(&v) {
-        Ok(()) => alloc::vec![format!("saved '{}' (only the derived key is stored, not the password)", ssid)],
-        Err(e) => alloc::vec![format!("could not save: {}", e)],
+    save_all(&v).map_err(|e| format!("could not save: {}", e))?;
+    Ok(format!("saved '{}' (only the derived key is stored, not the password)", ssid))
+}
+
+/// Saved network names, in order (the first is joined automatically).
+pub fn saved_names() -> Vec<String> {
+    saved().into_iter().map(|(s, _)| s).collect()
+}
+
+/// Networks from the last scan: name, channel, signal (dBm), secured.
+pub fn last_scan() -> Vec<(String, u8, i8, bool)> {
+    let Some(g) = CARD.try_lock() else { return Vec::new() };
+    let Some(c) = g.as_ref() else { return Vec::new() };
+    let mut v: Vec<(String, u8, i8, bool)> = Vec::new();
+    for b in &c.networks {
+        if b.ssid.is_empty() {
+            continue;
+        }
+        match v.iter_mut().find(|e| e.0 == b.ssid) {
+            Some(e) if e.2 >= b.signal => {}
+            Some(e) => *e = (b.ssid.clone(), b.channel, b.signal, b.capability & 0x10 != 0),
+            None => v.push((b.ssid.clone(), b.channel, b.signal, b.capability & 0x10 != 0)),
+        }
     }
+    v.sort_by_key(|e| -(e.2 as i32));
+    v
+}
+
+pub fn card_present() -> bool {
+    CARD.lock().is_some()
 }
 
 pub fn forget_cmd(ssid: &str) -> Vec<String> {

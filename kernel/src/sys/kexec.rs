@@ -285,6 +285,8 @@ pub fn boot(image: &[u8]) -> Result<core::convert::Infallible, &'static str> {
     crate::arch::interrupts_disable();
     crate::drivers::xhci::quiesce();
     crate::drivers::ahci::quiesce();
+    crate::net::wlan::stop();
+    crate::drivers::iwl::quiesce();
     crate::net::quiesce();
     for d in &crate::hw::machine().pci {
         let cmd = d.read(0x04);
