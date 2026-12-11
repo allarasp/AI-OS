@@ -7,7 +7,8 @@ entry says what Juku must learn and what it may do.
 
 How it is kept (see CLAUDE.md):
 - When a user-visible feature lands, add or update its entry in the same
-  commit.
+  commit, and its line in the built-in manual
+  (`engine/data/aios_manual.txt`), which Juku retrieves when asked.
 - Three questions per entry: **teach** (facts and examples for its
   training data, `engine/data/`), **tool** (a function Juku may call, with
   its bounds), **permission** (allowed / ask the user first / never).
@@ -69,9 +70,13 @@ the EliteDesk:
 ### Who Juku is (2026-12-10)
 - **Teach**: Juku, the AI of AI-OS, a local open-weight model on this
   CPU, not Claude or ChatGPT; who built AI-OS. The encyclopedia must not
-  answer questions about Juku (fixed in `reflex::lookup_topic`).
+  answer questions about Juku (fixed in `reflex::lookup_topic`). In the
+  manual since 2026-12-11; Juku still embroiders the name's origin.
 
 ### Using AI-OS (2026-12-10)
+- **Done 2026-12-11 (retrieval)**: `engine/data/aios_manual.txt`, the
+  built-in manual in Juku's memory. Every new user-visible feature adds
+  its manual line in the same commit (Estonian key words in brackets).
 - **Teach** the user-facing how-tos as facts and examples: keyboard
   layout (Settings > Keyboard), Wi-Fi (see the Wi-Fi entry), the apps and
   how to open them, the Learning Center, what to check when the internet

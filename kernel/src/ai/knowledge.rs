@@ -39,7 +39,20 @@ fn with_mem<R>(f: impl FnOnce(&mut Memory) -> R) -> R {
     let mut g = MEM.lock();
     if g.is_none() {
         let text = crate::fs::read(data_vol(), MEMORY_PATH).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-        *g = Some(Memory::load(&text));
+        let mut m = Memory::load(&text);
+        // ids of forgotten facts are not reused: versions list learned ids
+        // (the registry is read without the memory lock held)
+        drop(g);
+        let used = versions().iter().flat_map(|v| v.facts.clone()).max().unwrap_or(0);
+        let stats = with_stats(|v| v.iter().map(|x| x.0).filter(|&i| i < aios_engine::memory::MANUAL_ID).max().unwrap_or(0));
+        m.reserve(used.max(stats));
+        g = MEM.lock();
+        if g.is_some() {
+            return f(g.as_mut().unwrap());
+        }
+        // the built-in manual: retrieved like facts, never saved or trained
+        m.facts.extend(aios_engine::memory::manual());
+        *g = Some(m);
     }
     f(g.as_mut().unwrap())
 }
@@ -73,9 +86,10 @@ pub fn propose(text: &str) -> Result<u32, String> {
 }
 
 /// Facts taken from a reference source (an encyclopedia article looked up
-/// for a question): kept as verified facts with the source named, so they
-/// are used in later answers (also offline) and trained like the user's
-/// own. Already known texts are not added twice; at most 300 such facts.
+/// for a question): kept with the source named, so they are used in later
+/// answers (also offline). They are not trained (an article is often off
+/// the question's topic) and are archived when unused for FORGET_DAYS.
+/// Already known texts are not added twice; at most 300 such facts.
 pub fn add_from_source(texts: &[String], source: &str) -> Vec<u32> {
     let n = with_mem(|m| m.facts.iter().filter(|f| f.source.starts_with("Wikipedia")).count());
     if n >= 300 || texts.is_empty() {
@@ -109,17 +123,117 @@ pub fn confirm(id: u32) -> Result<bool, String> {
     Ok(r)
 }
 
-/// Facts for retrieval (all, with ids), cloned.
+/// Records for retrieval (stored facts and the manual), cloned.
 pub fn all_facts() -> Vec<Fact> {
-    facts()
+    with_mem(|m| m.facts.clone())
 }
 
-/// Hybrid retrieval with embeddings computed by the caller's model.
+/// Hybrid retrieval with embeddings computed by the caller's model. The
+/// records it returns count as used (forgetting keeps what is used).
 pub fn search_hybrid(query: &str, q: &[f32], embs: &[(u32, Vec<f32>)], k: usize) -> String {
-    with_mem(|m| {
+    let (text, ids) = with_mem(|m| {
         let hits = m.search_hybrid(query, q, embs, k);
-        Memory::format(&hits)
-    })
+        (Memory::format(&hits), hits.iter().map(|h| h.1.id).collect::<Vec<u32>>())
+    });
+    touch(&ids);
+    text
+}
+
+// ------------------------------------------- usage and forgetting
+
+/// Per record: id, times used, day first seen, day last used (days since
+/// 1970). A separate file, so facts.tsv keeps its format.
+pub const STATS_PATH: &str = "/aios/memory/stats.tsv";
+/// Encyclopedia facts not used for this many days are archived.
+pub const FORGET_DAYS: u32 = 60;
+pub const ARCHIVE_PATH: &str = "/aios/memory/archive.tsv";
+
+static STATS: IrqLock<Option<Vec<(u32, u32, u32, u32)>>> = IrqLock::new(None);
+
+fn today() -> u32 {
+    (crate::time::wall_now() / 86_400) as u32
+}
+
+fn with_stats<R>(f: impl FnOnce(&mut Vec<(u32, u32, u32, u32)>) -> R) -> R {
+    let mut g = STATS.lock();
+    if g.is_none() {
+        let t = crate::fs::read(data_vol(), STATS_PATH).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        *g = Some(
+            t.lines()
+                .filter_map(|l| {
+                    let p: Vec<u32> = l.split('\t').filter_map(|x| x.parse().ok()).collect();
+                    (p.len() == 4).then(|| (p[0], p[1], p[2], p[3]))
+                })
+                .collect(),
+        );
+    }
+    f(g.as_mut().unwrap())
+}
+
+fn save_stats() {
+    let s = with_stats(|v| v.iter().map(|(a, b, c, d)| format!("{}\t{}\t{}\t{}\n", a, b, c, d)).collect::<String>());
+    let _ = write_file(data_vol(), STATS_PATH, s.as_bytes());
+}
+
+/// Records were put into a prompt.
+pub fn touch(ids: &[u32]) {
+    if ids.is_empty() || crate::time::wall_now() < 1_600_000_000 {
+        return;
+    }
+    let d = today();
+    with_stats(|v| {
+        for &id in ids {
+            match v.iter_mut().find(|x| x.0 == id) {
+                Some(x) => {
+                    x.1 += 1;
+                    x.3 = d;
+                }
+                None => v.push((id, 1, d, d)),
+            }
+        }
+    });
+    save_stats();
+}
+
+/// Times used and the last day, per record id.
+pub fn usage(id: u32) -> Option<(u32, u32)> {
+    with_stats(|v| v.iter().find(|x| x.0 == id).map(|x| (x.1, x.3)))
+}
+
+/// Forgetting: encyclopedia facts unused for FORGET_DAYS days move to the
+/// archive (kept as text, out of retrieval). The user's facts and lessons
+/// are never archived. Returns how many were archived.
+pub fn sweep() -> usize {
+    if crate::time::wall_now() < 1_600_000_000 {
+        return 0;
+    }
+    let d = today();
+    let lookups: Vec<Fact> = facts().into_iter().filter(|f| f.kind() == "lookup").collect();
+    let mut old = Vec::new();
+    with_stats(|v| {
+        for f in &lookups {
+            match v.iter().find(|x| x.0 == f.id) {
+                // first seen now: the clock starts today
+                None => v.push((f.id, 0, d, d)),
+                Some(x) if d.saturating_sub(x.3) > FORGET_DAYS => old.push(f.clone()),
+                Some(_) => {}
+            }
+        }
+        v.retain(|x| !old.iter().any(|f| f.id == x.0));
+    });
+    if !old.is_empty() {
+        let vol = data_vol();
+        let mut a = crate::fs::read(vol, ARCHIVE_PATH).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        for f in &old {
+            a.push_str(&format!("{}\t{}\t{}\tarchived on day {}, unused for {} days\n", f.id, f.source.replace('\t', " "), f.text.replace(['\t', '\n'], " "), d, FORGET_DAYS));
+            with_mem(|m| m.remove(f.id));
+        }
+        let _ = write_file(vol, ARCHIVE_PATH, a.as_bytes());
+        let _ = save_mem();
+        crate::info!("memory: {} unused encyclopedia facts archived", old.len());
+    }
+    save_stats();
+    old.len()
 }
 
 fn content_words(s: &str) -> Vec<String> {
@@ -168,13 +282,17 @@ pub fn examples() -> Vec<(String, String)> {
 }
 
 pub fn forget(id: u32) -> Result<bool, String> {
+    if id >= aios_engine::memory::MANUAL_ID {
+        return Err("that is part of the built-in AI-OS manual (docs: engine/data/aios_manual.txt)".into());
+    }
     let r = with_mem(|m| m.remove(id));
     save_mem()?;
     Ok(r)
 }
 
+/// The stored facts (the user's, lookups, lessons), without the manual.
 pub fn facts() -> Vec<Fact> {
-    with_mem(|m| m.facts.clone())
+    with_mem(|m| m.facts.iter().filter(|f| f.kind() != "manual").cloned().collect())
 }
 
 /// Facts relevant to `query` (lexical only), ready for the prompt.
@@ -297,10 +415,11 @@ pub fn learn_state() -> LearnState {
     LEARN.lock().clone()
 }
 
-/// Verified facts that the active adapter has not learned yet.
+/// Trainable facts (`Fact::trainable`: the user's own, confirmed, and
+/// lessons) that the active adapter has not learned yet.
 pub fn unlearned(model: &str) -> Vec<Fact> {
     let known: Vec<u32> = active_version(model).map(|v| v.facts).unwrap_or_default();
-    facts().into_iter().filter(|f| f.verified && !known.contains(&f.id)).collect()
+    facts().into_iter().filter(|f| f.trainable() && !known.contains(&f.id)).collect()
 }
 
 pub fn describe_versions() -> Vec<String> {

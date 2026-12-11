@@ -399,6 +399,9 @@ pub fn cached(question: &str) -> Option<(String, String, String)> {
     if st.recent.iter().rev().find(|e| aios_engine::memory::normalize_question(&e.question) == q && e.tier != "cache").map(|e| e.outcome == "bad").unwrap_or(false) {
         return None;
     }
-    let best = st.recent.iter().rev().filter(fits).find(|e| e.outcome == "good").or_else(|| st.recent.iter().rev().find(fits))?;
+    // only answers the user rated good: an unrated answer of a small model
+    // may be wrong, and replaying it would repeat the mistake (2026-12-10
+    // audit)
+    let best = st.recent.iter().rev().filter(fits).find(|e| e.outcome == "good")?;
     Some((best.id.clone(), best.when.clone(), best.answer.clone()))
 }

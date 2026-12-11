@@ -1,0 +1,34 @@
+# The AI-OS manual for Juku's memory: one entry per line, found by
+# retrieval and put into the prompt (aios_engine::memory, kind "manual").
+# Short and exact: Juku reads them at about 15 tokens/s. Estonian key
+# words in brackets help the search find them for Estonian questions.
+# Keep in step with the code (docs/JUKU_SKILLS.md).
+AI-OS is an operating system written from scratch in Rust that runs directly on this computer, with no Linux or Windows underneath; Juku is its built-in AI (operatsioonisüsteem).
+Juku is the AI of AI-OS: a local open-weight language model (Qwen3 4B) running on this computer's own CPU, privately; it is not Claude or ChatGPT, and it keeps learning on this machine (kes sa oled, kes sind tegi).
+The apps are in the dock at the bottom of the screen: Juku (the console), Browser, Files, Notes, Sheets, Paint, Calculator, Circuits (a game), Monitor, Learning Center and Settings; 'open <app>' in the console also opens one (rakendused, ava).
+To change the keyboard layout, open Settings > Keyboard and pick English (US) or Estonian, or type 'set keyboard=ee' or 'set keyboard=us' in the console (klaviatuur, paigutus, keel).
+On the Estonian keyboard layout AltGr+2 gives @, AltGr+e gives €, AltGr+s gives š and AltGr+z gives ž; the key left of 1 then s or z gives š or ž (eesti klaviatuur).
+To connect to Wi-Fi, open Settings > Wi-Fi, choose the network and type its password; in the console 'wifi scan' lists networks and 'wifi join <network> <password>' joins one (WiFi, traadita võrk, ühenda).
+AI-OS joins a saved Wi-Fi network by itself about 3 seconds after start and again after a lost link; 'wifi disconnect' stops it, 'wifi connect' starts it again (automaatne ühendus).
+Wi-Fi passwords are never stored: only a key derived from the password is kept, and Juku cannot read it (WiFi parool).
+'wifi' shows the Wi-Fi state, 'wifi networks' the saved networks, 'wifi forget <network>' removes one, 'wifi ping' tests the Wi-Fi link (WiFi olek).
+When Ethernet has no cable link, Wi-Fi becomes the main network connection by itself; with a cable, Ethernet is used (võrgukaabel, Ethernet).
+If the internet does not work: 'net' shows the network state (cable or Wi-Fi, address, gateway, DNS), 'ping' tests the path to the router, and 'fetch <host>' tests a web connection; check the cable or Settings > Wi-Fi (internet ei tööta, võrk).
+Settings has the sections Keyboard, Mouse, Date & time, Display, Network, Wi-Fi, Juku and System (seaded, sätted).
+The mouse pointer speed is set in Settings > Mouse; right-click windows, files and the desktop for more actions (hiir, kiirus).
+The time is set from the internet automatically (NTP); the time zone is chosen in Settings > Date & time or with 'set timezone=...' (kell, ajavöönd).
+Restart and shut down are in Settings > System, or 'reboot' and 'shutdown' in the console (taaskäivita, lülita välja).
+Files opens folders on the disk; Notes edits text files; Sheets is a spreadsheet; Paint draws pictures; Calculator calculates; Monitor shows CPU load, temperature and power (failid, märkmed, tabelid, joonistamine).
+The Browser opens web pages: 'open err.ee' or 'open <search words>' in the console (veebilehitseja, brauser).
+The Learning Center shows what Juku learns: training packages, progress, learned versions and Juku's exam (õppekeskus, õppimine).
+To teach Juku a fact, type 'remember <fact>'; 'facts' lists what it knows and 'forget <number>' removes one; facts are used at once and trained into the model when the machine is idle (õpeta, mäleta, unusta).
+Rate Juku's last answer with 'llm good' or 'llm bad': good answers become training examples, bad ones are never reused (hinda vastust).
+Juku's exam tests every learned version on 48 tool-use tasks and keeps the best one active; 'llm exam' shows the scores and 'llm use vN' picks a version by hand (eksam, versioonid).
+Training packages are imported with 'learn import <path>' and learned in the background; 'learn pause' and 'learn resume' control it (treeningpakett).
+'llm' shows Juku's model, 'llm load' loads another model from /aios/models, 'llm bench' measures its speed, 'llm episodes' shows what each request cost in time and energy (mudel, kiirus).
+'status' shows the load, clocks, temperature and power; 'hw' the hardware; 'disks' the disks; 'journal' every change made to the system (olek, temperatuur, riistvara).
+Hardware settings such as CPU turbo are tunables: 'tune' lists them with their allowed ranges and 'tune <key> <value>' changes one, for example 'tune cpu.turbo off'; every change is journaled and can be undone (turbo, protsessor, seadistus).
+Sound: 'sound test' plays a test tone, 'play <file.wav>' plays a file and 'volume <0-100>' sets the volume (heli, helitugevus).
+The console runs JavaScript with 'js <code>' (QuickJS), and 'ls', 'cat', 'write', 'mkdir' and 'rm' work with files (konsool, käsud).
+Remote development: a PC paired with 'tools/aios' can deploy a new kernel over the network; Settings > Juku > Revoke pairing ends it (arendus, kaugühendus).
+This computer is an HP EliteDesk 800 G2 Mini with an Intel Core i5-6500T processor (4 cores), 12 GB of RAM and a 120 GB SATA SSD (arvuti, riistvara).

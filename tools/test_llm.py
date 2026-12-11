@@ -84,7 +84,10 @@ if vm.wait_for(": reflex ", 120) != "ok":
 vm.type("please say hello in one word\n")
 if vm.wait_for(": model", 300) != "ok":
     fails.append("model episode")
-# the same question again: answered from the earlier answer, no model
+# rated good, the same question again: answered from the earlier answer,
+# no model (only answers rated good are reused)
+time.sleep(1)
+vm.type("llm good\n")
 time.sleep(1)
 vm.type("Please say hello, in one word!\n")
 if vm.wait_for(": cache ", 120) != "ok":

@@ -437,3 +437,22 @@ fn exam_practice_is_tool_conversations() {
     let exam: Vec<String> = aios_engine::exam::cases(aios_engine::exam::OS_SKILLS).iter().filter(|c| c.history.is_empty()).map(|c| c.q.clone()).collect();
     assert!(p.iter().all(|t| t.len() > 2 || !exam.iter().any(|q| t[0].1.ends_with(q.as_str()))));
 }
+
+#[test]
+fn memory_kinds_and_manual() {
+    use aios_engine::memory::{manual, Memory, MANUAL_ID};
+    let man = manual();
+    assert!(man.len() >= 25 && man[0].id == MANUAL_ID && man.iter().all(|f| f.kind() == "manual" && !f.trainable()));
+    let mut m = Memory::load("1\t1\tuser\tThe dev port is 7700.\n2\t1\tWikipedia: Paide\tPaide is a town.\n3\t0\tconversation\tThe user likes tea.\n");
+    let k: Vec<&str> = m.facts.iter().map(|f| f.kind()).collect();
+    assert_eq!(k, ["user", "lookup", "proposed"]);
+    assert_eq!(m.facts.iter().filter(|f| f.trainable()).count(), 1, "only the user's own fact is trained");
+    m.facts.extend(man);
+    assert!(!m.save().contains("manual"), "the manual is never saved");
+    // the manual answers how-to questions, also in Estonian
+    let hit = |q: &str| m.search(q, 1, 0.0).first().map(|h| h.1.text.clone()).unwrap_or_default();
+    assert!(hit("How do I change the keyboard layout?").contains("Settings > Keyboard"));
+    assert!(hit("Kuidas ma vahetan klaviatuuri paigutust?").contains("Settings > Keyboard"));
+    assert!(hit("How do I connect to Wi-Fi?").contains("Settings > Wi-Fi"));
+    assert!(hit("Internet ei tööta, mida kontrollida?").contains("'net'"));
+}

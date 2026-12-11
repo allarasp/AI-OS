@@ -42,9 +42,12 @@ EliteDesk where the hardware matters.
 2. Memory first: facts answered from retrieval, an answer cache, searchable
    past conversations (phase B). There already: fact retrieval
    (`knowledge::search_hybrid`), the answer cache, recall of past chats
-   (`agent::recall`). Missing: the typed store of decision 11 (keyword
-   index, small embedding model, links, forgetting) and caching only
-   answers rated good. Done 2026-12-11: Juku's exam (decision 8), first
+   (`agent::recall`). Done 2026-12-11: record kinds (what is trained,
+   what is only retrieved), the built-in AI-OS manual, word-form keyword
+   search, an embedding cache, usage counts and forgetting of unused
+   encyclopedia facts, caching only answers rated good. Missing: lessons
+   from corrections, links between records, a small embedding model (only
+   if retrieval measures poorly). Also done 2026-12-11: Juku's exam (decision 8), first
    version, as the gate that keeps the best adapter active (the 2026-12-10
    audit: v15 was accepted though its tool use fell from 94% to 62%), and
    tool-use practice mixed into package learning.

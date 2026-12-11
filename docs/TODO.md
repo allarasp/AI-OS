@@ -53,10 +53,6 @@ How it is kept (see CLAUDE.md):
   is made active, not after (today a worse version is active for about
   10 minutes until its exam ends). An exam in progress is kept in memory
   only: a reboot or deploy starts that version's exam again. (2026-12-11)
-- **Answer cache keeps unrated answers**: any tool-free model answer is
-  replayed for the same question until someone says `llm bad`, wrong
-  answers included. Cache only answers rated good, or that came out the
-  same twice.
 - **Adapter speed**: with adapter v15 active, chat generation runs at
   5.6-6.4 tok/s and prompts at 14-18 tok/s; without it (`llm bench`) 8.4
   and 24.4. Rank 8 is about 1% of the work, so the cost comes from how it
@@ -75,19 +71,16 @@ How it is kept (see CLAUDE.md):
   word ("How do I connect to Wi-Fi?" got the end of "Mis on AI-OS?").
   Add a guard (n-gram overlap with the last assistant turn: retry with a
   repetition penalty or without that turn).
-- **Encyclopedia tier learns too eagerly**: each lookup stores 3 facts
-  for training, including off-topic articles (the name "Claude" for "are
-  you Claude?", "Student-centered learning" for "Learning Center"). The
-  trigger is tightened now; also store lookup facts only after the user
-  rates the answer good, or keep them out of training by default.
+- **Manual answers still slip**: with the manual retrieved, the how-to
+  answers are right, but Juku still adds details of its own ("Settings >
+  System > CPU settings" for turbo; "made in a 1980s Estonian school").
+  Test with Juku's exam knowledge part, then teach "only what the memory
+  says" for how-tos. (2026-12-11)
+- **Lessons**: `llm bad` plus the user's correction should become a
+  `lesson` record (kind exists, nothing writes it yet), retrieved with
+  similar questions and trained. (2026-12-11)
 - **`llm bench --adapter`**: the benchmark measures the base model only;
   report both, so the adapter's cost is visible.
-- **Stale fact #2 on the EliteDesk** says 8 GB of RAM (it has 12 GB):
-  the training data said 8 GB too (fixed in `engine/data`); the fact is
-  the user's, so correct it with them.
-
-## Hardware
-
 - **NVMe driver** (ROADMAP "Later").
 - **Bluetooth / BLE**: the AC 3168 also has Bluetooth 4.2 (a USB device
   behind the xHCI; needs Intel's Bluetooth firmware loading), then BLE.

@@ -366,8 +366,9 @@ records a `cache` episode. Only standalone questions of three or more
 words qualify, and never ones whose answer depends on time or on this
 machine (words such as now, today, weather, price, my, CPU, täna, praegu,
 ilm, kell: `aios_engine::memory::time_dependent`). Only answers made by the
-model (with at most an encyclopedia lookup) that were not rated bad are
-reused, a rated-good one first; `llm bad` on a cached answer also marks the
+model (with at most an encyclopedia lookup) that the user rated good are
+reused (since 2026-12-11: unrated answers were replayed wrong in the
+audit); `llm bad` on a cached answer also marks the
 answer it reused, so it is not served again. `set ai_cache=off` turns it
 off. A model whose context cannot hold Juku's instructions now chats with a
 one-line version instead of failing.
@@ -397,4 +398,31 @@ perplexity. Two changes:
   trains one of the OS-skills tool conversations (`exam::practice()`: the
   172 training conversations with the model's own checked answers, never
   the exam's cases), in the chat's setting (after the system prompt).
+
+## Juku's memory: kinds, the manual, forgetting (phase B, 2026-12-11)
+
+- **Kinds** (`Fact::kind`, from the source, so `facts.tsv` keeps its
+  format): `user` (stated by the user), `proposed` (picked up in
+  conversation, unconfirmed), `lookup` (encyclopedia), `manual`, `lesson`.
+  Only `user` (confirmed) and `lesson` records are trained
+  (`Fact::trainable`); lookups and the manual are only retrieved.
+- **The AI-OS manual** (`engine/data/aios_manual.txt`): 29 short
+  how-to entries (Wi-Fi, keyboard layout, apps, Settings, learning, the
+  exam, the network checks), retrieved like facts (ids from 1,000,000),
+  never stored or trained, with Estonian key words in brackets for the
+  keyword search. In the audit Juku invented these answers.
+- **Keyword search** matches word forms: a word matches another that
+  starts with it when the shorter has 5 or more letters (klaviatuur /
+  klaviatuuri, network / networks).
+- **Embedding cache**: the records' embeddings (from the loaded model) are
+  kept in `/aios/memory/emb-<model>.bin` by text hash, so a boot does not
+  recompute them.
+- **Usage and forgetting**: retrieval counts uses per record
+  (`/aios/memory/stats.tsv`: id, uses, first day, last day). Once a day,
+  encyclopedia facts unused for 60 days move to `/aios/memory/archive.tsv`.
+  The user's facts and lessons are never archived. `facts` shows each
+  fact's kind and uses.
+- **A small embedding model** (decision 11) is not used yet: the loaded
+  model's embeddings work for a few hundred records; measure retrieval
+  first, then decide.
 

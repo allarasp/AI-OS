@@ -82,7 +82,8 @@ AI-OS switches the plane to 1600x900 at boot (`drivers/igfx.rs`, `gpu`). Usually
 - `docs/JUKU_SKILLS.md`: what Juku must be taught and may use. Every
   user-visible feature (app, setting, command, tool) gets an entry in the
   same commit: what to teach, which tool with which bounds, and the
-  permission (allowed / ask the user / never).
+  permission (allowed / ask the user / never). Also its line in
+  `engine/data/aios_manual.txt` (Juku's built-in manual, retrieved).
 - At the end of each larger job, check both lists before committing.
 
 ## Conventions

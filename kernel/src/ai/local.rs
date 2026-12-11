@@ -31,6 +31,7 @@ pub static PREEMPT: AtomicBool = AtomicBool::new(false);
 pub static LAST_INPUT_MS: AtomicU64 = AtomicU64::new(0);
 static AUTO_TRIED: IrqLock<Vec<u32>> = IrqLock::new(Vec::new());
 static NEXT_AUTO_CHECK: AtomicU64 = AtomicU64::new(0);
+static SWEPT_DAY: AtomicU64 = AtomicU64::new(0);
 
 pub enum Req {
     Load { vol: usize, path: String },
@@ -208,6 +209,11 @@ pub fn maybe_auto_learn() {
         return;
     }
     NEXT_AUTO_CHECK.store(now + 5000, Ordering::Relaxed);
+    // forgetting, once a day (needs the clock from the internet)
+    let day = crate::time::wall_now() / 86_400;
+    if crate::time::wall_now() > 1_600_000_000 && SWEPT_DAY.swap(day, Ordering::Relaxed) != day {
+        super::knowledge::sweep();
+    }
     if crate::sys::config::get("learn_auto").map(|v| v == "off").unwrap_or(false) {
         return;
     }
@@ -756,15 +762,71 @@ fn plain(t: &str) -> String {
         .join("\n")
 }
 
-/// Embeddings of the memory facts for this model (computed when missing).
+fn fnv(parts: &[&[u8]]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for p in parts {
+        for &b in *p {
+            h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+
+/// Embeddings of the memory records (facts and the manual) for this model:
+/// computed once and kept on disk by text hash
+/// (/aios/memory/emb-<model>.bin), so a boot does not recompute them
+/// (about 2 s each on the EliteDesk).
 fn fact_embeddings(pool: &CorePool, l: &mut Loaded) {
     let facts = super::knowledge::all_facts();
     l.embs.retain(|(id, _)| facts.iter().any(|f| f.id == *id));
-    for f in facts {
-        if !l.embs.iter().any(|(id, _)| *id == f.id) {
-            let e = l.m.embed(pool, &f.text);
-            l.embs.push((f.id, e));
+    if facts.iter().all(|f| l.embs.iter().any(|(id, _)| *id == f.id)) {
+        return;
+    }
+    let key = fnv(&[l.m.cfg.name.as_bytes(), &(l.m.file_bytes as u64).to_le_bytes()]);
+    let path = format!("/aios/memory/emb-{:016x}.bin", key);
+    // the file: [text hash u64][n u32][n x f32] ...
+    let mut cache: Vec<(u64, Vec<f32>)> = Vec::new();
+    if let Ok(b) = crate::fs::read(l.vol, &path) {
+        let mut i = 0;
+        while i + 12 <= b.len() {
+            let h = u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+            let n = u32::from_le_bytes(b[i + 8..i + 12].try_into().unwrap()) as usize;
+            i += 12;
+            if i + 4 * n > b.len() {
+                break;
+            }
+            cache.push((h, b[i..i + 4 * n].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()));
+            i += 4 * n;
         }
+    }
+    let mut computed = 0;
+    for f in &facts {
+        if l.embs.iter().any(|(id, _)| *id == f.id) {
+            continue;
+        }
+        let h = fnv(&[f.text.as_bytes()]);
+        let e = match cache.iter().find(|c| c.0 == h) {
+            Some(c) => c.1.clone(),
+            None => {
+                computed += 1;
+                l.m.embed(pool, &f.text)
+            }
+        };
+        l.embs.push((f.id, e));
+    }
+    if computed > 0 {
+        let mut out = Vec::new();
+        for f in &facts {
+            if let Some((_, e)) = l.embs.iter().find(|(id, _)| *id == f.id) {
+                out.extend_from_slice(&fnv(&[f.text.as_bytes()]).to_le_bytes());
+                out.extend_from_slice(&(e.len() as u32).to_le_bytes());
+                for v in e {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        let _ = super::knowledge::write_file(l.vol, &path, &out);
+        crate::info!("memory: {} embeddings computed, {} records cached", computed, facts.len());
     }
 }
 

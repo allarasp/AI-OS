@@ -656,10 +656,23 @@ pub fn run(line: &str) -> Outcome {
         }
         "facts" | "knowledge" => {
             let f = crate::ai::knowledge::facts();
-            let mut v: Vec<String> = f.iter().map(|x| format!("#{} {}{}", x.id, x.text, if x.verified { "" } else { "  (unverified)" })).collect();
+            let mut v: Vec<String> = f
+                .iter()
+                .map(|x| {
+                    let used = crate::ai::knowledge::usage(x.id).map(|u| format!(", used {}x", u.0)).unwrap_or_default();
+                    let kind = match x.kind() {
+                        "user" => "yours",
+                        "proposed" => "unconfirmed: 'facts ok <n>'",
+                        "lookup" => "encyclopedia, not trained",
+                        k => k,
+                    };
+                    format!("#{} {}  ({}{})", x.id, x.text, kind, used)
+                })
+                .collect();
             if v.is_empty() {
                 v.push("no facts yet: 'remember <fact>' teaches the local AI".into());
             }
+            v.push(format!("plus the built-in AI-OS manual ({} entries); unused encyclopedia facts are archived after {} days", aios_engine::memory::manual().len(), crate::ai::knowledge::FORGET_DAYS));
             Outcome::Entries(vec![e(Kind::Ai, "memory", v)])
         }
         "set" => match rest.split_once('=') {

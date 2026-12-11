@@ -6,7 +6,6 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use hashbrown::HashMap;
 
 #[derive(Clone, Debug)]
 pub struct Fact {
@@ -16,6 +15,44 @@ pub struct Fact {
     /// confirmed by the user or by an independent check
     pub verified: bool,
     pub uses: u32,
+}
+
+impl Fact {
+    /// What kind of record this is, from its source: `user` (stated by the
+    /// user), `proposed` (picked up in conversation, unconfirmed until the
+    /// user confirms), `lookup` (from an encyclopedia article), `manual`
+    /// (the built-in AI-OS manual), `lesson` (a correction).
+    pub fn kind(&self) -> &'static str {
+        match self.source.as_str() {
+            "manual" => "manual",
+            "lesson" => "lesson",
+            "conversation" if !self.verified => "proposed",
+            s if s.starts_with("Wikipedia") => "lookup",
+            _ => "user",
+        }
+    }
+    /// Trained into the model by idle learning: what the user stated or
+    /// confirmed, and lessons. Lookups and the manual are only retrieved
+    /// (a lookup is often off-topic; the manual changes with the system).
+    pub fn trainable(&self) -> bool {
+        self.verified && matches!(self.kind(), "user" | "lesson")
+    }
+}
+
+/// The built-in AI-OS manual (`data/aios_manual.txt`): one entry per line,
+/// `#` comments. Retrieved like facts, never stored or trained.
+pub const MANUAL: &str = include_str!("../data/aios_manual.txt");
+/// Manual entries get ids from here on (stored facts stay far below).
+pub const MANUAL_ID: u32 = 1_000_000;
+
+pub fn manual() -> Vec<Fact> {
+    MANUAL
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .enumerate()
+        .map(|(i, l)| Fact { id: MANUAL_ID + i as u32, text: l.into(), source: "manual".into(), verified: true, uses: 0 })
+        .collect()
 }
 
 #[derive(Default)]
@@ -49,6 +86,17 @@ fn words(s: &str) -> Vec<String> {
     out
 }
 
+/// The same word in another form: equal, or one starts with the other and
+/// the shorter has at least 5 letters (Estonian case endings:
+/// klaviatuur/klaviatuuri, paigutus/paigutust; English plurals).
+fn same_word(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let (s, l) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    s.chars().count() >= 5 && l.starts_with(s)
+}
+
 const STOP: &[&str] = &["the", "a", "an", "is", "are", "of", "to", "in", "on", "and", "or", "what", "which", "how", "do", "does", "i", "it", "for", "my", "me", "tell", "that", "this", "be", "can", "with", "from", "by", "at", "as", "its"];
 
 impl Memory {
@@ -61,6 +109,14 @@ impl Memory {
         self.next += 1;
         self.facts.push(Fact { id: self.next, text: t.into(), source: source.into(), verified, uses: 0 });
         self.next
+    }
+
+    /// Never hand out ids up to `id` again (ids of forgotten facts may be
+    /// listed as learned by an adapter version).
+    pub fn reserve(&mut self, id: u32) {
+        if id < MANUAL_ID {
+            self.next = self.next.max(id);
+        }
     }
 
     pub fn remove(&mut self, id: u32) -> bool {
@@ -78,27 +134,19 @@ impl Memory {
         let docs: Vec<Vec<String>> = self.facts.iter().map(|f| words(&f.text)).collect();
         let n = docs.len() as f32;
         let avg = docs.iter().map(|d| d.len()).sum::<usize>() as f32 / n;
-        let mut df: HashMap<&str, f32> = HashMap::new();
-        for d in &docs {
-            let mut seen: Vec<&str> = d.iter().map(|s| s.as_str()).collect();
-            seen.sort_unstable();
-            seen.dedup();
-            for w in seen {
-                *df.entry(w).or_insert(0.0) += 1.0;
-            }
-        }
         let (k1, b) = (1.2f32, 0.75f32);
+        // document frequency of each query word (with the same matching)
+        let df: Vec<f32> = q.iter().map(|w| docs.iter().filter(|d| d.iter().any(|x| same_word(w, x))).count() as f32).collect();
         let mut scored: Vec<(f32, &Fact)> = docs
             .iter()
             .zip(&self.facts)
             .map(|(d, f)| {
                 let mut s = 0.0;
-                for w in &q {
-                    let tf = d.iter().filter(|x| *x == w).count() as f32;
+                for (w, &dfw) in q.iter().zip(&df) {
+                    let tf = d.iter().filter(|x| same_word(w, x)).count() as f32;
                     if tf == 0.0 {
                         continue;
                     }
-                    let dfw = df.get(w.as_str()).copied().unwrap_or(0.0);
                     let idf = libm::logf(1.0 + (n - dfw + 0.5) / (dfw + 0.5));
                     s += idf * tf * (k1 + 1.0) / (tf + k1 * (1.0 - b + b * d.len() as f32 / avg));
                 }
@@ -165,10 +213,11 @@ impl Memory {
         s
     }
 
-    /// One fact per line: `id<TAB>verified<TAB>source<TAB>text`.
+    /// One fact per line: `id<TAB>verified<TAB>source<TAB>text`. The
+    /// built-in manual is not saved.
     pub fn save(&self) -> String {
         let mut s = String::new();
-        for f in &self.facts {
+        for f in self.facts.iter().filter(|f| f.source != "manual") {
             s.push_str(&format!("{}\t{}\t{}\t{}\n", f.id, if f.verified { 1 } else { 0 }, f.source.replace('\t', " "), f.text.replace(['\t', '\n'], " ")));
         }
         s
