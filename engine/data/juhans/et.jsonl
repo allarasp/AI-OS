@@ -1,0 +1,6 @@
+{"q": "Paranda: „Kuigi sadas vihma läksime siiski jalutama.”", "history": [], "tool": null, "arg": [], "result": "", "must": ["vihma, läksime"], "et": true}
+{"q": "Paranda: „Ma ei oskanud midagi ütelda.”", "history": [], "tool": null, "arg": [], "result": "", "must": ["ei osanud"], "et": true}
+{"q": "Muuda lause „Maril on taskulamp” nii, et taskulampe oleks kaks.", "history": [], "tool": null, "arg": [], "result": "", "must": ["kaks taskulampi"], "et": true}
+{"q": "Translate into Estonian: I could not come yesterday because I was ill.", "history": [], "tool": null, "arg": [], "result": "", "must": ["eile", "haige"], "et": true}
+{"q": "Mis on sõna „koer” osastav kääne ainsuses?", "history": [], "tool": null, "arg": [], "result": "", "must": ["koera"], "et": true}
+{"q": "Kirjuta üks lause, kus on koma enne sõna „et”.", "history": [], "tool": null, "arg": [], "result": "", "must": [", et"], "et": true}

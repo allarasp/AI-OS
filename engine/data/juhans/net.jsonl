@@ -1,0 +1,6 @@
+{"q": "What is my IP address?", "history": [], "tool": "system_info", "arg": [], "result": "network: Wi-Fi uplink, address 192.168.1.50/24, gateway 192.168.1.1, DNS 192.168.1.1, signal -52 dBm", "must": ["192.168.1.50"], "et": false}
+{"q": "Internet ei tööta. Mida ma peaksin kontrollima?", "history": [], "tool": "system_info", "arg": [], "result": "network: Ethernet link down (no cable); Wi-Fi: not connected", "must": ["kaabel", "kaablit", "cable", "wi-fi", "wifi"], "et": true}
+{"q": "What does DHCP do?", "history": [], "tool": null, "arg": [], "result": "", "must": ["ip address", "address"], "et": false}
+{"q": "Ping to my router works but no website opens. What is the most likely cause?", "history": [], "tool": null, "arg": [], "result": "", "must": ["dns"], "et": false}
+{"q": "Mis on vaikelüüs (default gateway)?", "history": [], "tool": null, "arg": [], "result": "", "must": ["ruuter", "router", "marsruuter"], "et": true}
+{"q": "Which TCP port does HTTPS use by default?", "history": [], "tool": null, "arg": [], "result": "", "must": ["443"], "et": false}

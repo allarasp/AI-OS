@@ -1,0 +1,6 @@
+{"q": "Why does this fail to compile: let s = String::from(\"a\"); let t = s; println!(\"{}\", s);", "history": [], "tool": null, "arg": [], "result": "", "must": ["moved", "move"], "et": false}
+{"q": "In Rust, how do I return an error from main?", "history": [], "tool": null, "arg": [], "result": "", "must": ["result"], "et": false}
+{"q": "How do I make a struct printable with {:?} in Rust?", "history": [], "tool": null, "arg": [], "result": "", "must": ["derive(debug)"], "et": false}
+{"q": "What does the ? operator do in Rust?", "history": [], "tool": null, "arg": [], "result": "", "must": ["propagat", "early return", "returns early", "return the error", "returns the error"], "et": false}
+{"q": "How do I loop over a Vec in Rust and get the index too?", "history": [], "tool": null, "arg": [], "result": "", "must": ["enumerate"], "et": false}
+{"q": "Mis vahe on Rustis &str ja String vahel?", "history": [], "tool": null, "arg": [], "result": "", "must": ["heap", "kuhja", "kuhi", "laenatud", "viide", "slice", "omanik", "omand"], "et": true}

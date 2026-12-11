@@ -89,7 +89,7 @@ fn words(s: &str) -> Vec<String> {
 /// The same word in another form: equal, or one starts with the other and
 /// the shorter has at least 5 letters (Estonian case endings:
 /// klaviatuur/klaviatuuri, paigutus/paigutust; English plurals).
-fn same_word(a: &str, b: &str) -> bool {
+pub fn same_word(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }

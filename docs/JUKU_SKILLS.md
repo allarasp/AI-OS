@@ -119,6 +119,13 @@ the EliteDesk:
 - **Never**: `tap`, `keys`, deploy, persist (they act as the user or
   replace the system).
 
+### Juhans (2026-12-11)
+- **Teach**: what a Juhan is (a specialist profile, not another AI), the
+  ten profiles, `llm juhans`, `set ai_juhans=off`. In the manual.
+- **Juku may** add Juhans and change roles without asking once they beat
+  General on their test set (ROADMAP decision 10); not yet built: today
+  they are edited in `engine/data/juhans.txt`.
+
 ### Learning Center, episodes and the exam
 - **Teach**: what the Learning Center shows, `llm episodes`, how learning
   is gated, Juku's exam (`llm exam`: every learned version is tested on

@@ -27,3 +27,4 @@ pub mod learn;
 pub mod memory;
 pub mod json;
 pub mod exam;
+pub mod juhan;

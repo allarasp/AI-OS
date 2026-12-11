@@ -52,7 +52,11 @@ EliteDesk where the hardware matters.
    audit: v15 was accepted though its tool use fell from 94% to 62%), and
    tool-use practice mixed into package learning.
 3. Juhans: about 10 specialist profiles with test sets, native routing and
-   prompt caches (phase C).
+   prompt caches (phase C). Done 2026-12-11: ten profiles
+   (`engine/data/juhans.txt`), keyword routing, per-Juhan prompt caches,
+   episodes per Juhan, `llm juhans`; measured against General with v4,
+   networking +17, five others +4, three tie at General's ceiling, testing
+   -8 (archived). See AI_ENGINE.md.
 4. Prompt-lookup, then speculative decoding (phase D).
 5. Executable skills in the QuickJS sandbox (phase E).
 
@@ -378,7 +382,7 @@ dense models larger than RAM (decision 9), pretraining our own model.
 |---|---|---|
 | A | Per-request record: tier, Juhan, energy (RAPL), time, outcome; Learning Center shows Wh per successful task and the share solved without the model | QEMU; real watts on the EliteDesk |
 | B | Retrieval-first facts, the answer cache, searchable past conversations | QEMU, test questions |
-| C | Juhan registry, routing, 10 profiles with test sets, prompt caches | QEMU, test sets |
+| C | Juhan registry, routing, 10 profiles with test sets, prompt caches (done 2026-12-11) | QEMU, test sets |
 | D | Prompt-lookup, then speculative decoding | engine tests; tokens/s and J/token on the EliteDesk |
 | E | Skill library in the QuickJS sandbox | QEMU |
 | F | Learning from verified results, JavaScript first | QEMU; long runs on the EliteDesk |

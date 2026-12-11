@@ -1,0 +1,6 @@
+{"q": "A price rises by 25% and then falls by 20%. What is the overall change?", "history": [], "tool": "calculate", "arg": [], "result": "1.25*0.8 = 1", "must": ["0%", "no change", "unchanged", "0 %", "same as"], "et": false}
+{"q": "Mis on 15% 240-st?", "history": [], "tool": "calculate", "arg": [], "result": "240*15/100 = 36", "must": ["36"], "et": true}
+{"q": "Solve 3x + 7 = 22.", "history": [], "tool": "calculate", "arg": [], "result": "(22-7)/3 = 5", "must": ["x = 5", "x=5"], "et": false}
+{"q": "Kastis on 3 punast ja 2 sinist palli. Võetakse kaks ilma tagasipanekuta. Kui suur on tõenäosus, et mõlemad on sinised?", "history": [], "tool": "calculate", "arg": [], "result": "2/5*1/4 = 0.1", "must": ["1/10", "0.1", "0,1", "10%", "10 %"], "et": true}
+{"q": "What is the median of 11, 13 and 120?", "history": [], "tool": "calculate", "arg": [], "result": "median of 11, 13, 120 = 13", "must": ["13"], "et": false}
+{"q": "What is the square root of 2, to 4 decimals?", "history": [], "tool": "calculate", "arg": [], "result": "sqrt(2) = 1.414213562", "must": ["1.4142"], "et": false}

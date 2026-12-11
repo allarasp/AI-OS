@@ -585,6 +585,57 @@ fn main() {
             }
             println!("\nRESULT  {}  [{} of {} would be reflexes]  {:.0}s  score {}", score.describe(), reflexed, score.n, t0.elapsed().as_secs_f64(), score.to_text());
         }
+        "juhans" => {
+            // aiengine juhans <model> <system_prompt.txt> [--adapter a.gguf] [--only id]
+            // each Juhan's test set answered by `general` and by the Juhan
+            // (its role after the system prompt), with the memory facts the
+            // kernel would retrieve (the built-in manual, keyword search)
+            use aios_engine::{exam, juhan, memory};
+            let m = load(&a[2]);
+            let sys = std::fs::read_to_string(&a[3]).unwrap();
+            let base = sys.trim_start_matches("<|im_start|>system\n").trim_end_matches('\n').trim_end_matches("<|im_end|>").to_string();
+            let lora = a.iter().position(|x| x == "--adapter").map(|i| aios_engine::train::LoraSet::from_gguf(&m, &std::fs::read(&a[i + 1]).unwrap()).unwrap());
+            let ad = lora.as_ref().map(|l| l as &dyn aios_engine::qwen3::Adapter);
+            let only = a.iter().position(|x| x == "--only").and_then(|i| a.get(i + 1)).cloned();
+            let js = juhan::builtin();
+            let mut mem = memory::Memory::default();
+            mem.facts.extend(memory::manual());
+            let t0 = Instant::now();
+            let mut s = m.session(4096);
+            // a system prompt in the session, processed without the adapter
+            let prefix = |s: &mut aios_engine::qwen3::Session, text: &str| -> usize {
+                let ids = m.tok.encode(&format!("<|im_start|>system\n{}<|im_end|>\n", text), true);
+                let common = s.tokens.iter().zip(ids.iter()).take_while(|(x, y)| x == y).count();
+                s.truncate(common);
+                m.forward_with(&pool, s, &ids[common..], false, None).unwrap();
+                ids.len()
+            };
+            let mut table = Vec::new();
+            for (who, j) in js.iter().enumerate().filter(|(_, j)| j.id != "general" && only.as_ref().map(|o| *o == j.id).unwrap_or(true)) {
+                let cases = exam::cases(juhan::tests(&j.id));
+                let mut sc = [exam::Score::default(), exam::Score::default()];
+                let mut routed = 0;
+                for (pass, text) in [base.clone(), juhan::system(&base, j)].iter().enumerate() {
+                    let n = prefix(&mut s, text);
+                    for c in &cases {
+                        let facts = memory::Memory::format(&mem.search(&c.q, 3, 1.0));
+                        s.truncate(n);
+                        let o = exam::run_with(&pool, &m, &mut s, text, ad, c, &facts, &|| false).unwrap();
+                        sc[pass].add(&o);
+                        if pass == 0 && juhan::route(&c.q, &js).0 == who {
+                            routed += 1;
+                        }
+                        let mark = |b: bool| if b { "ok" } else { "--" };
+                        println!("{:<8} {:<7} tool {} fact {} lang {}  {}\n         {}", j.id, if pass == 0 { "general" } else { "juhan" }, mark(o.tool), mark(o.fact.unwrap_or(true)), mark(o.lang), c.q, o.answer.replace('\n', " ").chars().take(200).collect::<String>());
+                    }
+                }
+                table.push(format!("{:<9} general {:>3.0}  juhan {:>3.0}  ({:+.0})  routed here {}/{}", j.id, sc[0].points(), sc[1].points(), sc[1].points() - sc[0].points(), routed, cases.len()));
+            }
+            println!("\nJUHANS ({:.0} s)", t0.elapsed().as_secs_f64());
+            for l in &table {
+                println!("  {}", l);
+            }
+        }
         "agent" => {
             // aiengine agent <model> "<question>"... : tool-calling dry run with
             // stand-in tool results (the kernel prompt and tool list)

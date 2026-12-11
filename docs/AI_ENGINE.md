@@ -308,6 +308,7 @@ llm learn           learn the verified facts now (otherwise: when idle)
 llm versions        learning history; llm rollback
 llm exam            Juku's exam scores per version; llm exam run [vN|base]
 llm use vN|base     make a version (or the model alone) active by hand
+llm juhans          the specialist profiles and what their requests cost
 learn import <path> import a training package; learn: status
 learn pause|resume  pause the package job; learn save; learn use <id>
 open learning       the Learning Center
@@ -318,7 +319,7 @@ Config: `llm_model`, `llm_autoload` (on), `llm_ctx` (4096), `llm_temp` (0.3),
 `ai_route` (local), `home_country` (weather place names), `ai_cores`,
 `learn_auto` (on), `learn_idle_min` (10), `learn_eval_min` (45; or
 `learn_eval_steps` for a fixed step count), `learn_ckpt_min` (20),
-`learn_prof` (off), `ai_exam` (on: examine new versions when idle), `ui_ai` (on: the idle UI core helps), `ui_ai_idle_min` (5).
+`learn_prof` (off), `ai_exam` (on: examine new versions when idle), `ai_juhans` (on), `ui_ai` (on: the idle UI core helps), `ui_ai_idle_min` (5).
 
 The local AI's name is **Juku**, whatever model runs underneath: the chat
 system prompt introduces it (and the model under it), answers are titled
@@ -425,4 +426,37 @@ perplexity. Two changes:
 - **A small embedding model** (decision 11) is not used yet: the loaded
   model's embeddings work for a few hundred records; measure retrieval
   first, then decide.
+
+## Juhans: specialist profiles (phase C, 2026-12-11)
+
+`engine/data/juhans.txt` holds ten profiles: general, AI-OS guide, Rust,
+JavaScript and web, mathematics, networking, electronics and hardware,
+Estonian, research, testing. A Juhan is a role text (how to work in its
+field: which tools, what to check, what never to invent) and keywords in
+English and Estonian (`aios_engine::juhan`).
+
+- **Routing** is native: keyword phrases count 2, words 1; keywords of 4
+  or more letters match longer forms (juku/Jukule), the part before a
+  hyphen counts (CSS-iga); no match or a tie between two specialists means
+  General. A follow-up without topic words stays with the conversation's
+  Juhan; a different specialist starts the conversation afresh (its role
+  changes the system prompt, and re-reading the old turns costs about a
+  minute).
+- **Prompt**: the role goes after Juku's system prompt ("# Your role for
+  this request"), processed without the adapter like the rest of it. The
+  role's tokens (90-110, about 7 s) are processed once and the whole
+  prefix is kept in `/aios/cache/juhan/<hash>.kv` (about 230 MB each,
+  loaded in about 0.6 s); caches of changed prompts are deleted at load.
+- **Episodes** record the Juhan; the answer's title names it ("Juku ·
+  Rust programmer"); `llm juhans` shows requests, answers, ratings, time
+  and Wh per Juhan.
+- **Status**: `status: archived` in the registry: routing skips the
+  Juhan, `llm juhans` still lists it. Results with v4 (2026-12-11):
+  aios 88→92, rust 96→96, web 96→100, math 92→92, net 67→83, hw 75→79,
+  et 79→83, research 100→100, test 79→71 (archived).
+- **Test sets**: `engine/data/juhans/<id>.jsonl` (the exam's format, 5-6
+  cases each). `aiengine juhans <model> <system_prompt.txt> [--adapter a]`
+  answers each set with General and with the Juhan (with the manual facts
+  the kernel would retrieve) and prints both scores: a Juhan that does not
+  beat General is merged or archived (decision 10).
 

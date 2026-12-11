@@ -32,3 +32,4 @@ Sound: 'sound test' plays a test tone, 'play <file.wav>' plays a file and 'volum
 The console runs JavaScript with 'js <code>' (QuickJS), and 'ls', 'cat', 'write', 'mkdir' and 'rm' work with files (konsool, käsud).
 Remote development: a PC paired with 'tools/aios' can deploy a new kernel over the network; Settings > Juku > Revoke pairing ends it (arendus, kaugühendus).
 This computer is an HP EliteDesk 800 G2 Mini with an Intel Core i5-6500T processor (4 cores), 12 GB of RAM and a 120 GB SATA SSD (arvuti, riistvara).
+Juku answers each request through one of its specialist profiles, the Juhans (AI-OS guide, Rust, JavaScript and web, mathematics, networking, electronics and hardware, Estonian, research, testing, general), chosen by the words of the question; 'llm juhans' lists them with their statistics (Juhan, spetsialist).

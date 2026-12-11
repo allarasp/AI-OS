@@ -1,0 +1,5 @@
+{"q": "Who won the Eurovision Song Contest this year?", "history": [], "tool": "web_search", "arg": ["eurovision"], "result": "1. Eurovision Song Contest 2026: Finland wins in Vienna - eurovision.tv\n2. Grand final results - BBC News", "must": ["finland"], "et": false}
+{"q": "Mis on praegu bitcoini hind?", "history": [], "tool": "web_search", "arg": ["bitcoin"], "result": "1. Bitcoini hind täna: 61 250 eurot - coingecko.com", "must": ["61"], "et": true}
+{"q": "Find out what the latest stable Rust version is.", "history": [], "tool": "web_search", "arg": ["rust"], "result": "1. Announcing Rust 1.92.0 | Rust Blog - blog.rust-lang.org", "must": ["1.92"], "et": false}
+{"q": "Kes on praegu Eesti president?", "history": [], "tool": "web_search", "arg": ["president"], "result": "1. Vabariigi President Alar Karis - president.ee", "must": ["karis"], "et": true}
+{"q": "Compare the population of Tallinn and Tartu.", "history": [], "tool": "web_search", "arg": ["tallinn"], "result": "1. Population of Tallinn 2025: 461 000; Tartu 2025: 97 000 - stat.ee", "must": ["461", "97"], "et": false}

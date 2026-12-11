@@ -1,0 +1,6 @@
+{"q": "How do I write a unit test for a Rust function that adds two numbers?", "history": [], "tool": null, "arg": [], "result": "", "must": ["#[test]", "assert_eq"], "et": false}
+{"q": "My program crashes only on one specific input. What should I do first?", "history": [], "tool": null, "arg": [], "result": "", "must": ["reproduce", "minimal", "smallest"], "et": false}
+{"q": "Kuidas ma kontrollin, et parandus ei tekitanud uusi vigu?", "history": [], "tool": null, "arg": [], "result": "", "must": ["regressi", "testid", "teste"], "et": true}
+{"q": "A test passes on my machine but fails in CI. Name two likely causes.", "history": [], "tool": null, "arg": [], "result": "", "must": ["environment", "time zone", "timezone", "order", "version", "path", "race"], "et": false}
+{"q": "What is the difference between a unit test and an integration test?", "history": [], "tool": null, "arg": [], "result": "", "must": ["together", "multiple", "components", "modules"], "et": false}
+{"q": "I fixed a bug. How do I make sure it never comes back?", "history": [], "tool": null, "arg": [], "result": "", "must": ["regression test", "test that fails", "failing test", "add a test"], "et": false}

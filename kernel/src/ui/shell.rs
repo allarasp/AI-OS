@@ -124,6 +124,7 @@ fn llm(rest: &str) -> Outcome {
             };
         }
         "versions" => return card(Kind::Ai, crate::ai::knowledge::describe_versions()),
+        "juhans" | "juhan" => return Outcome::Entries(vec![e(Kind::Ai, "Juhans", crate::ai::juhans::describe())]),
         "exam" | "use" => {
             // llm exam | llm exam run [vN|base] | llm use vN|base
             let model = match local::status().model {

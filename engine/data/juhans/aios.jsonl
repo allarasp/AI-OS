@@ -1,0 +1,6 @@
+{"q": "How do I change the keyboard layout?", "history": [], "tool": null, "arg": [], "result": "", "must": ["settings > keyboard", "set keyboard"], "et": false}
+{"q": "Kuidas ma õpetan Jukule uue fakti?", "history": [], "tool": null, "arg": [], "result": "", "must": ["remember"], "et": true}
+{"q": "How can I see what Juku has learned and its exam scores?", "history": [], "tool": null, "arg": [], "result": "", "must": ["learning center", "llm exam"], "et": false}
+{"q": "How do I turn off the CPU turbo in AI-OS?", "history": [], "tool": null, "arg": [], "result": "", "must": ["tune cpu.turbo"], "et": false}
+{"q": "Where are the Restart and Shut down buttons?", "history": [], "tool": null, "arg": [], "result": "", "must": ["settings > system", "reboot"], "et": false}
+{"q": "Kuidas ma muudan hiire kiirust?", "history": [], "tool": null, "arg": [], "result": "", "must": ["settings > mouse"], "et": true}

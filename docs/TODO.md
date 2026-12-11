@@ -86,6 +86,27 @@ How it is kept (see CLAUDE.md):
   behind the xHCI; needs Intel's Bluetooth firmware loading), then BLE.
   Coexistence with Wi-Fi is already configured (BT_CONFIG). (2026-12-10)
 
+## Juhans (phase C, 2026-12-11)
+
+- Harder test sets for rust, math and research: General already scores
+  96-100 on them, so they cannot show whether the role helps.
+- The testing Juhan is archived (71 vs General 79): rewrite its role
+  (less checklist, more "reproduce, then one failing test") and measure
+  again, or merge it into rust.
+- Juhan evaluation on the device (like the exam, at idle) instead of only
+  `aiengine juhans` on the PC; then Juku may archive and restore Juhans
+  itself (decision 10).
+- Embedding routing only if keyword routing measures poorly on real
+  requests (`llm juhans` shows each Juhan's requests and ratings).
+- The Estonian Juhan's own adapter (decision 10: the first use of adapter
+  training for language) and its dictionary.
+
+## Development tools (flaky)
+
+- test_learnpkg.py "progress after switching back" failed once inside
+  test_all.sh (2026-12-11) and passed alone: the 300 s wait for the second
+  "resumed" line is too tight under load; find what delays it.
+
 ## UI and apps
 
 - **Fonts**: network names in non-Latin scripts show as "????" in

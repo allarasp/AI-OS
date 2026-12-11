@@ -119,6 +119,8 @@ static QSEQ: AtomicU64 = AtomicU64::new(0);
 pub static CANCEL: AtomicBool = AtomicBool::new(false);
 /// conversation kept for follow-up questions (`llm reset` clears it)
 static HISTORY: IrqLock<Vec<Msg>> = IrqLock::new(Vec::new());
+/// The Juhan of the ongoing conversation.
+static LAST_JUHAN: IrqLock<String> = IrqLock::new(String::new());
 
 pub fn status() -> Status {
     let mut s = STATUS.lock().clone();
@@ -676,6 +678,68 @@ Each user message starts with the current time and possibly memory facts in [bra
     format!("{}{}{}", base, chat::tools_block(super::agent::TOOLS), include_str!("../../../engine/data/agent_rules.txt"))
 }
 
+/// Put a Juhan's system prompt into the session, processed without the
+/// adapter like the general one (`warm`). The part after the general
+/// prompt (the role, about 100 tokens, about 7 s) is kept on disk per
+/// prompt in /aios/cache/juhan/, so a switch costs a load (about 0.6 s).
+fn juhan_system(pool: &CorePool, l: &mut Loaded, system: &str) {
+    let text = format!("<|im_start|>system\n{}<|im_end|>\n", system);
+    let ids = l.m.tok.encode(&text, true);
+    if l.s.tokens.len() >= ids.len() && l.s.tokens[..ids.len()] == ids[..] {
+        return;
+    }
+    let key = fnv(&[text.as_bytes(), l.m.cfg.name.as_bytes(), &(l.m.file_bytes as u64).to_le_bytes()]);
+    let path = format!("/aios/cache/juhan/{:016x}.kv", key);
+    if let Ok(d) = crate::fs::read(l.vol, &path) {
+        if l.s.load_prefix(&d, key) && l.s.tokens == ids {
+            return;
+        }
+    }
+    // start from the general prompt when the session no longer holds it
+    let general = l.prefix.as_ref().map(|p| p.2).unwrap_or(0);
+    let mut common = l.s.tokens.iter().zip(ids.iter()).take_while(|(a, b)| a == b).count();
+    if common < general.saturating_sub(8) {
+        if let Some((d, k, _)) = l.prefix.as_ref().map(|p| (p.0.clone(), p.1, p.2)) {
+            if l.s.load_prefix(&d, k) {
+                common = l.s.tokens.iter().zip(ids.iter()).take_while(|(a, b)| a == b).count();
+            }
+        }
+    }
+    l.s.truncate(common);
+    let t0 = ms();
+    set(|s| s.detail = "reading its role".into());
+    if l.m.forward_with(pool, &mut l.s, &ids[common..], false, None).is_err() {
+        l.s.reset();
+        return;
+    }
+    if ids.len() - common > 32 {
+        let _ = crate::fs::mkdir(l.vol, "/aios/cache/juhan");
+        let bytes = l.s.save_prefix(key);
+        let _ = crate::fs::write(l.vol, &path, &bytes);
+        crate::info!("juhan: role prompt ({} tokens) ready in {} ms, cached", ids.len() - common, ms() - t0);
+    }
+}
+
+/// The disk caches of the Juhans' prompts that the current prompts no
+/// longer use (after a change of the prompt, the model or a role).
+fn juhan_cache_cleanup(l: &Loaded) {
+    let base = chat_system(&l.m.cfg.name);
+    let keep: Vec<String> = aios_engine::juhan::builtin()
+        .iter()
+        .map(|j| {
+            let text = format!("<|im_start|>system\n{}<|im_end|>\n", aios_engine::juhan::system(&base, j));
+            format!("{:016x}.kv", fnv(&[text.as_bytes(), l.m.cfg.name.as_bytes(), &(l.m.file_bytes as u64).to_le_bytes()]))
+        })
+        .collect();
+    if let Ok(list) = crate::fs::list(l.vol, "/aios/cache/juhan") {
+        for e in list {
+            if e.name.ends_with(".kv") && !keep.contains(&e.name) {
+                let _ = crate::fs::delete(l.vol, &format!("/aios/cache/juhan/{}", e.name));
+            }
+        }
+    }
+}
+
 /// Process the system prompt right after loading, so the first question
 /// only pays for its own tokens (the chat reuses this cached prefix).
 fn warm(pool: &CorePool, l: &mut Loaded) {
@@ -687,6 +751,7 @@ fn warm(pool: &CorePool, l: &mut Loaded) {
         s.detail = "reading its instructions".into();
     });
     let t0 = ms();
+    juhan_cache_cleanup(l);
     let text = format!("<|im_start|>system\n{}<|im_end|>\n", chat_system(&l.m.cfg.name));
     let ids = l.m.tok.encode(&text, true);
     l.s.reset();
@@ -1057,6 +1122,40 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
     if l.prefix.is_none() && l.m.tok.encode(&system, true).len() + 512 > l.s.ctx {
         system = String::from("You are Juku, the built-in AI of AI-OS. Answer briefly.");
     }
+    // the Juhan for this request (phase C): native routing by keywords; its
+    // role goes after the system prompt, which the session then holds
+    // (processed without the adapter, cached on disk per Juhan)
+    let (juhan_id, juhan_name) = if l.prefix.is_some() && crate::sys::config::get("ai_juhans").map(|v| v != "off").unwrap_or(true) {
+        let js = aios_engine::juhan::builtin();
+        let (mut i, _) = aios_engine::juhan::route(&question, &js);
+        let last = LAST_JUHAN.lock().clone();
+        let earlier = HISTORY.lock().len() > 1;
+        if earlier {
+            match js.iter().position(|j| j.id == last) {
+                // a follow-up with no topic words of its own ("and in
+                // English?") stays with the Juhan of the conversation
+                Some(k) if js[i].id == "general" => i = k,
+                // another specialist: a new topic. The new role changes the
+                // system prompt, so the old turns would be read again (about
+                // a minute for a few turns); start afresh instead
+                Some(k) if k != i => {
+                    let mut h = HISTORY.lock();
+                    let keep = h.pop();
+                    h.clear();
+                    h.extend(keep);
+                    crate::info!("juhan: {} -> {}: a new topic, the conversation starts afresh", last, js[i].id);
+                }
+                _ => {}
+            }
+        }
+        *LAST_JUHAN.lock() = js[i].id.clone();
+        system = aios_engine::juhan::system(&system, &js[i]);
+        juhan_system(pool, l, &system);
+        (js[i].id.clone(), js[i].name.clone())
+    } else {
+        ("general".to_string(), "General".to_string())
+    };
+    let title = if juhan_id == "general" { title } else { format!("Juku · {}  ({}, local)", juhan_name, short_model(&l.m.cfg.name)) };
     let ad = l.adapter.as_ref().map(|a| &a.1 as &dyn aios_engine::qwen3::Adapter);
     let params = if think {
         Params::thinking()
@@ -1102,7 +1201,7 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
             super::set_live(None);
             reset();
             post(Entry::new(Kind::Warn, &title, vec![format!("that message does not fit the {}-token context", l.s.ctx)]));
-            super::episodes::record(meter, super::episodes::Done { tier: "model", juhan: "general", model: &model_name, tools: &tools_used, memory: used_memory, tok_in: new_prompt, tok_out: n, outcome: "error", question: &question, answer: "" });
+            super::episodes::record(meter, super::episodes::Done { tier: "model", juhan: &juhan_id, model: &model_name, tools: &tools_used, memory: used_memory, tok_in: new_prompt, tok_out: n, outcome: "error", question: &question, answer: "" });
             return;
         };
         let common = l.s.tokens.iter().zip(ids.iter()).take_while(|(a, b)| a == b).count().min(ids.len().saturating_sub(1));
@@ -1113,7 +1212,7 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
             Err(e) => {
                 super::set_live(None);
                 post(Entry::new(Kind::Error, &title, vec![e]));
-                super::episodes::record(meter, super::episodes::Done { tier: "model", juhan: "general", model: &model_name, tools: &tools_used, memory: used_memory, tok_in: new_prompt, tok_out: n, outcome: "error", question: &question, answer: "" });
+                super::episodes::record(meter, super::episodes::Done { tier: "model", juhan: &juhan_id, model: &model_name, tools: &tools_used, memory: used_memory, tok_in: new_prompt, tok_out: n, outcome: "error", question: &question, answer: "" });
                 return;
             }
         };
@@ -1284,7 +1383,7 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
         tools.dedup();
         let outcome = if !stopped.is_empty() { "stopped" } else if answer.is_empty() { "no answer" } else { "answered" };
         let tier = if tools.is_empty() { "model" } else { "model+tools" };
-        super::episodes::record(meter, super::episodes::Done { tier, juhan: "general", model: &model_name, tools: &tools, memory: used_memory, tok_in: new_prompt, tok_out: n, outcome, question: &question, answer: &answer });
+        super::episodes::record(meter, super::episodes::Done { tier, juhan: &juhan_id, model: &model_name, tools: &tools, memory: used_memory, tok_in: new_prompt, tok_out: n, outcome, question: &question, answer: &answer });
     }
     *LAST_QA.lock() = Some((question, answer.clone()));
     let mut footer = format!(
@@ -1536,12 +1635,14 @@ fn exam_step(pool: &CorePool, l: &mut Loaded, x: &mut ExamRun) -> bool {
     // the session must start with the system prompt as the chat has it
     // (processed without an adapter)
     let Some((bytes, key, n)) = l.prefix.as_ref().map(|p| (p.0.clone(), p.1, p.2)) else { return true };
-    if l.s.pos < n || l.s.tokens.len() < n {
+    let system = chat_system(&l.m.cfg.name);
+    // (after a Juhan's request the session holds that Juhan's prompt)
+    let want = l.m.tok.encode(&format!("<|im_start|>system\n{}<|im_end|>\n", system), true);
+    if l.s.tokens.len() < n || want.len() < n || l.s.tokens[..n] != want[..n] {
         if !l.s.load_prefix(&bytes, key) {
             return true;
         }
     }
-    let system = chat_system(&l.m.cfg.name);
     // the adapter under test: the active one, a loaded other one, or none
     let ad: Option<&dyn aios_engine::qwen3::Adapter> = if x.v == 0 {
         None
@@ -1706,6 +1807,6 @@ pub fn describe() -> Vec<String> {
             v.push(format!("  {}:{} ({} MB)", vol, p, mb));
         }
     }
-    v.push("commands: llm load [path], llm <question>, llm think <question>, llm stop, llm reset, llm bench, llm unload, llm versions, llm exam [run vN|base], llm use vN|base".into());
+    v.push("commands: llm load [path], llm <question>, llm think <question>, llm stop, llm reset, llm bench, llm unload, llm versions, llm exam [run vN|base], llm use vN|base, llm juhans".into());
     v
 }

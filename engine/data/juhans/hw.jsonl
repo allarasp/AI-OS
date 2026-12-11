@@ -1,0 +1,6 @@
+{"q": "How hot is the CPU right now?", "history": [], "tool": "system_info", "arg": [], "result": "CPU: Intel Core i5-6500T, load 12%, CPU temperature: 47 °C, power 9 W", "must": ["47"], "et": false}
+{"q": "Millise takisti panen 5 V toitega LED-ile, kui LED vajab 2 V ja 20 mA?", "history": [], "tool": "calculate", "arg": [], "result": "(5-2)/0.02 = 150", "must": ["150"], "et": true}
+{"q": "How much RAM does this computer have?", "history": [], "tool": "system_info", "arg": [], "result": "memory: 12156 MB total, 8655 MB free", "must": ["12"], "et": false}
+{"q": "What does a capacitor do in a power supply?", "history": [], "tool": null, "arg": [], "result": "", "must": ["smooth", "ripple", "filter"], "et": false}
+{"q": "Kui suurt voolu tarbib 60 W lamp 230 V võrgus?", "history": [], "tool": "calculate", "arg": [], "result": "60/230 = 0.2608695652", "must": ["0.26", "0,26", "260 ma", "261 ma"], "et": true}
+{"q": "What is the difference between SATA and NVMe SSDs?", "history": [], "tool": null, "arg": [], "result": "", "must": ["pcie", "pci express", "pci-e"], "et": false}

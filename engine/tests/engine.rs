@@ -456,3 +456,52 @@ fn memory_kinds_and_manual() {
     assert!(hit("How do I connect to Wi-Fi?").contains("Settings > Wi-Fi"));
     assert!(hit("Internet ei tööta, mida kontrollida?").contains("'net'"));
 }
+
+#[test]
+fn juhan_routing() {
+    use aios_engine::juhan::{builtin, route, tests};
+    let js = builtin();
+    assert_eq!(js.len(), 10);
+    assert!(js.iter().all(|j| j.id == "general" || (!j.role.is_empty() && !j.keywords.is_empty())));
+    let cases = [
+        ("How do I change the keyboard layout?", "aios"),
+        ("Kuidas ma õpetan Jukule uue fakti?", "aios"),
+        ("Where is the Learning Center?", "aios"),
+        ("Why does the borrow checker complain about my struct?", "rust"),
+        ("How do I add serde to my cargo project?", "rust"),
+        ("How do I parse JSON in JavaScript?", "web"),
+        ("Kuidas teha CSS-iga keskele joondatud div?", "web"),
+        ("Mis on 15% 240-st, arvuta palun", "math"),
+        ("What is the probability of two sixes?", "math"),
+        ("Solve the equation 3x + 7 = 22", "math"),
+        ("Internet ei tööta, ruuter vilgub", "net"),
+        ("What is my IP address?", "net"),
+        ("Why is my Wi-Fi signal so weak?", "net"),
+        ("How hot is the CPU right now?", "hw"),
+        ("Millise takisti panen LED-ile?", "hw"),
+        ("Paranda mu lause grammatika", "et"),
+        ("Translate this into Estonian please", "et"),
+        ("Find out the latest news about Tallinn", "research"),
+        ("Kes on Eesti president?", "research"),
+        ("My test fails in CI but passes locally", "general"),
+        ("Tere!", "general"),
+        ("Write me a short poem about winter", "general"),
+        ("Räägi üks nali", "general"),
+    ];
+    let mut wrong = Vec::new();
+    for (q, want) in cases {
+        let got = &js[route(q, &js).0].id;
+        if got != want {
+            wrong.push(format!("{} -> {} (want {})", q, got, want));
+        }
+    }
+    assert!(wrong.is_empty(), "{:#?}", wrong);
+    // each active Juhan's own test questions route to it
+    for j in js.iter().filter(|j| j.id != "general") {
+        let cases = aios_engine::exam::cases(tests(&j.id));
+        assert!(cases.len() >= 5, "{} has a test set", j.id);
+        for c in cases.iter().filter(|_| j.status != "archived") {
+            assert_eq!(js[route(&c.q, &js).0].id, j.id, "{}", c.q);
+        }
+    }
+}

@@ -100,12 +100,20 @@ pub fn grade(c: &Case, call: Option<&str>, answer: &str) -> Outcome {
 /// tokens are replaced. None when `stop` asked to stop.
 #[allow(clippy::too_many_arguments)]
 pub fn run(pool: &dyn Pool, m: &Model, s: &mut Session, system: &str, ad: Option<&dyn Adapter>, c: &Case, stop: &dyn Fn() -> bool) -> Option<Outcome> {
+    run_with(pool, m, s, system, ad, c, "", stop)
+}
+
+/// `run` with memory facts in the user's message, as the kernel puts them
+/// (`[now]`, `[facts]`, the language hint, the question).
+#[allow(clippy::too_many_arguments)]
+pub fn run_with(pool: &dyn Pool, m: &Model, s: &mut Session, system: &str, ad: Option<&dyn Adapter>, c: &Case, facts: &str, stop: &dyn Fn() -> bool) -> Option<Outcome> {
     let lang = if crate::reflex::is_estonian(&c.q) { "[The user writes in Estonian: answer in Estonian.]\n" } else { "" };
     let mut msgs = alloc::vec![Msg::new("system", system)];
     for (role, text) in &c.history {
         msgs.push(Msg::new(role, &if role == "user" { format!("{}{}", NOW, text) } else { text.clone() }));
     }
-    msgs.push(Msg::new("user", &format!("{}{}{}", NOW, lang, c.q)));
+    let facts = if facts.trim().is_empty() { String::new() } else { format!("[{}]\n", facts.trim_end()) };
+    msgs.push(Msg::new("user", &format!("{}{}{}{}", NOW, facts, lang, c.q)));
     let calltok = chat::call_tokens(&m.tok);
     let foreign = chat::foreign_tokens(&m.tok);
     let ban_foreign = !c.q.chars().any(chat::foreign_script);

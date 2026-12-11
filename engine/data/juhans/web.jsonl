@@ -1,0 +1,6 @@
+{"q": "How do I parse a JSON string in JavaScript?", "history": [], "tool": null, "arg": [], "result": "", "must": ["json.parse"], "et": false}
+{"q": "Kuidas JavaScriptis numbrite massiivi kasvavalt sorteerida?", "history": [], "tool": null, "arg": [], "result": "", "must": ["a - b", "a-b"], "et": true}
+{"q": "In JavaScript, what is the difference between let and const?", "history": [], "tool": null, "arg": [], "result": "", "must": ["reassign", "re-assign", "cannot be changed", "can't be changed"], "et": false}
+{"q": "How do I center a div horizontally with CSS?", "history": [], "tool": null, "arg": [], "result": "", "must": ["margin: 0 auto", "margin:0 auto", "justify-content", "margin-left: auto"], "et": false}
+{"q": "Can I use fetch() in the AI-OS js command?", "history": [], "tool": null, "arg": [], "result": "", "must": ["quickjs", "not available", "no fetch", "does not have", "doesn't have", "not supported"], "et": false}
+{"q": "Write a JavaScript function that reverses a string.", "history": [], "tool": null, "arg": [], "result": "", "must": [".reverse()"], "et": false}
