@@ -310,6 +310,9 @@ llm exam            Juku's exam scores per version; llm exam run [vN|base]
 llm use vN|base     make a version (or the model alone) active by hand
 llm juhans          the specialist profiles and what their requests cost
 llm spec [n]        prompt lookup measured on n exam cases (plain, then on)
+skills              the skills (built in and Juku's), their tests and uses
+skills test|show NAME|add PATH|learn|archive NAME
+math <expression>   math.js: units, derivatives, simplify, matrices
 learn import <path> import a training package; learn: status
 learn pause|resume  pause the package job; learn save; learn use <id>
 open learning       the Learning Center
@@ -320,7 +323,7 @@ Config: `llm_model`, `llm_autoload` (on), `llm_ctx` (4096), `llm_temp` (0.3),
 `ai_route` (local), `home_country` (weather place names), `ai_cores`,
 `learn_auto` (on), `learn_idle_min` (10), `learn_eval_min` (45; or
 `learn_eval_steps` for a fixed step count), `learn_ckpt_min` (20),
-`learn_prof` (off), `ai_exam` (on: examine new versions when idle), `ai_juhans` (on), `ai_lookup` (on: prompt lookup decoding), `ui_ai` (on: the idle UI core helps), `ui_ai_idle_min` (5).
+`learn_prof` (off), `ai_exam` (on: examine new versions when idle), `ai_juhans` (on), `ai_guess` (on: prompt lookup decoding; `ai_lookup` is the encyclopedia), `ai_skills` (on: tier-2 skills), `ai_skill_learn` (on: learn skills at idle), `ui_ai` (on: the idle UI core helps), `ui_ai_idle_min` (5).
 
 The local AI's name is **Juku**, whatever model runs underneath: the chat
 system prompt introduces it (and the model under it), answers are titled
@@ -479,7 +482,7 @@ model agrees with.
   near-ties. Fixed (same arithmetic in both, no speed change measured);
   adapters use direct dot products below `train::SMALL_BATCH` (16), so a
   check pass holds at most 14 guesses. `aiengine batchdiff` shows it.
-- **Prompt lookup** (on in chat and the exam; `ai_lookup=off`): when the
+- **Prompt lookup** (on in chat and the exam; `ai_guess=off`): when the
   last 4..2 tokens occurred earlier in the conversation (system prompt,
   facts, tool results, quoted text), guess what followed them. Guess length
   adapts (2..10: longer while all are kept, halved when none are). The
@@ -492,4 +495,60 @@ model agrees with.
   lookup): on the PC 998 -> 436 passes of the 4B, but 0.98x: the draft's
   own tokens cost what was saved (44% of guesses kept; a base 0.6B predicts
   the 4B with its adapter poorly). Not used in the kernel.
+
+## Skills and the computation engine (phase E, 2026-12-12)
+
+**Skills** (`aios_engine::skill`, kernel `ai::skills`) are tier 2 of the
+cascade: small JavaScript programs with tests that answer a kind of
+question without the language model (about 5 ms, about 40 mJ, against a
+minute and about 1 Wh for the model).
+
+- **Format**: a `.js` file with `// name:`, `// description:`,
+  `// keywords:`, `// params:`, `// source:` and `// test:` lines (each an
+  expression that must be `true`); `run(args, lang, now)` returns the
+  answer text; `match(question)` (optional) returns the arguments or null.
+  The prelude (`data/skills/_prelude.js`: norm, num, fmt, money, N) comes
+  first.
+- **Built in** (`engine/data/skills/`, 45 tests): percent_of,
+  percent_change, vat (24%), convert_units, days_until, ohms_law (also an
+  LED's series resistor). `node tools/skills_check.mjs` runs their tests on
+  the PC; `skills test` in AI-OS's QuickJS; the engine test checks the
+  generated scripts in Node.
+- **Sandbox**: a fresh QuickJS runtime per call on the UI core, no natives
+  (no files, network or settings), 16 MB, 1.5 s.
+- **Use**: chat asks the skills first (`skill_answer` on the UI core); a
+  skill whose `match` recognises the question answers ("answered by the
+  skill 'vat' in 5 ms, without the language model", episode tier `skill`).
+  Otherwise the skills whose keywords fit are listed in the prompt and the
+  model may call `run_skill` (numbers given as strings are converted).
+- **Juku's own skills** (`/aios/skills/<name>.js`, `skills archive` moves
+  them to `/aios/skills/archive`; a replaced one is kept in
+  /aios/history; built-in names cannot be taken):
+  - `save_skill` when the user asks: fields name, description, keywords,
+    params, code (a bare function body becomes run()), tests. Saved only
+    if every test passes; a failing test says what run() returned, and the
+    model may fix and retry twice. Measured: the 4B writes correct code but
+    often wrong expected numbers in its tests (BMI: right formula, tests
+    expecting 28.6 instead of 22.9): the check refuses such a skill.
+  - **Learned at idle** (`skills learn` now; otherwise after
+    `learn_idle_min` idle minutes, at most every 6 hours): a question shape
+    (numbers as #) the model answered at least 3 times, not rated bad,
+    that no skill answers, tried at most 3 times
+    (`/aios/skills/attempts.tsv`). AI-OS makes `match()` from the shape
+    (exactly that wording; its numbers are x1, x2, ...); the model (no
+    adapter) writes only name, description and `run(a, lang)`; the tests
+    come from the earlier answers (match recognises each question, run
+    gives the number the model gave, a joke is not matched). A first
+    version that asked the model for the whole file failed: it repeated a
+    regex fragment until the token limit.
+- **Exam**: with run_skill and save_skill in the tool list, v4 scores 93
+  (92 before; tool 94%).
+
+**Computation engine**: math.js 15.3.0 (`third_party/mathjs`, Apache-2.0,
+654 KB) in one QuickJS runtime kept on the UI core (loaded on first use,
+232 ms on the EliteDesk; 96 MB, 3 s per evaluation; a busy flag instead of
+a lock, so interrupts stay on). `calculate` tries the native calculator
+first and math.js for the rest: units (5 inch to cm), derivative('x^3',
+'x'), simplify, matrices, complex and big numbers. `math <expr>` in the
+console.
 

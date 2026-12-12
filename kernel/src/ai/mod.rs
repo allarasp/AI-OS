@@ -13,6 +13,8 @@ pub mod cores;
 pub mod episodes;
 pub mod exam;
 pub mod juhans;
+pub mod skills;
+pub mod compute;
 pub mod knowledge;
 pub mod local;
 pub mod packages;

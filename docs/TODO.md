@@ -113,6 +113,24 @@ How it is kept (see CLAUDE.md):
 - Q4_K/Q6_K/Q8_0 are exact alone vs batched; other weight types (Q5_K,
   F16 models) are not checked yet (`aiengine batchdiff <model>`).
 
+## Skills (phase E, 2026-12-12)
+
+- Skills made in chat fail mostly on the model's own expected numbers:
+  let save_skill compute an expected value with calculate first, or offer
+  the user "run() gives 22.9 for 70 kg / 175 cm: keep it?".
+- Learned skills match only the exact wording of their shape: merge
+  shapes that differ in a word ("what is"/"what's"), and an Estonian
+  shape with an English one when run() gives the same numbers.
+- Skills used rarely or rated bad (an episode of tier skill rated bad)
+  should be archived by the daily sweep, like facts.
+- The repetition guard (decoding): the model repeated a regex fragment
+  until the token limit when writing a whole skill.
+- math.js for skills too (a skill may call math.evaluate), once a skill
+  needs it.
+- A learned skill's wording is not checked, only its numbers: the first
+  one (poweranswer) says "5 korda 4 korda on 625" in Estonian. Check the
+  Estonian sentence (the Estonian Juhan, or a fixed template per language).
+
 ## Development tools (flaky)
 
 - test_learnpkg.py "progress after switching back" failed once inside

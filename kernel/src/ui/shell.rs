@@ -339,6 +339,57 @@ pub fn run(line: &str) -> Outcome {
                 Err(er) => card(Kind::Error, vec![er]),
             }
         }
+        "math" => {
+            // math.js: units, derivatives, simplification, matrices
+            let card = |k: Kind, l: Vec<String>| Outcome::Entries(vec![e(k, "math", l)]);
+            if rest.trim().is_empty() {
+                return card(Kind::Warn, vec!["usage: math <expression>, e.g. math 5 inch to cm, math derivative('x^3', 'x')".into()]);
+            }
+            match crate::ai::compute::evaluate(rest.trim()) {
+                Ok(v) => card(Kind::Good, vec![format!("{} = {}", rest.trim(), v)]),
+                Err(er) => card(Kind::Error, vec![er]),
+            }
+        }
+        "skills" | "skill" => {
+            // skills | skills test | skills show NAME | skills add PATH | skills archive NAME
+            use crate::ai::skills as sk;
+            let (sub, arg) = rest.trim().split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((rest.trim(), ""));
+            let card = |k: Kind, l: Vec<String>| Outcome::Entries(vec![e(k, "skills", l)]);
+            match sub {
+                "" | "list" => Outcome::Entries(vec![e(Kind::Ai, "skills", sk::describe())]),
+                "test" => {
+                    let mut lines = Vec::new();
+                    let mut bad = 0;
+                    for s in sk::all() {
+                        match sk::test(&s) {
+                            Ok(n) => lines.push(format!("{}: {} tests pass", s.name, n)),
+                            Err(er) => {
+                                bad += 1;
+                                lines.push(format!("{}: FAILED {}", s.name, er));
+                            }
+                        }
+                    }
+                    card(if bad == 0 { Kind::Good } else { Kind::Error }, lines)
+                }
+                "show" => match sk::find(arg) {
+                    Some(s) => card(Kind::Ai, s.code.lines().map(String::from).collect()),
+                    None => card(Kind::Warn, vec![format!("no skill '{}'", arg)]),
+                },
+                "add" => match crate::fs::read(0, arg).map_err(String::from).and_then(|b| sk::save(&String::from_utf8_lossy(&b), &format!("the user, from {}", arg))) {
+                    Ok(m) => card(Kind::Good, vec![m]),
+                    Err(er) => card(Kind::Warn, vec![er]),
+                },
+                "learn" => match crate::ai::local::submit(crate::ai::local::Req::SkillLearn) {
+                    Ok(_) => card(Kind::Ai, vec!["looking for a kind of question to turn into a skill (the result comes as a card; a few minutes)".into()]),
+                    Err(er) => card(Kind::Warn, vec![er]),
+                },
+                "archive" | "forget" => match sk::archive(arg) {
+                    Ok(m) => card(Kind::Good, vec![m]),
+                    Err(er) => card(Kind::Warn, vec![er]),
+                },
+                _ => card(Kind::Warn, vec!["usage: skills [test | show NAME | add PATH | learn | archive NAME]".into()]),
+            }
+        }
         "js" => {
             // a fresh engine per command; `js test` runs the self-test
             let card = |k: Kind, l: Vec<String>| Outcome::Entries(vec![e(k, "javascript", l)]);

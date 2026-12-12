@@ -119,12 +119,24 @@ the EliteDesk:
 - **Never**: `tap`, `keys`, deploy, persist (they act as the user or
   replace the system).
 
+### Skills and math.js (2026-12-12)
+- **Teach**: what a skill is (a small tested program answering a kind of
+  question at once), the built-in ones, `skills`, `skills test`,
+  `skills learn`, `skills archive NAME`, `set ai_skills=off`; `math <expr>`
+  and what calculate can do (units, derivatives, simplify, matrices). In
+  the manual.
+- **Juku may** run skills (run_skill), save new ones when the user asks
+  (save_skill) and learn them at idle, without asking, as long as all their
+  tests pass (the user's decision, 2026-12-09); never replace a built-in
+  skill; archiving its own skills is the user's command.
+- **Sandbox**: no files, network or settings; 16 MB and 1.5 s per call.
+
 ### Prompt lookup (2026-12-12)
 - **Teach**: answers can be written faster by guessing tokens from the
   conversation; the text is the same as without; the footer says how many
-  tokens were guessed; `set ai_lookup=off`; `llm spec` measures it. In the
+  tokens were guessed; `set ai_guess=off`; `llm spec` measures it. In the
   manual.
-- **Juku may** not change `ai_lookup` itself (a speed setting of the user's).
+- **Juku may** not change `ai_guess` itself (a speed setting of the user's).
 
 ### Juhans (2026-12-11)
 - **Teach**: what a Juhan is (a specialist profile, not another AI), the

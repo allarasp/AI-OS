@@ -190,7 +190,7 @@ impl Tokenizer {
         let id = |k: &str| g.u(k).map(|v| v as u32);
         let eos = id("tokenizer.ggml.eos_token_id").unwrap_or(0);
         let mut eot = vec![eos];
-        for name in ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end_of_text|>"] {
+        for name in ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end_of_text|>", "<|im_start|>"] {
             if let Some(&t) = enc.get(name) {
                 if !eot.contains(&t) {
                     eot.push(t);

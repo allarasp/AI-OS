@@ -24,7 +24,9 @@ pub const TOOLS: &str = r#"{"type":"function","function":{"name":"web_search","d
 {"type":"function","function":{"name":"write_file","description":"Create or replace a text file (the old version is kept in /aios/history).","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}}
 {"type":"function","function":{"name":"make_note","description":"Save a note for the user (shopping list, reminder, idea) and show it in the Notes app. Put the whole note text in text.","parameters":{"type":"object","properties":{"text":{"type":"string"},"name":{"type":"string","description":"optional short file name"}},"required":["text"]}}}
 {"type":"function","function":{"name":"remember","description":"Save a lasting fact the user told you about themselves, their preferences or this computer, or a correction of something you got wrong. Write it as one complete sentence.","parameters":{"type":"object","properties":{"fact":{"type":"string"}},"required":["fact"]}}}
-{"type":"function","function":{"name":"calculate","description":"Evaluate an arithmetic expression exactly, e.g. 17*23 or (1200-350)/12 or 2^10. Use it for every calculation.","parameters":{"type":"object","properties":{"expression":{"type":"string"}},"required":["expression"]}}}
+{"type":"function","function":{"name":"calculate","description":"Evaluate a math expression exactly, e.g. 17*23, (1200-350)/12, 2^10, sqrt(2), 5 inch to cm, derivative('x^3', 'x'), simplify('2x+3x'), det([[1,2],[3,4]]). Use it for every calculation.","parameters":{"type":"object","properties":{"expression":{"type":"string"}},"required":["expression"]}}}
+{"type":"function","function":{"name":"run_skill","description":"Run one of your tested skills (exact and instant). The skills that fit are listed with the question.","parameters":{"type":"object","properties":{"name":{"type":"string"},"args":{"type":"object"}},"required":["name","args"]}}}
+{"type":"function","function":{"name":"save_skill","description":"Save a new skill when the user asks you to make one. code is JavaScript defining function run(args, lang, now) that returns the answer as text (args is an object, lang is en or et). tests are at least two JavaScript expressions that must be true, e.g. run({weight: 70, height: 175}, \"en\").includes(\"22.9\"). It is saved only if all tests pass; tell the user the result.","parameters":{"type":"object","properties":{"name":{"type":"string","description":"a-z, 0-9 and _"},"description":{"type":"string"},"keywords":{"type":"string","description":"comma-separated words that questions for it contain"},"params":{"type":"string","description":"the arguments, e.g. {\"weight\": \"kg\", \"height\": \"cm\"}"},"code":{"type":"string"},"tests":{"type":"array","items":{"type":"string"}}},"required":["name","description","code","tests"]}}}
 {"type":"function","function":{"name":"system_setting","description":"See or change this computer's hardware settings (CPU power and speed, timers). action list shows every setting with its value and allowed range; action set changes one (bounded by the kernel, logged, undoable). Give a short reason.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["list","set"]},"key":{"type":"string"},"value":{"type":"string"},"reason":{"type":"string"}},"required":["action"]}}}"#;
 
 /// Short status line for each tool, shown while it runs.
@@ -42,6 +44,8 @@ pub fn activity(name: &str) -> &'static str {
         "system_setting" => "checking system settings",
         "encyclopedia" => "looking it up",
         "calculate" => "calculating",
+        "run_skill" | "skill_answer" => "running a skill",
+        "save_skill" => "testing a new skill",
         _ => "using a tool",
     }
 }
@@ -57,6 +61,8 @@ static RES: IrqLock<Option<(u64, String)>> = IrqLock::new(None);
 static NEXT: AtomicU64 = AtomicU64::new(1);
 /// Lines for the chat log, written by the UI core.
 static LOG: IrqLock<Vec<String>> = IrqLock::new(Vec::new());
+/// The language of the current question, for run_skill ("en"/"et").
+static SKILL_LANG: IrqLock<String> = IrqLock::new(String::new());
 
 /// On an AI core: run a tool on the UI core and wait for its result.
 /// `stop` is polled so a cancelled request does not hang the leader.
@@ -137,11 +143,69 @@ pub fn poll() {
             crate::sys::task::spawn("llm-weather", async move { reply(c.id, weather(&p, et, short).await) });
         }
         "system_info" => reply(c.id, system_info()),
+        // tier 2 (chat, before the model): a skill's answer, or the skills
+        // that fit as hints
+        "skill_answer" => {
+            let (q, lang) = (s("q"), s("lang"));
+            *SKILL_LANG.lock() = lang.clone();
+            let out = match super::skills::answer(&q, &lang) {
+                Some((name, a)) => format!("{{\"skill\":{},\"answer\":{}}}", crate::sys::model::esc(&name), crate::sys::model::esc(&a)),
+                None => {
+                    let h: Vec<String> = super::skills::hints(&q).iter().map(|x| crate::sys::model::esc(x)).collect();
+                    format!("{{\"hints\":[{}]}}", h.join(","))
+                }
+            };
+            reply(c.id, out)
+        }
+        // learning skills at idle (local.rs): the candidate, the result
+        "skill_candidate" => reply(c.id, super::skills::candidate()),
+        "skill_learn" => {
+            let shape = s("shape");
+            let ex: Vec<(String, String)> = args
+                .get("examples")
+                .map(|e| e.arr().iter().filter_map(|x| Some((x.get("q")?.str()?.to_string(), x.get("a")?.str()?.to_string()))).collect())
+                .unwrap_or_default();
+            let code = args.get("code").and_then(|n| n.str()).unwrap_or("").to_string();
+            let out = match super::skills::learn(&code, &ex, &shape) {
+                Ok(m) => {
+                    post(Entry::new(Kind::Ai, "Juku learned a skill", vec![m.clone(), format!("from questions like \"{}\"; it now answers them without the language model ('skills' lists them, 'skills archive NAME' removes one)", shape)]));
+                    m
+                }
+                Err(e) => format!("error: {}", e),
+            };
+            crate::info!("skills: learning \"{}\": {}", shape, out);
+            super::skills::attempted(&shape, &out);
+            reply(c.id, out)
+        }
+        "run_skill" => {
+            let raw = args.get("args").map(|a| a.raw(&c.args).to_string()).unwrap_or_else(|| "{}".into());
+            let lang = SKILL_LANG.lock().clone();
+            reply(c.id, super::skills::run(&s("name"), &raw, if lang.is_empty() { "en" } else { &lang }))
+        }
+        "save_skill" => {
+            let tests: Vec<String> = args.get("tests").map(|t| t.arr().iter().filter_map(|x| x.str().map(String::from)).collect()).unwrap_or_default();
+            let code = super::skills::assemble(&s("name"), &s("description"), &s("keywords"), &s("params"), &tests, args.get("code").and_then(|n| n.str()).unwrap_or(""));
+            crate::info!("skills: save_skill asked for:\n{}", code.chars().take(3000).collect::<String>());
+            let out = match super::skills::save(&code, &format!("Juku, asked in chat on {}", now_text().unwrap_or_default())) {
+                Ok(m) => {
+                    post(Entry::new(Kind::Ai, "Juku made a skill", vec![m.clone(), "'skills' lists the skills; 'skills archive NAME' removes one".into()]));
+                    m
+                }
+                Err(e) => format!("error: the skill was NOT saved: {}", e),
+            };
+            crate::info!("skills: save_skill: {}", out);
+            reply(c.id, out)
+        }
         "calculate" => {
-            let e = s("expression").replace(['x', '×'], "*").replace('÷', "/").replace(',', ".");
+            // the native calculator first (instant); math.js for the rest
+            let raw = s("expression");
+            let e = raw.replace(['x', '×'], "*").replace('÷', "/").replace(',', ".");
             reply(c.id, match crate::ui::apps::calc::eval(&e, 0.0) {
                 Ok(v) => format!("{} = {}", e, crate::ui::apps::calc::fmt_num(v)),
-                Err(m) => format!("error: {}", m),
+                Err(m) => match super::compute::evaluate(&raw.replace('×', "*").replace('÷', "/")) {
+                    Ok(v) => format!("{} = {}", raw, v),
+                    Err(m2) => format!("error: {} ({})", m2, m),
+                },
             })
         }
         "open_app" => {

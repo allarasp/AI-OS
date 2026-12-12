@@ -59,6 +59,8 @@ pub enum Req {
     Exam { v: Option<u32> },
     /// measure prompt lookup on the first n exam cases (off, then on)
     Spec { n: usize },
+    /// try to learn a skill now (`skills learn`)
+    SkillLearn,
     /// make a version active by hand (0: the model without an adapter)
     Use { v: u32 },
 }
@@ -381,6 +383,16 @@ fn leader(_cpu: usize, _arg: u64) {
                     continue;
                 }
             }
+            // nothing asked for a while: turn a kind of question the model
+            // keeps answering into a skill (at most every 6 hours)
+            if let Some(l) = cur.as_mut() {
+                if skill_learn_due() {
+                    cores::HOT.store(true, Ordering::Relaxed);
+                    let _ = skill_promote(&pool, l);
+                    cores::HOT.store(false, Ordering::Relaxed);
+                    continue;
+                }
+            }
             // nothing asked: learn the active package, one unit at a time
             if let (Some(l), Some(j)) = (cur.as_mut(), job.as_mut()) {
                 let mut cx = super::school::Ctx { pool: &pool, m: &l.m, adapter: &mut l.adapter, prefix: l.prefix.as_ref() };
@@ -547,6 +559,15 @@ fn leader(_cpu: usize, _arg: u64) {
                     }
                 }
                 None => post(Entry::new(Kind::Warn, "Juku's exam", vec!["load a model first ('llm load')".into()])),
+            },
+            Req::SkillLearn => match cur.as_mut() {
+                Some(l) => {
+                    let r = skill_promote(&pool, l);
+                    if !r.contains("saved") {
+                        post(Entry::new(Kind::Ai, "skills", vec![r]));
+                    }
+                }
+                None => post(Entry::new(Kind::Warn, "skills", vec!["load a model first ('llm load')".into()])),
             },
             Req::Spec { n } => match cur.as_mut() {
                 Some(l) => spec_measure(&pool, l, n),
@@ -1007,6 +1028,24 @@ pub static LAST_LOOKUP: IrqLock<Vec<u32>> = IrqLock::new(Vec::new());
 /// The last question and answer, for 'llm good' / 'llm bad'.
 pub static LAST_QA: IrqLock<Option<(String, String)>> = IrqLock::new(None);
 
+/// The language of a question: Some("et"), Some("en") or None (unclear).
+/// Estonian unless common English words are there ("on" and "is" are
+/// words of both: "on a 9 V battery" is English).
+fn question_lang(q: &str) -> Option<&'static str> {
+    let l = format!(" {} ", q.to_lowercase());
+    let english = [" the ", " how ", " what ", " is ", " are ", " do ", " does ", " you ", " i ", " my ", " can ", " please ", " which ", " why ", " need ", " for "].iter().filter(|w| l.contains(*w)).count();
+    let estonian = aios_engine::reflex::is_estonian(q);
+    if estonian && english < 2 {
+        Some("et")
+    } else if english > 0 {
+        Some("en")
+    } else if estonian {
+        Some("et")
+    } else {
+        None
+    }
+}
+
 fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens: usize) {
     let meter = super::episodes::start();
     let model_name = l.m.cfg.name.clone();
@@ -1029,6 +1068,31 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
                 super::episodes::record(meter, super::episodes::Done { tier: "reflex", juhan: "general", model: &model_name, tools: &[], memory: false, tok_in: 0, tok_out: 0, outcome: "answered", question: &question, answer: &LAST_QA.lock().as_ref().map(|x| x.1.clone()).unwrap_or_default() });
                 return;
             }
+        }
+    }
+    // tier 2: a skill that recognises the question answers it at once,
+    // without the model; otherwise the skills that fit go into the prompt
+    let mut skill_hints: Vec<String> = Vec::new();
+    if !think && crate::sys::config::get("ai_skills").map(|v| v != "off").unwrap_or(true) {
+        let lang = question_lang(&question).unwrap_or("en");
+        let t0 = ms();
+        let r = super::agent::call("skill_answer", &format!("{{\"q\":{},\"lang\":\"{}\"}}", crate::sys::model::esc(&question), lang), &stop);
+        if let Ok(j) = crate::sys::json::parse(&r) {
+            if let (Some(name), Some(answer)) = (j.get("skill").and_then(|v| v.str()), j.get("answer").and_then(|v| v.str())) {
+                let (name, answer) = (name.to_string(), answer.to_string());
+                let now = super::agent::now_text().unwrap_or_else(|| "unknown".into());
+                super::agent::log_chat(format!("{}\tuser\t{}", now, question.replace('\n', " ")));
+                super::agent::log_chat(format!("{}\tassistant\t{}\t[skill {}]", now, answer.replace('\n', " "), name));
+                HISTORY.lock().push(Msg::new("assistant", &answer));
+                *LAST_QA.lock() = Some((question.clone(), answer.clone()));
+                let tools = vec![name.clone()];
+                super::episodes::record(meter, super::episodes::Done { tier: "skill", juhan: "general", model: &model_name, tools: &tools, memory: false, tok_in: 0, tok_out: 0, outcome: "answered", question: &question, answer: &answer });
+                super::set_live(None);
+                post(Entry::new(Kind::Ai, &title, lines_of(&answer, Some(format!("answered by the skill '{}' in {} ms, without the language model", name, ms() - t0)))));
+                set(|s| s.state = "ready".into());
+                return;
+            }
+            skill_hints = j.get("hints").map(|h| h.arr().iter().filter_map(|x| x.str().map(String::from)).collect()).unwrap_or_default();
         }
     }
     // the same question answered before, and its answer cannot have changed
@@ -1101,20 +1165,19 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
         }
         None => facts,
     };
+    let facts = if skill_hints.is_empty() {
+        facts
+    } else {
+        format!("{}{}Skills that may fit (call run_skill with the name and args): {}", facts, if facts.is_empty() { "" } else { "\n" }, skill_hints.join("; "))
+    };
     let now = super::agent::now_text().unwrap_or_else(|| "unknown".into());
     {
         // a 4B model often answers Estonian questions in English, and the
         // adapter trained on Estonian packages answers English ones in Estonian
-        let english = {
-            let l = format!(" {} ", question.to_lowercase());
-            [" the ", " how ", " what ", " is ", " are ", " do ", " does ", " you ", " i ", " my ", " can ", " please ", " which ", " why "].iter().any(|w| l.contains(w))
-        };
-        let lang = if aios_engine::reflex::is_estonian(&question) {
-            "[The user writes in Estonian: answer in Estonian.]\n"
-        } else if english {
-            "[The user writes in English: answer in English.]\n"
-        } else {
-            ""
+        let lang = match question_lang(&question) {
+            Some("et") => "[The user writes in Estonian: answer in Estonian.]\n",
+            Some(_) => "[The user writes in English: answer in English.]\n",
+            None => "",
         };
         let mut h = HISTORY.lock();
         if let Some(last) = h.last_mut() {
@@ -1172,7 +1235,7 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
         p
     };
     let mut smp = Sampler::new(params, crate::arch::rdtsc());
-    let lookup = crate::sys::config::get("ai_lookup").map(|v| v != "off").unwrap_or(true);
+    let lookup = crate::sys::config::get("ai_guess").map(|v| v != "off").unwrap_or(true);
     aios_engine::spec::LOOKUP.store(lookup, Ordering::Relaxed);
     let mut sb = aios_engine::spec::Budget::new(aios_engine::spec::K_MIN.load(Ordering::Relaxed), aios_engine::spec::K_MAX.load(Ordering::Relaxed).min(aios_engine::train::SMALL_BATCH - 2));
     let tc_tok = l.m.tok.token_id("<tool_call>");
@@ -1807,6 +1870,84 @@ fn spec_measure(pool: &CorePool, l: &mut Loaded, n: usize) {
         crate::info!("spec: {}", l2);
     }
     post(Entry::new(Kind::Ai, "prompt lookup", lines));
+}
+
+/// When the last try to learn a skill was (uptime ms; 0: not yet).
+static SKILL_TRY_MS: AtomicU64 = AtomicU64::new(0);
+const SKILL_EVERY_MS: u64 = 6 * 3600 * 1000;
+
+/// Learning a skill is due: idle as long as before idle learning
+/// (learn_idle_min), and 6 hours since the last try.
+fn skill_learn_due() -> bool {
+    if crate::sys::config::get("ai_skill_learn").map(|v| v == "off").unwrap_or(false) || ai_wanted() {
+        return false;
+    }
+    let now = ms();
+    let last = SKILL_TRY_MS.load(Ordering::Relaxed);
+    if last != 0 && now - last < SKILL_EVERY_MS {
+        return false;
+    }
+    let idle_min: u64 = crate::sys::config::get("learn_idle_min").and_then(|v| v.parse().ok()).unwrap_or(10);
+    now.saturating_sub(LAST_INPUT_MS.load(Ordering::Relaxed)) >= idle_min * 60_000
+}
+
+/// Write a skill for the best candidate (`skills::candidate`): the model,
+/// without the adapter, in its own prompt; the UI core then tests it
+/// (with tests made from the earlier answers) and saves it.
+fn skill_promote(pool: &CorePool, l: &mut Loaded) -> String {
+    SKILL_TRY_MS.store(ms().max(1), Ordering::Relaxed);
+    let stop = || ai_wanted() || !cores::RUN.load(Ordering::Acquire);
+    let c = super::agent::call("skill_candidate", "{}", &stop);
+    let none = || {
+        let m = String::from("no kind of question to learn yet (3 alike with numbers, answered by the model, that no skill answers and that was not tried)");
+        crate::info!("skills: {}", m);
+        m
+    };
+    let Ok(j) = crate::sys::json::parse(&c) else { return none() };
+    let Some(shape) = j.get("shape").and_then(|v| v.str()).map(String::from) else { return none() };
+    let ex: Vec<(String, String)> = j.get("examples").map(|e| e.arr().iter().filter_map(|x| Some((x.get("q")?.str()?.to_string(), x.get("a")?.str()?.to_string()))).collect()).unwrap_or_default();
+    crate::info!("skills: writing a skill for \"{}\" ({} earlier questions)", shape, ex.len());
+    set(|s| s.detail = "writing a skill".into());
+    let n = shape.matches('#').count();
+    let names: Vec<String> = (1..=n).map(|k| format!("a.x{}", k)).collect();
+    let mut user = format!("Questions like these were answered before:\n");
+    for (q, a) in &ex {
+        user.push_str(&format!("- Q: {}\n  A: {}\n", q, a.replace('\n', " ").chars().take(300).collect::<String>()));
+    }
+    user.push_str(&format!(
+        "\nWrite a JavaScript function run(a, lang) that answers such a question. The numbers in the question, in order, are {}. Return the answer as one short sentence: in Estonian when lang is \"et\", otherwise in English. Use fmt(x, lang) to write a number.\n\nStart with two comment lines, then the function, in one ```javascript block:\n// name: a short name (a-z, 0-9 and _)\n// description: what it computes, in one sentence\nfunction run(a, lang) {{\n  ...\n}}",
+        names.join(", ")
+    ));
+    let msgs = vec![Msg::new("system", "You are a careful JavaScript programmer."), Msg::new("user", &user)];
+    let ids = l.m.tok.encode(&chat::render(&l.m.tok, &msgs, false), true);
+    l.s.reset();
+    let text = l.m.forward_with(pool, &mut l.s, &ids, false, None).ok().and_then(|lg| {
+        let out = aios_engine::spec::decode(pool, &l.m, &mut l.s, None, lg, 500, &|_| {}, &mut |lg, _| aios_engine::sampler::argmax(lg), &stop)?;
+        Some(l.m.tok.decode(&out))
+    });
+    // the chat's system prompt back in the session
+    l.s.reset();
+    if let Some((b, k, _)) = l.prefix.as_ref().map(|p| (p.0.clone(), p.1, p.2)) {
+        let _ = l.s.load_prefix(&b, k);
+    }
+    let Some(text) = text else {
+        crate::info!("skills: writing interrupted; it tries again later");
+        SKILL_TRY_MS.store(0, Ordering::Relaxed);
+        return "interrupted: it tries again when the machine is idle".into();
+    };
+    crate::info!("skills: the model wrote:\n{}", text.chars().take(4000).collect::<String>());
+    // the first fenced block (```javascript, ```js or a bare ```), or all
+    let code = match text.split_once("```") {
+        Some((_, rest)) => rest.split_once('\n').map(|x| x.1).unwrap_or(rest).split("```").next().unwrap_or(""),
+        None => &text,
+    }
+    .trim();
+    let _ = n;
+    let items: Vec<String> = ex.iter().map(|(q, a)| format!("{{\"q\":{},\"a\":{}}}", crate::sys::model::esc(q), crate::sys::model::esc(a))).collect();
+    let args = format!("{{\"shape\":{},\"code\":{},\"examples\":[{}]}}", crate::sys::model::esc(&shape), crate::sys::model::esc(code), items.join(","));
+    let r = super::agent::call("skill_learn", &args, &|| !cores::RUN.load(Ordering::Acquire));
+    crate::info!("skills: {}", r);
+    format!("questions like \"{}\": {}", shape, r)
 }
 
 fn exam_finish(l: &mut Loaded, x: ExamRun) {

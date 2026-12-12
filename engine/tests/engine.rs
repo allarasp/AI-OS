@@ -560,3 +560,71 @@ fn prompt_lookup_decodes_the_same_text() {
     assert_eq!(runs[0].0, runs[1].0);
     assert!(runs[1].1 > 0, "some guesses were kept ({:?})", &runs[1].0[..20]);
 }
+
+#[test]
+fn skills_parse_route_and_run() {
+    use aios_engine::skill::{builtin, match_script, parse, relevant, run_script, test_script};
+    let all = builtin();
+    assert_eq!(all.len(), aios_engine::skill::BUILTIN.len(), "every built-in skill parses");
+    for (q, want) in [
+        ("Mis on 15% 240-st?", "percent_of"),
+        ("How many km is 5 miles?", "convert_units"),
+        ("Mitu päeva on jõuludeni?", "days_until"),
+        ("add VAT to 100 euros", "vat"),
+        ("What resistor do I need for an LED?", "ohms_law"),
+    ] {
+        let r = relevant(q, &all, 2);
+        assert!(r.iter().any(|s| s.name == want), "{} -> {:?}", q, r.iter().map(|s| &s.name).collect::<Vec<_>>());
+    }
+    assert!(relevant("Tell me a joke", &all, 3).is_empty());
+    // a skill needs a name, a description, run(), tests
+    assert!(parse("// name: x\nfunction run(){}").is_err());
+    assert!(parse("// name: ok_name\n// description: d\n// test: run({}) === 1\nfunction run(a){return 1}").is_err(), "two tests");
+    assert!(parse("// name: Bad-Name\n// description: d\n// test: run({}) === 1\n// test: true\nfunction run(a){return 1}").is_err());
+    assert!(parse("// name: two\n// description: d\n// test: run({}) === 1\n// test: 1 + 1 === 2\nfunction run(a){return 1}").is_ok());
+    assert_eq!(aios_engine::skill::run_call(r#"run({w: 70, h: f(1)}, "en (x)").includes("28.6")"#).as_deref(), Some(r#"run({w: 70, h: f(1)}, "en (x)")"#));
+    assert_eq!(aios_engine::skill::run_call("rerun(1) === 2"), None);
+    // the scripts the kernel runs in QuickJS, checked in Node when it is here
+    let node = std::process::Command::new("node").arg("--version").output().is_ok();
+    if !node {
+        eprintln!("node not found: the skill scripts are checked in QEMU only");
+        return;
+    }
+    let eval = |js: &str| -> String {
+        let p = std::env::temp_dir().join(format!("aios-skill-{}.js", std::process::id()));
+        std::fs::write(&p, format!("const vm = require('vm'); console.log(vm.runInNewContext({}));", serde_like_quote(js))).unwrap();
+        let o = std::process::Command::new("node").arg(&p).output().unwrap();
+        let _ = std::fs::remove_file(&p);
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    for s in &all {
+        let r = eval(&test_script(s));
+        assert!(!r.is_empty() && r.trim_matches(['[', ']']).split(',').all(|x| x == "true"), "{}: {}", s.name, r);
+    }
+    // a failing test says what run() returned
+    let wrong = parse("// name: bmi\n// description: d\n// test: run({weight: 70, height: 175}, \"en\").includes(\"28.6\")\n// test: 1 === 1\nfunction run(a){ return (a.weight * 1e4 / (a.height * a.height)).toFixed(1); }").unwrap();
+    let r = eval(&test_script(&wrong));
+    assert!(r.contains("returned \\\"22.9\\\"") && r.ends_with(",true]"), "{}", r);
+    // a skill learned from questions: shape, match() made from it, numbers
+    use aios_engine::skill::{last_number, shape, shape_match};
+    assert_eq!(shape("What is 2 to the power of 10?"), "what is # to the power of #");
+    assert_eq!(shape("Mis on 12,5% 240-st?"), "mis on # % # st");
+    assert_eq!(shape("Mis on 12,5 %  240-st?"), "mis on # % # st");
+    assert_eq!(last_number("2 to the power of 10 is 1,024.", "en").as_deref(), Some("1024"));
+    assert_eq!(last_number("Vastus on 1 024,5.", "et").as_deref(), Some("1024.5"));
+    assert_eq!(last_number("It is 12.5 now", "et").as_deref(), Some("12.5"));
+    let m = format!("{}\n{}", aios_engine::skill::PRELUDE, shape_match(&shape("Mis on 12,5% 240-st?")));
+    assert_eq!(eval(&format!("{}\nJSON.stringify([match('MIS ON 7,5 %  1200-st'), match('mis on 3% 4-st?'), match('mis on 3% 4 st ja veel')])", m)), r#"[{"x1":7.5,"x2":1200},{"x1":3,"x2":4},null]"#);
+    let m = format!("{}\n{}", aios_engine::skill::PRELUDE, shape_match("what is # to the power of #"));
+    assert_eq!(eval(&format!("{}\nJSON.stringify([match('What is 2 to the power of 10?'), match('what is 2 to the power of')])", m)), r#"[{"x1":2,"x2":10},null]"#);
+    let pct = all.iter().find(|s| s.name == "percent_of").unwrap();
+    assert_eq!(eval(&match_script(pct, "Mis on 15% 240-st?", "et", "2026-12-06T13:30")), r#"{"args":{"percent":15,"of":240},"answer":"15% arvust 240 on 36."}"#);
+    assert_eq!(eval(&match_script(pct, "Tell me a \"joke\"\n", "en", "")), "null");
+    assert_eq!(eval(&run_script(pct, r#"{"percent": 50, "of": 3}"#, "en", "")), "50% of 3 is 1.5.");
+    assert_eq!(eval(&run_script(pct, r#"{"percent": "12,5", "of": " 80 "}"#, "en", "")), "12.5% of 80 is 10.", "numbers given as strings");
+}
+
+/// A JavaScript string literal (for the Node check).
+fn serde_like_quote(s: &str) -> String {
+    aios_engine::skill::quote(s)
+}

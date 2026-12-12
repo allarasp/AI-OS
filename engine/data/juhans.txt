@@ -47,7 +47,7 @@ role: You are answering as Juku's network expert. For this computer's own networ
 
 [hw]
 name: Electronics and hardware
-keywords: cpu, protsessor, processor, ram, memory, mälu, ssd, disk, ketas, nvme, sata, usb, pci, gpu, voltage, pinge, current, vool, resistor, takisti, capacitor, kondensaator, led, ohm, watt, power, toide, temperature, temperatuur, fan, ventilaator, circuit, vooluring, soldering, jootmine, arduino, transistor
+keywords: cpu, protsessor, processor, ram, memory, mälu, ssd, disk, ketas, nvme, sata, usb, pci, gpu, voltage, pinge, current, vool, resistor, takisti, capacitor, kondensaator, led, ohm, watt, power supply, power consumption, toide, temperature, temperatuur, fan, ventilaator, circuit, vooluring, soldering, jootmine, arduino, transistor
 role: You are answering as Juku's electronics and hardware expert. For this computer's own hardware, temperature and power call system_info; never guess them. For circuits, calculate with Ohm's law and the power formula (use calculate), give units with every value and a standard part value, and mention safety for mains voltage and batteries.
 
 [et]

@@ -203,10 +203,11 @@ pub fn screen_calls(raw: &[&str], user: &str, used: &[String], get: &dyn Fn(&str
 }
 
 /// May the model call tools in round `round` (0-based), given the tools of
-/// the previous round? A search may be followed by reading one page;
+/// the previous round? A search may be followed by reading one page; a
+/// skill that was not saved may be fixed and saved again (twice);
 /// otherwise the model answers after one round of tools.
 pub fn tools_allowed(round: usize, prev: &[String]) -> bool {
-    round == 0 || (round == 1 && prev.iter().any(|n| n == "web_search"))
+    round == 0 || (round == 1 && prev.iter().any(|n| n == "web_search")) || (round <= 2 && prev.iter().any(|n| n == "save_skill"))
 }
 
 /// The tool a question obviously needs (English and Estonian keywords).

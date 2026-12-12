@@ -96,10 +96,15 @@ fn words(s: &str) -> Vec<String> {
 /// letters also match longer forms (juku/jukule; kaabel/kaabli does not),
 /// shorter ones only exactly (js, ip, cpu, led).
 pub fn score(q: &str, j: &Juhan) -> f32 {
+    keyword_score(q, &j.keywords)
+}
+
+/// `score` for any keyword list (lowercase keywords; Juhans and skills).
+pub fn keyword_score(q: &str, keywords: &[String]) -> f32 {
     let lq = format!(" {} ", words(q).join(" "));
     let qw = words(q);
     let mut s = 0.0;
-    for k in &j.keywords {
+    for k in keywords {
         if k.contains(' ') {
             if lq.contains(&format!(" {} ", k)) || lq.contains(&format!(" {}", k)) {
                 s += 2.0;

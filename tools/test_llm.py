@@ -109,6 +109,10 @@ time.sleep(0.5)
 vm.type("llm episodes\n")
 time.sleep(2)
 print("\n".join(l for l in vm.log().splitlines() if "episode " in l))
+# skills: a question a skill recognises is answered without the model
+vm.type("Mis on 15% 240-st?\n")
+if vm.wait_for(": skill ", 120) != "ok":
+    fails.append("skill episode")
 # network upload of a second copy, then load that copy (PUTB/PUTC/PUTE)
 env = dict(os.environ, AIOS_CONFIG=os.path.join(OUT, "devices.json"), AIOS_HOST="127.0.0.1", AIOS_PORT=str(PORT))
 if vm.wait_for("devd: remote", 60) == "ok":
@@ -141,6 +145,16 @@ if vm.wait_for("devd: remote", 60) == "ok":
             r = subprocess.run(["python3", "tools/aios", "run", "llm"], capture_output=True, text=True, env=env, timeout=60)
             if "uploaded/tiny.gguf" not in r.stdout:
                 fails.append("llm status after upload")
+    # every skill's tests in the kernel's QuickJS; math.js through `math`
+    r = subprocess.run(["python3", "tools/aios", "run", "skills test"], capture_output=True, text=True, env=env, timeout=120).stdout
+    print("\n".join(l for l in r.splitlines() if "tests pass" in l or "FAILED" in l))
+    if "FAILED" in r or r.count("tests pass") < 6:
+        fails.append("skill tests")
+    r = subprocess.run(["python3", "tools/aios", "run", "math derivative('x^3 + 2x', 'x')"], capture_output=True, text=True, env=env, timeout=120).stdout
+    r2 = subprocess.run(["python3", "tools/aios", "run", "math 5 inch to cm"], capture_output=True, text=True, env=env, timeout=120).stdout
+    print(r.strip().splitlines()[-1] if r.strip() else "", "|", r2.strip().splitlines()[-1] if r2.strip() else "")
+    if "3 * x ^ 2 + 2" not in r or "12.7 cm" not in r2:
+        fails.append("math.js")
 else:
     fails.append("devd")
 # learning: two verified facts, a gated learning run on the AI cores,

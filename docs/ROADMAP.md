@@ -61,7 +61,10 @@ EliteDesk where the hardware matters.
    exact prompt lookup in chat and the exam, 1.18x faster on the EliteDesk
    at the same Wh; a Qwen3-0.6B draft model measured at 0.98x (not used).
    See AI_ENGINE.md.
-5. Executable skills in the QuickJS sandbox (phase E).
+5. Executable skills in the QuickJS sandbox (phase E). Done 2026-12-12:
+   six built-in skills answer without the model (about 5 ms), run_skill
+   and save_skill tools, skills learned at idle from repeated questions,
+   and math.js as the computation engine of `calculate`. See AI_ENGINE.md.
 
 **When the EliteDesk is reachable:**
 1. Deploy and persist the waiting builds; the open hardware checks (idle UI
@@ -387,7 +390,7 @@ dense models larger than RAM (decision 9), pretraining our own model.
 | B | Retrieval-first facts, the answer cache, searchable past conversations | QEMU, test questions |
 | C | Juhan registry, routing, 10 profiles with test sets, prompt caches (done 2026-12-11) | QEMU, test sets |
 | D | Prompt-lookup, then speculative decoding (done 2026-12-12) | engine tests; tokens/s and J/token on the EliteDesk |
-| E | Skill library in the QuickJS sandbox | QEMU |
+| E | Skill library in the QuickJS sandbox (done 2026-12-12) | QEMU |
 | F | Learning from verified results, JavaScript first | QEMU; long runs on the EliteDesk |
 | G | Teacher model (8B or streamed 30B-A3B), Juku's exam, model migration | the EliteDesk |
 
