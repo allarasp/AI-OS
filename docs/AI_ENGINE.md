@@ -309,6 +309,7 @@ llm versions        learning history; llm rollback
 llm exam            Juku's exam scores per version; llm exam run [vN|base]
 llm use vN|base     make a version (or the model alone) active by hand
 llm juhans          the specialist profiles and what their requests cost
+llm spec [n]        prompt lookup measured on n exam cases (plain, then on)
 learn import <path> import a training package; learn: status
 learn pause|resume  pause the package job; learn save; learn use <id>
 open learning       the Learning Center
@@ -319,7 +320,7 @@ Config: `llm_model`, `llm_autoload` (on), `llm_ctx` (4096), `llm_temp` (0.3),
 `ai_route` (local), `home_country` (weather place names), `ai_cores`,
 `learn_auto` (on), `learn_idle_min` (10), `learn_eval_min` (45; or
 `learn_eval_steps` for a fixed step count), `learn_ckpt_min` (20),
-`learn_prof` (off), `ai_exam` (on: examine new versions when idle), `ai_juhans` (on), `ui_ai` (on: the idle UI core helps), `ui_ai_idle_min` (5).
+`learn_prof` (off), `ai_exam` (on: examine new versions when idle), `ai_juhans` (on), `ai_lookup` (on: prompt lookup decoding), `ui_ai` (on: the idle UI core helps), `ui_ai_idle_min` (5).
 
 The local AI's name is **Juku**, whatever model runs underneath: the chat
 system prompt introduces it (and the model under it), answers are titled
@@ -459,4 +460,36 @@ English and Estonian (`aios_engine::juhan`).
   answers each set with General and with the Juhan (with the manual facts
   the kernel would retrieve) and prints both scores: a Juhan that does not
   beat General is merged or archived (decision 10).
+
+## Speculative decoding (phase D, 2026-12-12)
+
+`aios_engine::spec`. Guess the next tokens cheaply, check the guesses in
+one forward pass (k tokens cost far less than k passes: the weights are
+read once; on the PC 4 tokens cost 1.4x one, 6 cost 2.1x), keep those the
+model agrees with.
+
+- **Exact**: at each guessed position the token is drawn from the model's
+  own logits with the usual sampler; a guess is kept only when the draw
+  equals it, and the first different draw is the next token. The output
+  has the distribution of plain decoding; greedy gives the same text.
+  This needs a token's logits to be bit-identical alone and inside a
+  batch, which they were not: the one-row Q6_K and Q8_0 kernels summed in
+  a different order than the batched ones, and adapters switched to
+  matrix multiplies at 8 tokens; 0.2-0.6 logit differences flipped
+  near-ties. Fixed (same arithmetic in both, no speed change measured);
+  adapters use direct dot products below `train::SMALL_BATCH` (16), so a
+  check pass holds at most 14 guesses. `aiengine batchdiff` shows it.
+- **Prompt lookup** (on in chat and the exam; `ai_lookup=off`): when the
+  last 4..2 tokens occurred earlier in the conversation (system prompt,
+  facts, tool results, quoted text), guess what followed them. Guess length
+  adapts (2..10: longer while all are kept, halved when none are). The
+  answer's footer says how many tokens were guessed.
+- **Measured** (12 exam cases, v4, greedy): the PC 1.20x; the EliteDesk
+  252.8 s -> 214.1 s (1.18x), 40% of guesses kept, the same 12 answers,
+  1.05 vs 1.06 Wh: faster at the same energy (the check passes draw more
+  power for a shorter time). `aiengine spec` and `llm spec` measure it.
+- **Draft model** (`spec::Draft`, Qwen3-0.6B Q8_0 guessing greedily, after
+  lookup): on the PC 998 -> 436 passes of the 4B, but 0.98x: the draft's
+  own tokens cost what was saved (44% of guesses kept; a base 0.6B predicts
+  the 4B with its adapter poorly). Not used in the kernel.
 

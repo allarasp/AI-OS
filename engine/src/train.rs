@@ -35,6 +35,12 @@ fn pname(p: Proj) -> &'static str {
     }
 }
 
+/// Batches below this size apply adapters with direct dot products (each
+/// value computed the same way whatever the batch size: speculative
+/// decoding needs a token's logits to be the same alone and in a batch of
+/// guesses); larger ones (prompts) with matrix multiplies.
+pub const SMALL_BATCH: usize = 16;
+
 #[derive(Clone)]
 pub struct Lora {
     pub rows: usize,
@@ -67,18 +73,21 @@ impl Lora {
             vb: vec![0.0; rows * r],
         }
     }
-    /// h[t] = A x[t]   (b x r)
     /// h[t] = A x[t]  (b x r)
     fn down(&self, pool: &dyn Pool, x: &[f32], b: usize) -> Vec<f32> {
         let (r, cols) = (self.r, self.cols);
-        if b < 8 {
-            // generation (one token): direct dot products, no transposes
+        if b < SMALL_BATCH {
+            // generation and speculative checks: direct dot products, no
+            // transposes, one per (token, rank) item in parallel; every
+            // value is computed the same way whatever the batch size
             let mut h = vec![0f32; b * r];
-            for t in 0..b {
-                for k in 0..r {
-                    h[t * r + k] = kernels::dot_f32(&self.a[k * cols..(k + 1) * cols], &x[t * cols..(t + 1) * cols]);
+            let hp = SyncPtr::new(&mut h);
+            par_for(pool, b * r, 1, &|items| {
+                for i in items {
+                    let (t, k) = (i / r, i % r);
+                    unsafe { hp.write(i, kernels::dot_f32(&self.a[k * cols..(k + 1) * cols], &x[t * cols..(t + 1) * cols])) };
                 }
-            }
+            });
             return h;
         }
         let at = transpose(&self.a, r, cols);
@@ -89,7 +98,7 @@ impl Lora {
     /// y[t] += s * B h[t]
     fn up(&self, pool: &dyn Pool, h: &[f32], b: usize, s: f32, y: &mut [f32]) {
         let (rows, r) = (self.rows, self.r);
-        if b < 8 {
+        if b < SMALL_BATCH {
             let yp = SyncPtr::new(y);
             par_for(pool, rows, 256, &|rr| {
                 for o in rr {

@@ -119,6 +119,13 @@ the EliteDesk:
 - **Never**: `tap`, `keys`, deploy, persist (they act as the user or
   replace the system).
 
+### Prompt lookup (2026-12-12)
+- **Teach**: answers can be written faster by guessing tokens from the
+  conversation; the text is the same as without; the footer says how many
+  tokens were guessed; `set ai_lookup=off`; `llm spec` measures it. In the
+  manual.
+- **Juku may** not change `ai_lookup` itself (a speed setting of the user's).
+
 ### Juhans (2026-12-11)
 - **Teach**: what a Juhan is (a specialist profile, not another AI), the
   ten profiles, `llm juhans`, `set ai_juhans=off`. In the manual.

@@ -28,3 +28,4 @@ pub mod memory;
 pub mod json;
 pub mod exam;
 pub mod juhan;
+pub mod spec;

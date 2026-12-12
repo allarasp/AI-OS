@@ -57,6 +57,8 @@ pub enum Req {
     SaveJob,
     /// Juku's exam on a version now (None: the active one; 0: no adapter)
     Exam { v: Option<u32> },
+    /// measure prompt lookup on the first n exam cases (off, then on)
+    Spec { n: usize },
     /// make a version active by hand (0: the model without an adapter)
     Use { v: u32 },
 }
@@ -545,6 +547,10 @@ fn leader(_cpu: usize, _arg: u64) {
                     }
                 }
                 None => post(Entry::new(Kind::Warn, "Juku's exam", vec!["load a model first ('llm load')".into()])),
+            },
+            Req::Spec { n } => match cur.as_mut() {
+                Some(l) => spec_measure(&pool, l, n),
+                None => post(Entry::new(Kind::Warn, "prompt lookup", vec!["load a model first ('llm load')".into()])),
             },
             Req::Use { v } => match cur.as_mut() {
                 Some(l) => match activate(l, v) {
@@ -1166,6 +1172,9 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
         p
     };
     let mut smp = Sampler::new(params, crate::arch::rdtsc());
+    let lookup = crate::sys::config::get("ai_lookup").map(|v| v != "off").unwrap_or(true);
+    aios_engine::spec::LOOKUP.store(lookup, Ordering::Relaxed);
+    let mut sb = aios_engine::spec::Budget::new(aios_engine::spec::K_MIN.load(Ordering::Relaxed), aios_engine::spec::K_MAX.load(Ordering::Relaxed).min(aios_engine::train::SMALL_BATCH - 2));
     let tc_tok = l.m.tok.token_id("<tool_call>");
     let ban_foreign = !question.chars().any(chat::foreign_script);
     let mut used: Vec<String> = Vec::new();
@@ -1235,26 +1244,36 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
                 }
             }
         }
+        let calltok = if allow { Vec::new() } else { l.calltok.clone() };
+        let foreign = if ban_foreign { l.foreign.clone() } else { Vec::new() };
+        let mask = |lg: &mut [f32]| {
+            for &t in calltok.iter().chain(foreign.iter()) {
+                lg[t as usize] = f32::NEG_INFINITY;
+            }
+        };
+        // a token already drawn from checked logits (prompt lookup)
+        let mut next: Option<u32> = None;
         while k < budget {
             if stop() {
                 stopped = " (stopped)";
                 break;
             }
-            if !allow {
-                for &t in &l.calltok {
-                    logits[t as usize] = f32::NEG_INFINITY;
+            let t = match next.take() {
+                Some(x) => x,
+                None => {
+                    mask(&mut logits);
+                    // a 1.7B model often says "let me check" instead of
+                    // checking: start with a tool call when the model itself
+                    // gives one real probability (an obvious tool was already
+                    // prefilled above)
+                    let nudge = allow && round == 0 && k == 0 && tc_tok.map(|tc| aios_engine::sampler::prob(&logits, tc as usize) >= 0.08).unwrap_or(false);
+                    if nudge {
+                        tc_tok.unwrap()
+                    } else {
+                        smp.sample(&mut logits, &l.s.tokens)
+                    }
                 }
-            }
-            if ban_foreign {
-                for &t in &l.foreign {
-                    logits[t as usize] = f32::NEG_INFINITY;
-                }
-            }
-            // a 1.7B model often says "let me check" instead of checking:
-            // start with a tool call when the model itself gives one real
-            // probability (an obvious tool was already prefilled above)
-            let nudge = allow && round == 0 && k == 0 && tc_tok.map(|tc| aios_engine::sampler::prob(&logits, tc as usize) >= 0.08).unwrap_or(false);
-            let t = if nudge { tc_tok.unwrap() } else { smp.sample(&mut logits, &l.s.tokens) };
+            };
             if l.m.tok.eot.contains(&t) {
                 let _ = l.m.forward_with(pool, &mut l.s, &[t], false, ad);
                 break;
@@ -1265,10 +1284,46 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
                 stopped = " (context full)";
                 break;
             }
-            logits = match l.m.forward_with(pool, &mut l.s, &[t], false, ad) {
+            // prompt lookup (phase D): guess the tokens after `t` from the
+            // conversation, check them in the same pass; a guess is kept
+            // only when the sampler, drawing as always, picks it
+            let room = budget.saturating_sub(k).min(l.s.ctx.saturating_sub(l.s.pos + 2));
+            let guess = if lookup && room > 0 {
+                let mut h = l.s.tokens.clone();
+                h.push(t);
+                aios_engine::spec::lookup(&h, sb.k.min(room), aios_engine::spec::NGRAM_MAX.load(Ordering::Relaxed), aios_engine::spec::NGRAM_MIN.load(Ordering::Relaxed), &l.m.tok.eot)
+            } else {
+                Vec::new()
+            };
+            let base = l.s.pos;
+            let mut feed = vec![t];
+            feed.extend_from_slice(&guess);
+            let mut rows = match l.m.forward_with(pool, &mut l.s, &feed, !guess.is_empty(), ad) {
                 Ok(v) => v,
                 Err(_) => break,
             };
+            if guess.is_empty() {
+                logits = rows;
+            } else {
+                let v = l.m.cfg.vocab;
+                let (kept, nx) = {
+                    let hist = &l.s.tokens;
+                    aios_engine::spec::verify(&mut rows, v, &guess, &mut |row, j| {
+                        mask(row);
+                        smp.sample(row, &hist[..base + 1 + j])
+                    })
+                };
+                sb.record(guess.len(), kept);
+                for &g in &guess[..kept] {
+                    k += 1;
+                    text.push_str(&out.push(l.m.tok.piece(g)));
+                }
+                l.s.truncate(base + 1 + kept);
+                match nx {
+                    Some(x) => next = Some(x),
+                    None => logits = rows[kept * v..(kept + 1) * v].to_vec(),
+                }
+            }
             if ms() - last_ui > 80 {
                 last_ui = ms();
                 let v = visible(&text);
@@ -1387,11 +1442,16 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
     }
     *LAST_QA.lock() = Some((question, answer.clone()));
     let mut footer = format!(
-        "{} tokens at {:.1} tok/s, prompt {} new tokens at {:.0} tok/s{}{}",
-        n, gtps, new_prompt, ptps,
+        "{} tokens at {:.1} tok/s{}, prompt {} new tokens at {:.0} tok/s{}{}",
+        n, gtps,
+        if sb.kept > 0 { format!(" ({} guessed from the conversation)", sb.kept) } else { String::new() },
+        new_prompt, ptps,
         l.adapter.as_ref().map(|a| format!(", learned v{}", a.0)).unwrap_or_default(),
         stopped
     );
+    if sb.tried > 0 {
+        crate::info!("llm: prompt lookup kept {}/{} guesses in {} checks", sb.kept, sb.tried, sb.passes);
+    }
     if !tools_used.is_empty() {
         tools_used.dedup();
         footer = format!("used {}  ·  {}", tools_used.join(", "), footer);
@@ -1676,6 +1736,77 @@ fn exam_step(pool: &CorePool, l: &mut Loaded, x: &mut ExamRun) -> bool {
         ms() - t0
     );
     x.next >= x.cases.len()
+}
+
+/// `llm spec [n]`: the first n exam cases with plain decoding, then with
+/// prompt lookup (the active adapter, the chat's system prompt): time,
+/// tokens per second, package energy and whether the answers are the same
+/// (they must be: greedy decoding, exact checks).
+fn spec_measure(pool: &CorePool, l: &mut Loaded, n: usize) {
+    use aios_engine::spec;
+    use core::sync::atomic::Ordering::Relaxed;
+    let Some((bytes, key, plen)) = l.prefix.as_ref().map(|p| (p.0.clone(), p.1, p.2)) else {
+        post(Entry::new(Kind::Warn, "prompt lookup", vec!["needs the chat's system prompt (a model that fits it)".into()]));
+        return;
+    };
+    let system = chat_system(&l.m.cfg.name);
+    if !l.s.load_prefix(&bytes, key) {
+        return;
+    }
+    let cases: Vec<_> = aios_engine::exam::cases(aios_engine::exam::OS_SKILLS).into_iter().take(n.max(1)).collect();
+    let ad = l.adapter.as_ref().map(|a| &a.1 as &dyn aios_engine::qwen3::Adapter);
+    let stop = || CANCEL.load(Ordering::Relaxed) || !cores::RUN.load(Ordering::Acquire);
+    let was = spec::LOOKUP.load(Relaxed);
+    let mut runs = Vec::new();
+    for on in [false, true] {
+        spec::LOOKUP.store(on, Relaxed);
+        for c in [&spec::TRIED, &spec::KEPT, &spec::PASSES, &spec::TOKENS] {
+            c.store(0, Relaxed);
+        }
+        set(|s| s.detail = format!("measuring prompt lookup ({})", if on { "on" } else { "off" }));
+        let (t0, e0) = (ms(), crate::sys::telemetry::energy_uj());
+        let mut answers = Vec::new();
+        for (i, c) in cases.iter().enumerate() {
+            l.s.truncate(plen);
+            let Some(o) = aios_engine::exam::run(pool, &l.m, &mut l.s, &system, ad, c, &stop) else {
+                spec::LOOKUP.store(was, Relaxed);
+                l.s.truncate(plen);
+                post(Entry::new(Kind::Warn, "prompt lookup", vec!["stopped".into()]));
+                return;
+            };
+            crate::info!("spec: lookup {} case {}/{}", if on { "on" } else { "off" }, i + 1, cases.len());
+            answers.push(format!("{:?}|{}", o.call, o.answer));
+        }
+        let msec = (ms() - t0).max(1);
+        let mj = match (e0, crate::sys::telemetry::energy_uj()) {
+            (Some(a), Some(b)) if b > a => Some(((b - a) / 1000.0) as u64),
+            _ => None,
+        };
+        let tok = spec::TOKENS.load(Relaxed);
+        runs.push((answers, msec, mj, tok, spec::PASSES.load(Relaxed), spec::KEPT.load(Relaxed), spec::TRIED.load(Relaxed)));
+    }
+    spec::LOOKUP.store(was, Relaxed);
+    l.s.truncate(plen);
+    let same = runs[0].0.iter().zip(&runs[1].0).filter(|(a, b)| a == b).count();
+    let mut lines = Vec::new();
+    for (i, r) in runs.iter().enumerate() {
+        let per = r.2.map(|mj| format!(", {} ({:.1} J per 100 tokens)", super::episodes::wh(mj), mj as f64 / r.3.max(1) as f64 / 10.0)).unwrap_or_default();
+        lines.push(format!(
+            "lookup {}: {} tokens in {:.1} s ({:.2} tok/s, prompts included), {} passes{}{}",
+            if i == 0 { "off" } else { "on" },
+            r.3,
+            r.1 as f64 / 1000.0,
+            r.3 as f64 * 1000.0 / r.1 as f64,
+            r.4,
+            if r.6 > 0 { format!(", guesses kept {}/{}", r.5, r.6) } else { String::new() },
+            per
+        ));
+    }
+    lines.push(format!("same answers {}/{}; {:.2}x faster", same, cases.len(), runs[0].1 as f64 / runs[1].1 as f64));
+    for l2 in &lines {
+        crate::info!("spec: {}", l2);
+    }
+    post(Entry::new(Kind::Ai, "prompt lookup", lines));
 }
 
 fn exam_finish(l: &mut Loaded, x: ExamRun) {

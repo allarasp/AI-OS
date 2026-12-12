@@ -107,32 +107,20 @@ unsafe fn h2f(p: *const u8) -> f32 {
     _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(core::ptr::read_unaligned(p as *const u16) as i32)))
 }
 
+/// One accumulator, blocks in order: the same arithmetic as each output of
+/// `gemm_q8_0_2x4`, so a token gets bit-identical results alone and in a
+/// batch (speculative decoding checks guesses in batches).
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn dot_q8_0_avx2(w: *const u8, xq: *const i8, xd: *const f32, nb: usize) -> f32 {
-    let mut acc0 = _mm256_setzero_ps();
-    let mut acc1 = _mm256_setzero_ps();
-    let mut b = 0;
-    while b + 1 < nb {
+    let mut acc = _mm256_setzero_ps();
+    for b in 0..nb {
         let p0 = w.add(b * 34);
-        let p1 = w.add(b * 34 + 34);
-        let d0 = _mm256_set1_ps(h2f(p0) * *xd.add(b));
-        let d1 = _mm256_set1_ps(h2f(p1) * *xd.add(b + 1));
-        let w0 = _mm256_loadu_si256(p0.add(2) as *const __m256i);
-        let w1 = _mm256_loadu_si256(p1.add(2) as *const __m256i);
-        let x0 = _mm256_loadu_si256(xq.add(b * QK) as *const __m256i);
-        let x1 = _mm256_loadu_si256(xq.add(b * QK + QK) as *const __m256i);
-        acc0 = _mm256_fmadd_ps(d0, mul_sum_i8(w0, x0), acc0);
-        acc1 = _mm256_fmadd_ps(d1, mul_sum_i8(w1, x1), acc1);
-        b += 2;
-    }
-    if b < nb {
-        let p0 = w.add(b * 34);
-        let d0 = _mm256_set1_ps(h2f(p0) * *xd.add(b));
+        let d0 = _mm256_mul_ps(_mm256_set1_ps(h2f(p0)), _mm256_set1_ps(*xd.add(b)));
         let w0 = _mm256_loadu_si256(p0.add(2) as *const __m256i);
         let x0 = _mm256_loadu_si256(xq.add(b * QK) as *const __m256i);
-        acc0 = _mm256_fmadd_ps(d0, mul_sum_i8(w0, x0), acc0);
+        acc = _mm256_fmadd_ps(d0, mul_sum_i8(w0, x0), acc);
     }
-    hsum(_mm256_add_ps(acc0, acc1))
+    hsum(acc)
 }
 
 /// Four activation rows against one Q8_0 weight row: the weight block is

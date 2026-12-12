@@ -57,7 +57,10 @@ EliteDesk where the hardware matters.
    episodes per Juhan, `llm juhans`; measured against General with v4,
    networking +17, five others +4, three tie at General's ceiling, testing
    -8 (archived). See AI_ENGINE.md.
-4. Prompt-lookup, then speculative decoding (phase D).
+4. Prompt-lookup, then speculative decoding (phase D). Done 2026-12-12:
+   exact prompt lookup in chat and the exam, 1.18x faster on the EliteDesk
+   at the same Wh; a Qwen3-0.6B draft model measured at 0.98x (not used).
+   See AI_ENGINE.md.
 5. Executable skills in the QuickJS sandbox (phase E).
 
 **When the EliteDesk is reachable:**
@@ -369,7 +372,7 @@ logged and shown in the Learning Center.
 
 **Model-level efficiency, judged by Wh:** prompt-lookup decoding (free),
 speculative decoding with Qwen3-0.6B as the draft (same tokenizer; expected
-1.5-2x tokens per joule), prompt caches per Juhan (about 190 MB per
+1.5-2x tokens per joule; measured 2026-12-12: 0.98x, see AI_ENGINE.md), prompt caches per Juhan (about 190 MB per
 1,300-token prefix for the 4B), faster training kernels. Rejected or
 postponed: BitNet and state-space models (no open model at Qwen3-4B's
 level with Estonian and tool use), pruning and unstructured sparsity (no
@@ -383,7 +386,7 @@ dense models larger than RAM (decision 9), pretraining our own model.
 | A | Per-request record: tier, Juhan, energy (RAPL), time, outcome; Learning Center shows Wh per successful task and the share solved without the model | QEMU; real watts on the EliteDesk |
 | B | Retrieval-first facts, the answer cache, searchable past conversations | QEMU, test questions |
 | C | Juhan registry, routing, 10 profiles with test sets, prompt caches (done 2026-12-11) | QEMU, test sets |
-| D | Prompt-lookup, then speculative decoding | engine tests; tokens/s and J/token on the EliteDesk |
+| D | Prompt-lookup, then speculative decoding (done 2026-12-12) | engine tests; tokens/s and J/token on the EliteDesk |
 | E | Skill library in the QuickJS sandbox | QEMU |
 | F | Learning from verified results, JavaScript first | QEMU; long runs on the EliteDesk |
 | G | Teacher model (8B or streamed 30B-A3B), Juku's exam, model migration | the EliteDesk |

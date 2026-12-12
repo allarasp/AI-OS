@@ -505,3 +505,58 @@ fn juhan_routing() {
         }
     }
 }
+
+#[test]
+fn prompt_lookup_guesses() {
+    use aios_engine::spec::{lookup, verify, Budget};
+    // the last 3 tokens [7 8 9] occurred before: guess what followed
+    let h = [1, 7, 8, 9, 4, 5, 6, 2, 3, 7, 8, 9];
+    assert_eq!(lookup(&h, 3, 4, 2, &[]), vec![4, 5, 6]);
+    assert_eq!(lookup(&h, 10, 4, 2, &[6]), vec![4, 5], "stops before an end token");
+    // the most recent occurrence wins
+    let h = [7, 8, 1, 7, 8, 2, 7, 8];
+    assert_eq!(lookup(&h, 1, 4, 2, &[]), vec![2]);
+    assert!(lookup(&[1, 2, 3, 4], 4, 4, 2, &[]).is_empty(), "no repeat, no guess");
+    // verify keeps guesses while the sampler agrees, returns its first
+    // different draw
+    let v = 4;
+    let mut rows = vec![0f32; 3 * v];
+    for (j, best) in [2usize, 1, 3].iter().enumerate() {
+        rows[j * v + best] = 5.0;
+    }
+    let argmax = |r: &mut [f32], _j: usize| r.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+    assert_eq!(verify(&mut rows.clone(), v, &[2, 1], &mut |r, j| argmax(r, j)), (2, None));
+    assert_eq!(verify(&mut rows.clone(), v, &[2, 0], &mut |r, j| argmax(r, j)), (1, Some(1)));
+    assert_eq!(verify(&mut rows, v, &[3], &mut |r, j| argmax(r, j)), (0, Some(2)));
+    let mut b = Budget::new(2, 10);
+    b.record(2, 2);
+    assert_eq!(b.k, 4, "all kept: guess longer");
+    b.record(4, 0);
+    assert_eq!(b.k, 2, "none kept: guess shorter");
+}
+
+#[test]
+fn prompt_lookup_decodes_the_same_text() {
+    // greedy decoding with prompt lookup must give exactly the tokens of
+    // plain decoding: guesses are checked against the model's own logits,
+    // and a token's logits are the same alone and in a batch
+    use aios_engine::spec::{decode, LOOKUP, KEPT};
+    use std::sync::atomic::Ordering::Relaxed;
+    let _g = EXACT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let m = tiny(2, 64);
+    // a repetitive prompt: the tiny random model tends to repeat it
+    let prompt: Vec<u32> = (0..120u32).map(|i| [11, 22, 33, 44, 55, 66][(i % 6) as usize] + (i / 60)).collect();
+    let mut runs = Vec::new();
+    for on in [false, true] {
+        LOOKUP.store(on, Relaxed);
+        let kept0 = KEPT.load(Relaxed);
+        let mut s = m.session(512);
+        let lg = m.forward(&Serial, &mut s, &prompt, false).unwrap();
+        let out = decode(&Serial, &m, &mut s, None, lg, 80, &|_| {}, &mut |l, _| aios_engine::sampler::argmax(l), &|| false).unwrap();
+        assert_eq!(s.tokens.len(), prompt.len() + out.len(), "the session holds the prompt and every produced token, no rejected guesses");
+        runs.push((out, KEPT.load(Relaxed) - kept0));
+    }
+    LOOKUP.store(true, Relaxed);
+    assert_eq!(runs[0].0, runs[1].0);
+    assert!(runs[1].1 > 0, "some guesses were kept ({:?})", &runs[1].0[..20]);
+}

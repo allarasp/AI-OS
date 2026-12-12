@@ -101,6 +101,18 @@ How it is kept (see CLAUDE.md):
 - The Estonian Juhan's own adapter (decision 10: the first use of adapter
   training for language) and its dictionary.
 
+## Speculative decoding (phase D, 2026-12-12)
+
+- A draft model that predicts Juku well: Qwen3-0.6B kept 44% of guesses
+  and gave 0.98x. Distil one from Juku's own answers (episodes rated good,
+  the exam's practice), or train a few extra heads on the 4B (Medusa-like);
+  measure with `aiengine spec --draft`.
+- Prompt lookup saves time, not energy (1.05 vs 1.06 Wh on 12 cases):
+  find where the check passes spend (k guesses cost more than the weight
+  reads predict) before longer guesses.
+- Q4_K/Q6_K/Q8_0 are exact alone vs batched; other weight types (Q5_K,
+  F16 models) are not checked yet (`aiengine batchdiff <model>`).
+
 ## Development tools (flaky)
 
 - test_learnpkg.py "progress after switching back" failed once inside

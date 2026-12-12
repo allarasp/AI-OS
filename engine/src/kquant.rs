@@ -448,10 +448,16 @@ unsafe fn dot_q4k_q8k_1_avx2(w: &[u8], q: &[i8], d: &[f32], bs: &[i16]) -> f32 {
     hsum(acc)
 }
 
-/// One Q6_K row x one Q8_K activation row.
+/// One Q6_K row x one Q8_K activation row: the batched kernel with one
+/// row, so a token gets bit-identical results alone and inside a batch
+/// (speculative decoding checks guesses in batches; a separate one-row
+/// kernel that subtracted the -32 offset in integers rounded differently
+/// and flipped near-tied tokens).
 pub fn dot_q6k_q8k_1(w: &[u8], q: &[i8], d: &[f32], bs: &[i16]) -> f32 {
     if cpu::avx2() {
-        unsafe { dot_q6k_q8k_1_avx2(w, q, d) }
+        let mut o = [0f32; 1];
+        unsafe { dot_q6k_q8k_n::<1>(w, &[(q, d, bs)], &mut o) };
+        o[0]
     } else {
         let mut o = [0f32; 4];
         dot_q6k_q8k(w, &[(q, d, bs)], &mut o);
@@ -459,36 +465,3 @@ pub fn dot_q6k_q8k_1(w: &[u8], q: &[i8], d: &[f32], bs: &[i16]) -> f32 {
     }
 }
 
-#[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn dot_q6k_q8k_1_avx2(w: &[u8], q: &[i8], d: &[f32]) -> f32 {
-    let m4 = _mm256_set1_epi8(0x0F);
-    let m2 = _mm256_set1_epi8(3);
-    let k32 = _mm256_set1_epi8(32);
-    let mut acc = _mm256_setzero_ps();
-    for bi in 0..d.len() {
-        let b = w.as_ptr().add(bi * 210);
-        let dw = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((b.add(208) as *const u16).read_unaligned() as i32)));
-        let mut sumi = _mm256_setzero_si256();
-        for n in 0..2 {
-            let ql_a = _mm256_loadu_si256(b.add(n * 64) as *const __m256i);
-            let ql_b = _mm256_loadu_si256(b.add(n * 64 + 32) as *const __m256i);
-            let qh = _mm256_loadu_si256(b.add(128 + n * 32) as *const __m256i);
-            let sc = b.add(192 + n * 8) as *const i8;
-            let q4 = [
-                _mm256_or_si256(_mm256_and_si256(ql_a, m4), _mm256_slli_epi16(_mm256_and_si256(qh, m2), 4)),
-                _mm256_or_si256(_mm256_and_si256(ql_b, m4), _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh, 2), m2), 4)),
-                _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql_a, 4), m4), _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh, 4), m2), 4)),
-                _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql_b, 4), m4), _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh, 6), m2), 4)),
-            ];
-            let xb = q.as_ptr().add(bi * 256 + n * 128);
-            for r in 0..4 {
-                let s = _mm256_set_m128i(_mm_set1_epi16(*sc.add(2 * r + 1) as i16), _mm_set1_epi16(*sc.add(2 * r) as i16));
-                let x = _mm256_loadu_si256(xb.add(r * 32) as *const __m256i);
-                let p = _mm256_sub_epi16(_mm256_maddubs_epi16(q4[r], x), _mm256_maddubs_epi16(k32, x));
-                sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(p, s));
-            }
-        }
-        acc = _mm256_fmadd_ps(_mm256_set1_ps(dw * *d.get_unchecked(bi)), _mm256_cvtepi32_ps(sumi), acc);
-    }
-    hsum(acc)
-}

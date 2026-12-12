@@ -124,6 +124,11 @@ fn llm(rest: &str) -> Outcome {
             };
         }
         "versions" => return card(Kind::Ai, crate::ai::knowledge::describe_versions()),
+        "spec" => {
+            // llm spec [n]: prompt lookup measured on the first n exam cases
+            let n = arg.trim().parse().unwrap_or(12);
+            local::submit(local::Req::Spec { n }).map(|_| format!("measuring prompt lookup on {} exam cases, plain then with lookup (a few minutes)", n))
+        }
         "juhans" | "juhan" => return Outcome::Entries(vec![e(Kind::Ai, "Juhans", crate::ai::juhans::describe())]),
         "exam" | "use" => {
             // llm exam | llm exam run [vN|base] | llm use vN|base

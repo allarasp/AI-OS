@@ -200,6 +200,137 @@ fn main() {
             if aios_engine::qwen3::prof::on() { eprintln!("{}", aios_engine::qwen3::prof::report()); }
             println!("model={} threads={} pp{}={:.1} tok/s tg{}={:.2} tok/s ({})", m.cfg.name, threads, pp, best_pp, tg, best_tg, aios_engine::cpu::describe());
         }
+        "batchcost" => {
+            // aiengine batchcost <model> [--adapter a.gguf] [-c ctx]: ms per
+            // forward pass of k tokens after a ctx-token prompt (the price of
+            // verifying k guessed tokens at once)
+            let m = load(&a[2]);
+            let ctx: usize = arg(&a, "-c", 1400);
+            let lora = a.iter().position(|x| x == "--adapter").map(|i| aios_engine::train::LoraSet::from_gguf(&m, &std::fs::read(&a[i + 1]).unwrap()).unwrap());
+            let ad = lora.as_ref().map(|l| l as &dyn aios_engine::qwen3::Adapter);
+            let toks: Vec<u32> = (0..ctx + 64).map(|i| (1000 + i * 7) as u32 % m.cfg.vocab as u32).collect();
+            let mut s = m.session(ctx + 64);
+            m.forward(&pool, &mut s, &toks[..ctx], false).unwrap();
+            let mut one = 1.0f64;
+            for k in [1usize, 2, 3, 4, 6, 8, 12, 16] {
+                let mut best = f64::MAX;
+                for _ in 0..4 {
+                    s.truncate(ctx);
+                    let t = Instant::now();
+                    m.forward_with(&pool, &mut s, &toks[ctx..ctx + k], true, ad).unwrap();
+                    best = best.min(t.elapsed().as_secs_f64() * 1000.0);
+                }
+                one = if k == 1 { best } else { one };
+                println!("k={:<2} {:>7.1} ms  ({:.2}x one token)", k, best, best / one);
+            }
+        }
+        "batchdiff" => {
+            // aiengine batchdiff <model> [--adapter a]: logits of one k-token
+            // pass vs k one-token passes (same tokens, same position)
+            let m = load(&a[2]);
+            let lora = a.iter().position(|x| x == "--adapter").map(|i| aios_engine::train::LoraSet::from_gguf(&m, &std::fs::read(&a[i + 1]).unwrap()).unwrap());
+            let ad = lora.as_ref().map(|l| l as &dyn aios_engine::qwen3::Adapter);
+            let v = m.cfg.vocab;
+            let ids = m.tok.encode("The weather in Tallinn today is cold, with light snow and a wind from the north. Tomorrow it will be a little warmer, but the snow will turn to rain in the evening and the roads", true);
+            let (head, tail) = ids.split_at(ids.len() - 16);
+            let mut s = m.session(256);
+            m.forward_with(&pool, &mut s, head, false, ad).unwrap();
+            let p = s.pos;
+            let batch = m.forward_with(&pool, &mut s, tail, true, ad).unwrap();
+            s.truncate(p);
+            let batch2 = m.forward_with(&pool, &mut s, tail, true, ad).unwrap();
+            let rep = batch.iter().zip(&batch2).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+            println!("batch twice: max |diff| {:.5}", rep);
+            s.truncate(p);
+            let mut singles = Vec::new();
+            for &t in tail {
+                singles.push(m.forward_with(&pool, &mut s, &[t], false, ad).unwrap());
+            }
+            s.truncate(p);
+            for (j, &t) in tail.iter().enumerate() {
+                let one2 = m.forward_with(&pool, &mut s, &[t], false, ad).unwrap();
+                let rep = singles[j].iter().zip(&one2).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+                println!("single twice row {}: max |diff| {:.5}", j, rep);
+            }
+            for k in 1..=tail.len() {
+                s.truncate(p);
+                let bk = m.forward_with(&pool, &mut s, &tail[..k], true, ad).unwrap();
+                let d0 = singles[0].iter().zip(&bk[..v]).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+                let dl = singles[k - 1].iter().zip(&bk[(k - 1) * v..k * v]).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+                println!("batch of {}: row 0 max |diff| {:.5}, last row {:.5}", k, d0, dl);
+            }
+            s.truncate(p);
+            for (j, &t) in tail.iter().enumerate() {
+                let one = m.forward_with(&pool, &mut s, &[t], false, ad).unwrap();
+                let b = &batch[j * v..(j + 1) * v];
+                let d = one.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+                let spread = one.iter().cloned().fold(f32::MIN, f32::max) - one.iter().cloned().fold(f32::MAX, f32::min);
+                println!("row {}: max |diff| {:.4} (logit range {:.1}), argmax {} vs {}", j, d, spread, sampler::argmax(&one), sampler::argmax(b));
+            }
+        }
+        "spec" => {
+            // aiengine spec <model> <system_prompt.txt> [bench.jsonl] [--adapter a] [--only N]
+            // the exam's cases decoded plainly and with prompt lookup: the
+            // answers must be the same; prints time and guesses kept
+            use aios_engine::{exam, spec};
+            use std::sync::atomic::Ordering::Relaxed;
+            let m = load(&a[2]);
+            let sys = std::fs::read_to_string(&a[3]).unwrap();
+            let base = sys.trim_start_matches("<|im_start|>system\n").trim_end_matches('\n').trim_end_matches("<|im_end|>").to_string();
+            let bench = a.get(4).filter(|x| !x.starts_with("--")).map(|p| std::fs::read_to_string(p).unwrap()).unwrap_or_else(|| exam::OS_SKILLS.to_string());
+            let lora = a.iter().position(|x| x == "--adapter").map(|i| aios_engine::train::LoraSet::from_gguf(&m, &std::fs::read(&a[i + 1]).unwrap()).unwrap());
+            let ad = lora.as_ref().map(|l| l as &dyn aios_engine::qwen3::Adapter);
+            let only: usize = arg(&a, "--only", usize::MAX);
+            let cases: Vec<_> = exam::cases(&bench).into_iter().take(only).collect();
+            let mut s = m.session(4096);
+            let ids = m.tok.encode(&format!("<|im_start|>system\n{}<|im_end|>\n", base), true);
+            m.forward_with(&pool, &mut s, &ids, false, None).unwrap();
+            let n = ids.len();
+            for (flag, st) in [("--ngram-min", &spec::NGRAM_MIN), ("--ngram-max", &spec::NGRAM_MAX), ("--kmin", &spec::K_MIN), ("--kmax", &spec::K_MAX)] {
+                if let Some(v) = a.iter().position(|x| x == flag).and_then(|i| a.get(i + 1)).and_then(|v| v.parse().ok()) {
+                    st.store(v, Relaxed);
+                }
+            }
+            // --draft small.gguf: guesses from a small model (after lookup
+            // unless --no-lookup)
+            let dm = a.iter().position(|x| x == "--draft").map(|i| load(&a[i + 1]));
+            let mut draft = dm.as_ref().map(|d| spec::Draft { pool: &pool, m: d, s: d.session(4096), stop: m.tok.eot.clone(), lookup: !a.iter().any(|x| x == "--no-lookup"), drafted: 0, looked_up: 0 });
+            let modes: Vec<bool> = if a.iter().any(|x| x == "--on-only") { vec![true] } else { vec![false, true] };
+            let mut res = Vec::new();
+            for on in modes {
+                spec::LOOKUP.store(on, Relaxed);
+                for c in [&spec::TRIED, &spec::KEPT, &spec::PASSES, &spec::TOKENS] {
+                    c.store(0, Relaxed);
+                }
+                let t0 = Instant::now();
+                let mut answers = Vec::new();
+                for c in &cases {
+                    s.truncate(n);
+                    let o = match (on, draft.as_mut()) {
+                        (true, Some(d)) => exam::run_guess(&pool, &m, &mut s, &base, ad, c, "", &|| false, Some(d)).unwrap(),
+                        _ => exam::run(&pool, &m, &mut s, &base, ad, c, &|| false).unwrap(),
+                    };
+                    answers.push(format!("{:?}\n{}", o.call, o.answer));
+                }
+                let secs = t0.elapsed().as_secs_f64();
+                let tok = spec::TOKENS.load(Relaxed);
+                println!("lookup {:<3}: {} tokens in {:.1} s ({:.2} tok/s, prompts included), {} passes, guesses kept {}/{}", if on { "on" } else { "off" }, tok, secs, tok as f64 / secs, spec::PASSES.load(Relaxed), spec::KEPT.load(Relaxed), spec::TRIED.load(Relaxed));
+                if let (true, Some(d)) = (on, draft.as_ref()) {
+                    println!("  guesses: {} from the draft model, {} from lookup", d.drafted, d.looked_up);
+                }
+                res.push((answers, secs));
+            }
+            if res.len() < 2 {
+                return;
+            }
+            let same = res[0].0.iter().zip(&res[1].0).filter(|(x, y)| x == y).count();
+            for (i, (x, y)) in res[0].0.iter().zip(&res[1].0).enumerate() {
+                if x != y {
+                    println!("DIFFERENT {}: {}\n  off: {}\n  on:  {}", i, cases[i].q, x.replace('\n', " | "), y.replace('\n', " | "));
+                }
+            }
+            println!("RESULT same answers {}/{}, time {:.1} s -> {:.1} s ({:.2}x)", same, cases.len(), res[0].1, res[1].1, res[0].1 / res[1].1);
+        }
         "ppl" => {
             let m = load(&a[2]);
             let text = std::fs::read_to_string(&a[3]).unwrap();

@@ -107,6 +107,13 @@ pub fn run(pool: &dyn Pool, m: &Model, s: &mut Session, system: &str, ad: Option
 /// (`[now]`, `[facts]`, the language hint, the question).
 #[allow(clippy::too_many_arguments)]
 pub fn run_with(pool: &dyn Pool, m: &Model, s: &mut Session, system: &str, ad: Option<&dyn Adapter>, c: &Case, facts: &str, stop: &dyn Fn() -> bool) -> Option<Outcome> {
+    run_guess(pool, m, s, system, ad, c, facts, stop, None)
+}
+
+/// `run_with` with a guesser for speculative decoding (`None`: prompt
+/// lookup when `spec::LOOKUP` is on).
+#[allow(clippy::too_many_arguments)]
+pub fn run_guess(pool: &dyn Pool, m: &Model, s: &mut Session, system: &str, ad: Option<&dyn Adapter>, c: &Case, facts: &str, stop: &dyn Fn() -> bool, mut guesser: Option<&mut dyn crate::spec::Guess>) -> Option<Outcome> {
     let lang = if crate::reflex::is_estonian(&c.q) { "[The user writes in Estonian: answer in Estonian.]\n" } else { "" };
     let mut msgs = alloc::vec![Msg::new("system", system)];
     for (role, text) in &c.history {
@@ -121,12 +128,8 @@ pub fn run_with(pool: &dyn Pool, m: &Model, s: &mut Session, system: &str, ad: O
         let ids = m.tok.encode(&chat::render(&m.tok, msgs, false), true);
         let common = s.tokens.iter().zip(ids.iter()).take_while(|(a, b)| a == b).count().min(ids.len() - 1);
         s.truncate(common);
-        let mut lg = m.forward_with(pool, s, &ids[common..], false, ad).ok()?;
-        let mut out = Vec::new();
-        for _ in 0..160 {
-            if stop() {
-                return None;
-            }
+        let lg = m.forward_with(pool, s, &ids[common..], false, ad).ok()?;
+        let mask = |lg: &mut [f32]| {
             if !allow {
                 for &t in &calltok {
                     lg[t as usize] = f32::NEG_INFINITY;
@@ -137,13 +140,11 @@ pub fn run_with(pool: &dyn Pool, m: &Model, s: &mut Session, system: &str, ad: O
                     lg[t as usize] = f32::NEG_INFINITY;
                 }
             }
-            let t = sampler::argmax(&lg);
-            if m.tok.eot.contains(&t) || s.pos + 1 >= s.ctx {
-                break;
-            }
-            out.push(t);
-            lg = m.forward_with(pool, s, &[t], false, ad).ok()?;
-        }
+        };
+        let out = match guesser.as_mut() {
+            Some(g) => crate::spec::decode_with(pool, m, s, ad, lg, 160, &mask, &mut |lg, _| sampler::argmax(lg), stop, Some(&mut **g))?,
+            None => crate::spec::decode(pool, m, s, ad, lg, 160, &mask, &mut |lg, _| sampler::argmax(lg), stop)?,
+        };
         Some(m.tok.decode(&out))
     };
     let first = gen(&msgs, true)?;
