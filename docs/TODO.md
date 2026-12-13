@@ -131,6 +131,27 @@ How it is kept (see CLAUDE.md):
   one (poweranswer) says "5 korda 4 korda on 625" in Estonian. Check the
   Estonian sentence (the Estonian Juhan, or a fixed template per language).
 
+## Learning from verified results (phase F, 2026-12-12)
+
+- Fact learning's retention budget (+0.10 nats on the model's own replay
+  answers) rejects every run since v17 (v18-v23; on the PC with
+  Qwen3-0.6B too): recalibrate it (compare with the exam, or measure
+  retention on held-out exam cases), so facts can be learned again. The
+  repetition after every boot is fixed (2026-12-13).
+- Practice material that teaches: train only on repaired solutions and
+  harder tasks (v25 trained on 63 first answers got worse, 26 -> 23 of 31);
+  sample several solutions (temperature) and train on the shortest
+  passing one; fewer tool conversations in the mix, or none.
+- Practice training is not checkpointed: a question during the run
+  cancels it and the next idle time starts over (as fact learning).
+- More verified material: mathematics (answers checked by math.js),
+  "what does this print" questions computed in QuickJS, Test262 (BSD) and
+  MDN examples (CC0) for JavaScript, AI-OS commands checked by running
+  them in a QEMU-like dry run.
+- The held-out set has 31 tasks; v4 already solves most of them. Add
+  harder tasks (multi-function, parsing, algorithms with edge cases) so
+  progress can show; Learning Center page for practice.
+
 ## Development tools (flaky)
 
 - test_learnpkg.py "progress after switching back" failed once inside

@@ -339,6 +339,22 @@ pub fn run(line: &str) -> Outcome {
                 Err(er) => card(Kind::Error, vec![er]),
             }
         }
+        "practice" => {
+            // phase F: verifiable practice and learning from what passes
+            let card = |k: Kind, l: Vec<String>| Outcome::Entries(vec![e(k, "practice", l)]);
+            match rest.trim() {
+                "now" => {
+                    crate::ai::local::PRACTICE_NOW.store(true, core::sync::atomic::Ordering::Relaxed);
+                    crate::ai::local::kick();
+                    card(Kind::Ai, vec!["Juku practises now (the AI cores; a question to Juku goes first); 'practice' shows the progress".into()])
+                }
+                "" => {
+                    let model = crate::ai::local::status().model.map(|m| m.name).unwrap_or_default();
+                    card(Kind::Ai, crate::ai::practice::describe(&model))
+                }
+                _ => card(Kind::Warn, vec!["usage: practice [now]".into()]),
+            }
+        }
         "math" => {
             // math.js: units, derivatives, simplification, matrices
             let card = |k: Kind, l: Vec<String>| Outcome::Entries(vec![e(k, "math", l)]);

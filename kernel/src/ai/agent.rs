@@ -46,6 +46,7 @@ pub fn activity(name: &str) -> &'static str {
         "calculate" => "calculating",
         "run_skill" | "skill_answer" => "running a skill",
         "save_skill" => "testing a new skill",
+        "practice_test" => "testing practice code",
         _ => "using a tool",
     }
 }
@@ -159,6 +160,21 @@ pub fn poll() {
         }
         // learning skills at idle (local.rs): the candidate, the result
         "skill_candidate" => reply(c.id, super::skills::candidate()),
+        // phase F: a practice solution against its task's hidden tests
+        "practice_test" => {
+            let out = match super::practice::task(&s("task")) {
+                Some(t) => {
+                    let v = super::practice::test(&t, &s("code"));
+                    if v.ok() {
+                        format!("pass {}/{}", v.passed, v.total)
+                    } else {
+                        format!("fail {}/{}: {}", v.passed, v.total, v.failure.unwrap_or_default())
+                    }
+                }
+                None => "fail: no such task".into(),
+            };
+            reply(c.id, out)
+        }
         "skill_learn" => {
             let shape = s("shape");
             let ex: Vec<(String, String)> = args

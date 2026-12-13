@@ -75,7 +75,11 @@ EliteDesk where the hardware matters.
 **Next:**
 1. Video: Opus/AAC audio decode (the HD Audio driver exists), VP9 then AV1
    software decode, `<video>` in the browser, then a YouTube client.
-2. Learning from verified results, JavaScript first (phase F).
+2. Learning from verified results, JavaScript first (phase F). Done
+   2026-12-13: practice with hidden tests in QuickJS, training on verified
+   solutions, held-out scores decide. First run: v4 26/31, the trained v25
+   23/31 (rejected: its own first answers teach nothing new). See
+   AI_ENGINE.md.
 3. A teacher model and model migration (phase G, decisions 8 and 9).
 
 **Later:** NVMe driver; file snapshots; a native coding agent on Juku;
@@ -391,7 +395,7 @@ dense models larger than RAM (decision 9), pretraining our own model.
 | C | Juhan registry, routing, 10 profiles with test sets, prompt caches (done 2026-12-11) | QEMU, test sets |
 | D | Prompt-lookup, then speculative decoding (done 2026-12-12) | engine tests; tokens/s and J/token on the EliteDesk |
 | E | Skill library in the QuickJS sandbox (done 2026-12-12) | QEMU |
-| F | Learning from verified results, JavaScript first | QEMU; long runs on the EliteDesk |
+| F | Learning from verified results, JavaScript first (done 2026-12-13) | QEMU; long runs on the EliteDesk |
 | G | Teacher model (8B or streamed 30B-A3B), Juku's exam, model migration | the EliteDesk |
 
 ### 11. Juku's memory and learning loop (plan, 2026-12-09)

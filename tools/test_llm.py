@@ -113,6 +113,13 @@ print("\n".join(l for l in vm.log().splitlines() if "episode " in l))
 vm.type("Mis on 15% 240-st?\n")
 if vm.wait_for(": skill ", 120) != "ok":
     fails.append("skill episode")
+# practice (phase F): a held-out scoring run starts, answers are tested in
+# the sandbox; then it is turned off so the learning checks below run alone
+vm.type("practice now\n")
+if vm.wait_for("held-out capitalize_words ", 300) != "ok":
+    fails.append("practice")
+vm.type("set ai_practice=off\n")
+time.sleep(1)
 # network upload of a second copy, then load that copy (PUTB/PUTC/PUTE)
 env = dict(os.environ, AIOS_CONFIG=os.path.join(OUT, "devices.json"), AIOS_HOST="127.0.0.1", AIOS_PORT=str(PORT))
 if vm.wait_for("devd: remote", 60) == "ok":

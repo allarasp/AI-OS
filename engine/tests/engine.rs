@@ -628,3 +628,57 @@ fn skills_parse_route_and_run() {
 fn serde_like_quote(s: &str) -> String {
     aios_engine::skill::quote(s)
 }
+
+/// Phase F: every practice task parses, its reference solution passes all
+/// its tests and an empty solution fails them (checked in Node when it is
+/// here); code extraction and the verdict.
+#[test]
+fn practice_tasks_are_sound() {
+    use aios_engine::practice::{code_of, script, tasks, verdict};
+    let all = tasks();
+    assert!(all.len() >= 100, "{} tasks", all.len());
+    let held = all.iter().filter(|t| t.held).count();
+    assert!(held >= 25 && held < all.len() / 2, "{} held out", held);
+    let mut ids: Vec<&str> = all.iter().map(|t| t.id.as_str()).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), all.len(), "task ids are unique");
+    assert_eq!(code_of("Here:\n```javascript\nfunction f(){}\n```\nDone").as_deref(), Some("function f(){}"));
+    assert_eq!(code_of("```\nexport function f(){}\n```").as_deref(), Some("function f(){}"));
+    assert_eq!(code_of("const f = x => x;").as_deref(), Some("const f = x => x;"));
+    assert_eq!(code_of("I cannot do that."), None);
+    let tests = vec!["f(1) === 2".to_string(), "f(2) === 4".to_string()];
+    assert!(verdict(Ok("[true,true]"), &tests).ok());
+    let v = verdict(Ok("[true,\"f(2) gave 3\"]"), &tests);
+    assert_eq!((v.passed, v.ok()), (1, false));
+    assert!(v.failure.unwrap().contains("f(2) gave 3"));
+    assert!(verdict(Err("SyntaxError: unexpected token"), &tests).failure.unwrap().contains("SyntaxError"));
+    if std::process::Command::new("node").arg("--version").output().is_err() {
+        eprintln!("node not found: practice tests are checked in QEMU only");
+        return;
+    }
+    let p = std::env::temp_dir().join(format!("aios-practice-{}.js", std::process::id()));
+    let mut js = String::from("const vm = require('vm'); const out = [];\n");
+    for t in &all {
+        js.push_str(&format!("try {{ out.push(vm.runInNewContext({}, {{}}, {{timeout: 3000}})); }} catch (e) {{ out.push(JSON.stringify(['error ' + e])); }}\n", aios_engine::skill::quote(&script(&t.reference, &t.tests))));
+        js.push_str(&format!("try {{ out.push(vm.runInNewContext({}, {{}}, {{timeout: 3000}})); }} catch (e) {{ out.push(JSON.stringify(['error ' + e])); }}\n", aios_engine::skill::quote(&script("", &t.tests))));
+    }
+    js.push_str("console.log(out.join('\\n'));\n");
+    std::fs::write(&p, js).unwrap();
+    let o = std::process::Command::new("node").arg(&p).output().unwrap();
+    let _ = std::fs::remove_file(&p);
+    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), all.len() * 2, "{}", String::from_utf8_lossy(&o.stderr));
+    let mut bad = Vec::new();
+    for (i, t) in all.iter().enumerate() {
+        let good = verdict(Ok(lines[2 * i]), &t.tests);
+        if !good.ok() {
+            bad.push(format!("{}: reference fails: {:?}", t.id, good.failure));
+        }
+        if verdict(Ok(lines[2 * i + 1]), &t.tests).passed > 0 {
+            bad.push(format!("{}: an empty solution passes a test", t.id));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}

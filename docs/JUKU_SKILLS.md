@@ -119,6 +119,18 @@ the EliteDesk:
 - **Never**: `tap`, `keys`, deploy, persist (they act as the user or
   replace the system).
 
+### Practice: learning from verified results (2026-12-12)
+- **Teach**: `practice` shows what Juku practised (JavaScript tasks with
+  hidden tests), how each version scores on the held-out tasks and the
+  training runs; `practice now` starts at once; `set ai_practice=off`
+  stops it. In the manual.
+- **Juku may** practise at idle and train trial versions from solutions
+  that pass every test, without asking (the user's decision, 2026-12-09:
+  learn from verified results). A trial version becomes active only when
+  it solves more held-out tasks; Juku's exam then checks its OS skills
+  and the best version stays active; `llm rollback` undoes it.
+- **Never**: train on held-out tasks or on code that failed a test.
+
 ### Skills and math.js (2026-12-12)
 - **Teach**: what a skill is (a small tested program answering a kind of
   question at once), the built-in ones, `skills`, `skills test`,

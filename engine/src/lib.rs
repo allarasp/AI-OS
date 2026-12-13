@@ -30,3 +30,4 @@ pub mod exam;
 pub mod juhan;
 pub mod spec;
 pub mod skill;
+pub mod practice;

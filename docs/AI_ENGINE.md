@@ -313,6 +313,7 @@ llm spec [n]        prompt lookup measured on n exam cases (plain, then on)
 skills              the skills (built in and Juku's), their tests and uses
 skills test|show NAME|add PATH|learn|archive NAME
 math <expression>   math.js: units, derivatives, simplify, matrices
+practice [now]      phase F: practice tasks, held-out scores, training runs
 learn import <path> import a training package; learn: status
 learn pause|resume  pause the package job; learn save; learn use <id>
 open learning       the Learning Center
@@ -323,7 +324,7 @@ Config: `llm_model`, `llm_autoload` (on), `llm_ctx` (4096), `llm_temp` (0.3),
 `ai_route` (local), `home_country` (weather place names), `ai_cores`,
 `learn_auto` (on), `learn_idle_min` (10), `learn_eval_min` (45; or
 `learn_eval_steps` for a fixed step count), `learn_ckpt_min` (20),
-`learn_prof` (off), `ai_exam` (on: examine new versions when idle), `ai_juhans` (on), `ai_guess` (on: prompt lookup decoding; `ai_lookup` is the encyclopedia), `ai_skills` (on: tier-2 skills), `ai_skill_learn` (on: learn skills at idle), `ui_ai` (on: the idle UI core helps), `ui_ai_idle_min` (5).
+`learn_prof` (off), `ai_exam` (on: examine new versions when idle), `ai_juhans` (on), `ai_guess` (on: prompt lookup decoding; `ai_lookup` is the encyclopedia), `ai_skills` (on: tier-2 skills), `ai_skill_learn` (on: learn skills at idle), `ai_practice` (on: practise at idle), `ui_ai` (on: the idle UI core helps), `ui_ai_idle_min` (5).
 
 The local AI's name is **Juku**, whatever model runs underneath: the chat
 system prompt introduces it (and the model under it), answers are titled
@@ -551,4 +552,45 @@ a lock, so interrupts stay on). `calculate` tries the native calculator
 first and math.js for the rest: units (5 inch to cm), derivative('x^3',
 'x'), simplify, matrices, complex and big numbers. `math <expr>` in the
 console.
+
+## Learning from verified results (phase F, 2026-12-12)
+
+Juku practises tasks it can check itself and learns only from what passes
+(`aios_engine::practice`, kernel `ai::practice`, the practice loop in
+`ai::local`).
+
+- **Tasks**: 101 JavaScript exercises written for AI-OS
+  (`engine/data/practice/js.jsonl`, made by `tools/mk_practice_js.py`):
+  a prompt, test expressions that must be true, a reference solution. The
+  engine test runs every reference against its tests in Node (all pass)
+  and an empty solution (none pass). 31 tasks are held out: never
+  practised or trained on, they score each version (one greedy attempt
+  each).
+- **Practice** (idle, `learn_idle_min`; `practice now`): the active
+  version writes a solution (greedy, Juku's short system prompt); the UI
+  core runs it with the hidden tests in QuickJS (no natives, 32 MB, 3 s);
+  a failure goes back as "The code failed a test: ...", up to two
+  repairs. A passing solution goes to `/aios/practice/verified.jsonl`
+  with its task and version; every attempt to `attempts.tsv`.
+- **Training**: when every task was tried and there are new solutions
+  (at least 20): LoRA from the active version on the verified solutions
+  (prompt -> the code), replay alternating its own answers and the tool
+  conversations, 80 steps at most, general-text perplexity within 5%.
+  The result is a trial version; it becomes active only if it solves more
+  held-out tasks than its parent, then Juku's exam checks its OS skills.
+- **First run on the EliteDesk** (2026-12-12/13): v4 solves 26 of 31
+  held-out tasks (10-37 s each); it solved 65 of 70 practice tasks
+  (2 only after a repair; 82 attempts in about 50 min). Training on the
+  65 (73 min) made v25: 23 of 31, rejected. The practised solutions got
+  less likely (0.016 -> 0.027 nats/token), its own replay answers too
+  (0.205 -> 0.317), general text better (perplexity 11.6 -> 10.6): with
+  63 of 65 solutions being its own first answers there was nothing new to
+  learn, and the mixed-in tool conversations moved it. Conclusion: the
+  loop and its gates work; useful material must be what the model does
+  not do yet (repairs on harder tasks, a teacher in phase G).
+- **Fact learning, found on the way**: every automatic fact run since
+  v17 was rejected by its retention budget (+0.10 nats on the model's own
+  answers; also on the PC with Qwen3-0.6B, before and after phase D) and
+  repeated after every boot (35 min each). It now waits until the facts
+  change; the budget itself is a TODO item.
 

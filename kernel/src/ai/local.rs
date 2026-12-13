@@ -241,6 +241,12 @@ pub fn maybe_auto_learn() {
     if ids.is_empty() || *AUTO_TRIED.lock() == ids {
         return;
     }
+    // the same facts were already tried and rejected (also before a
+    // reboot): wait for a change ('llm learn' still tries at once)
+    if super::knowledge::versions().iter().any(|v| v.model == m.name && v.status == "rejected" && ids.iter().all(|i| v.facts.contains(i))) {
+        *AUTO_TRIED.lock() = ids;
+        return;
+    }
     *AUTO_TRIED.lock() = ids;
     crate::info!("learn: idle for {} min with new facts; starting a learning run", idle_min);
     let _ = submit(Req::Learn { auto: true });
@@ -359,6 +365,7 @@ fn leader(_cpu: usize, _arg: u64) {
     let mut cur: Option<Loaded> = None;
     let mut job: Option<super::school::Job> = None;
     let mut exam: Option<ExamRun> = None;
+    let mut practice: Option<PracticeScore> = None;
     set(|s| s.state = "ready".into());
     let mut seen = QSEQ.load(Ordering::Acquire);
     while cores::RUN.load(Ordering::Acquire) {
@@ -393,6 +400,19 @@ fn leader(_cpu: usize, _arg: u64) {
                     continue;
                 }
             }
+            // nothing asked for a while: practise verifiable tasks, learn
+            // from the solutions that pass (phase F)
+            if let Some(l) = cur.as_mut() {
+                if practice_due() {
+                    cores::HOT.store(true, Ordering::Relaxed);
+                    let worked = practice_tick(&pool, l, &mut practice);
+                    cores::HOT.store(false, Ordering::Relaxed);
+                    if worked {
+                        continue;
+                    }
+                    PRACTICE_NOW.store(false, Ordering::Relaxed);
+                }
+            }
             // nothing asked: learn the active package, one unit at a time
             if let (Some(l), Some(j)) = (cur.as_mut(), job.as_mut()) {
                 let mut cx = super::school::Ctx { pool: &pool, m: &l.m, adapter: &mut l.adapter, prefix: l.prefix.as_ref() };
@@ -419,6 +439,7 @@ fn leader(_cpu: usize, _arg: u64) {
         match req {
             Req::Load { vol, path } => {
                 cur = None; // free the old model first
+                practice = None;
                 set(|s| s.model = None);
                 match load(vol, &path) {
                     Ok(mut l) => {
@@ -1948,6 +1969,310 @@ fn skill_promote(pool: &CorePool, l: &mut Loaded) -> String {
     let r = super::agent::call("skill_learn", &args, &|| !cores::RUN.load(Ordering::Acquire));
     crate::info!("skills: {}", r);
     format!("questions like \"{}\": {}", shape, r)
+}
+
+// ------------------------------------------------ phase F: practice
+
+/// `practice now`: practise without waiting for the idle time.
+pub static PRACTICE_NOW: AtomicBool = AtomicBool::new(false);
+
+/// A held-out scoring run in progress (one task per idle tick).
+struct PracticeScore {
+    v: u32,
+    set: Option<aios_engine::train::LoraSet>,
+    tasks: Vec<aios_engine::practice::Task>,
+    next: usize,
+    passed: Vec<String>,
+}
+
+fn practice_due() -> bool {
+    if crate::sys::config::get("ai_practice").map(|v| v == "off").unwrap_or(false) || ai_wanted() {
+        return false;
+    }
+    if PRACTICE_NOW.load(Ordering::Relaxed) {
+        return true;
+    }
+    let idle_min: u64 = crate::sys::config::get("learn_idle_min").and_then(|v| v.parse().ok()).unwrap_or(10);
+    ms().saturating_sub(LAST_INPUT_MS.load(Ordering::Relaxed)) >= idle_min * 60_000
+}
+
+/// The model's answer to a practice conversation (greedy, Juku's short
+/// system prompt, the given adapter); the chat's system prompt is put
+/// back afterwards. None when a question came.
+fn practice_gen(pool: &CorePool, l: &mut Loaded, set: Option<&aios_engine::train::LoraSet>, use_active: bool, turns: &[(String, String)]) -> Option<String> {
+    let mut msgs = vec![Msg::new("system", SYSTEM)];
+    for (r, t) in turns {
+        msgs.push(Msg::new(r, t));
+    }
+    let ids = l.m.tok.encode(&chat::render(&l.m.tok, &msgs, false), true);
+    let stop = || ai_wanted() || !cores::RUN.load(Ordering::Acquire);
+    l.s.reset();
+    let ad: Option<&dyn aios_engine::qwen3::Adapter> = match set {
+        Some(s) => Some(s),
+        None if use_active => l.adapter.as_ref().map(|a| &a.1 as &dyn aios_engine::qwen3::Adapter),
+        None => None,
+    };
+    let out = l.m.forward_with(pool, &mut l.s, &ids, false, ad).ok().and_then(|lg| aios_engine::spec::decode(pool, &l.m, &mut l.s, ad, lg, 700, &|_| {}, &mut |lg, _| aios_engine::sampler::argmax(lg), &stop));
+    let text = out.map(|o| l.m.tok.decode(&o));
+    l.s.reset();
+    if let Some((b, k, _)) = l.prefix.as_ref().map(|p| (p.0.clone(), p.1, p.2)) {
+        let _ = l.s.load_prefix(&b, k);
+    }
+    text
+}
+
+/// Test code on the UI core: (passed, why it failed).
+fn practice_check(task: &aios_engine::practice::Task, answer: &str) -> (bool, String) {
+    let Some(code) = aios_engine::practice::code_of(answer) else {
+        return (false, "the answer has no code".into());
+    };
+    let args = format!("{{\"task\":{},\"code\":{}}}", crate::sys::model::esc(&task.id), crate::sys::model::esc(&code));
+    let r = super::agent::call("practice_test", &args, &|| !cores::RUN.load(Ordering::Acquire));
+    (r.starts_with("pass"), r.split_once(": ").map(|x| x.1.to_string()).unwrap_or(r))
+}
+
+/// One unit of practice. False when there is nothing to do.
+fn practice_tick(pool: &CorePool, l: &mut Loaded, st: &mut Option<PracticeScore>) -> bool {
+    use super::knowledge as kn;
+    use super::practice as pr;
+    let model = l.m.cfg.name.clone();
+    // 1. a scoring run: one held-out task, one greedy attempt
+    if let Some(x) = st.as_mut() {
+        if x.next < x.tasks.len() {
+            let t = x.tasks[x.next].clone();
+            let use_active = false;
+            set(|s| s.detail = format!("practice: scoring {} ({}/{})", super::exam::name(x.v), x.next + 1, x.tasks.len()));
+            let t0 = ms();
+            let Some(ans) = practice_gen(pool, l, x.set.as_ref(), use_active, &[("user".into(), aios_engine::practice::ask(&t))]) else { return true };
+            let (ok, why) = practice_check(&t, &ans);
+            crate::info!("practice: {} held-out {} {} ({} ms){}", super::exam::name(x.v), t.id, if ok { "pass" } else { "fail" }, ms() - t0, if ok { String::new() } else { format!(": {}", why.chars().take(160).collect::<String>()) });
+            if ok {
+                x.passed.push(t.id.clone());
+            }
+            x.next += 1;
+            return true;
+        }
+        let x = st.take().unwrap();
+        pr::record_score(&model, x.v, &x.passed, x.tasks.len());
+        crate::info!("practice: {} solves {} of {} held-out tasks", super::exam::name(x.v), x.passed.len(), x.tasks.len());
+        return true;
+    }
+    let active = super::exam::active(&model);
+    let trial = kn::versions().into_iter().find(|v| v.model == model && v.status == "trial");
+    // 2. scores: the active version (the reference), then a trial version
+    for v in core::iter::once(active).chain(trial.as_ref().map(|t| t.v)) {
+        if pr::score(&model, v).is_none() {
+            // its own copy of the adapter: the active one may change
+            // while the run goes on (a learning run, the exam)
+            let set = if v == 0 {
+                None
+            } else {
+                match crate::fs::read(l.vol, &kn::adapter_path(v)).map_err(String::from).and_then(|b| aios_engine::train::LoraSet::from_gguf(&l.m, &b)) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        crate::warn!("practice: v{} not loadable: {}", v, e);
+                        pr::record_score(&model, v, &[], 0);
+                        return true;
+                    }
+                }
+            };
+            let tasks: Vec<_> = aios_engine::practice::tasks().into_iter().filter(|t| t.held).collect();
+            crate::info!("practice: scoring {} on {} held-out tasks", super::exam::name(v), tasks.len());
+            *st = Some(PracticeScore { v, set, tasks, next: 0, passed: Vec::new() });
+            return true;
+        }
+    }
+    // 3. a scored trial version: kept only if it solves more held-out tasks
+    if let Some(t) = trial {
+        let parent = pr::trained_from(t.v).map(|x| x.0).unwrap_or(active);
+        let (now, total) = pr::score(&model, t.v).unwrap_or((0, 0));
+        let (before, _) = pr::score(&model, parent).unwrap_or((0, 0));
+        if now > before && total > 0 {
+            let r = activate(l, t.v);
+            let msg = format!("v{} solves {} of {} held-out JavaScript tasks against {} for {}", t.v, now, total, before, super::exam::name(parent));
+            pr::record_training(t.v, parent, pr::trained_count(), &format!("kept: {} -> {} of {}", before, now, total));
+            post(Entry::new(Kind::Good, "practice", vec![
+                msg,
+                match r {
+                    Ok(()) => format!("v{} is active; Juku's exam checks next that its OS skills did not suffer ('llm rollback' undoes it)", t.v),
+                    Err(e) => format!("but it could not be activated: {}", e),
+                },
+            ]));
+        } else {
+            let mut vs = kn::versions();
+            for x in vs.iter_mut().filter(|x| x.v == t.v) {
+                x.status = "rejected".into();
+                x.note = format!("practice: {} of {} held-out tasks, {} before", now, total, before);
+            }
+            let _ = kn::save_versions(vs);
+            pr::record_training(t.v, parent, pr::trained_count(), &format!("rejected: {} -> {} of {}", before, now, total));
+            post(Entry::new(Kind::Warn, "practice", vec![format!("v{} (trained on verified solutions) solves {} of {} held-out tasks against {} for {}: not kept", t.v, now, total, before, super::exam::name(parent))]));
+        }
+        return true;
+    }
+    // 4. practise the next task: a first attempt, then up to two repairs;
+    // 5. when every task was tried by this version and there are enough
+    // new verified solutions (the ones found by a repair are what it does
+    // not do yet): a training run
+    let Some(task) = pr::next_task(active) else {
+        let n = pr::verified().len();
+        if n >= pr::BATCH && n > pr::trained_count() {
+            practice_train(pool, l, active);
+            warm(pool, l);
+            return true;
+        }
+        return false;
+    };
+    set(|s| s.detail = format!("practice: {}", task.id));
+    let mut turns = vec![("user".to_string(), aios_engine::practice::ask(&task))];
+    for attempt in 1..=pr::ATTEMPTS {
+        let t0 = ms();
+        let Some(ans) = practice_gen(pool, l, None, true, &turns) else { return true };
+        let (ok, why) = practice_check(&task, &ans);
+        let took = ms() - t0;
+        pr::add_attempt(&task.id, active, attempt, ok, took, &why);
+        crate::info!("practice: {} attempt {} {} ({} ms){}", task.id, attempt, if ok { "pass" } else { "fail" }, took, if ok { String::new() } else { format!(": {}", why.chars().take(160).collect::<String>()) });
+        if ok {
+            if let Some(code) = aios_engine::practice::code_of(&ans) {
+                pr::add_verified(&task, &code, attempt, active);
+            }
+            return true;
+        }
+        turns.push(("assistant".into(), ans));
+        turns.push(("user".into(), aios_engine::practice::repair(&why)));
+    }
+    true
+}
+
+/// Train a version on the verified solutions (from the active one, with
+/// replay of its own answers and the tool conversations, under the
+/// retention budget). It becomes a trial version; its held-out score
+/// decides whether it is kept.
+fn practice_train(pool: &CorePool, l: &mut Loaded, parent: u32) {
+    use super::knowledge::{self as kn, Version};
+    use super::practice as pr;
+    use aios_engine::learn::{self, EvalSet, Example, LearnCfg, Progress, Verdict};
+    use aios_engine::train::{encode_chat, encode_sample, Sample};
+    PREEMPT.store(false, Ordering::Release);
+    let recs = pr::verified();
+    let model = l.m.cfg.name.clone();
+    let t0 = ms();
+    crate::info!("practice: training on {} verified solutions (from {})", recs.len(), super::exam::name(parent));
+    learn_set(|s| {
+        *s = Default::default();
+        s.active = true;
+        s.phase = "practice: training on verified solutions".into();
+        s.started_ms = t0;
+    });
+    let ex = |l: &Loaded, q: &str, a: &str| {
+        let (toks, mask) = encode_sample(&l.m, SYSTEM, &Sample { prompt: q.into(), response: a.into() });
+        Example { toks, mask }
+    };
+    let mut new = Vec::new();
+    let mut held = Vec::new();
+    for (i, (_, q, a)) in recs.iter().enumerate() {
+        if i % 5 == 4 { held.push(ex(l, q, a)) } else { new.push(ex(l, q, a)) }
+    }
+    learn_set(|s| s.samples = new.len());
+    let prompts: Vec<String> = GENERAL_PROMPTS.lines().filter_map(|q| q.strip_prefix("Q: ").map(String::from)).collect();
+    let current = l.adapter.as_ref().map(|a| a.1.clone());
+    learn_set(|s| s.phase = "practice: recording what it already knows (replay)".into());
+    let all = learn::replay_set_with(pool, &l.m, current.as_ref(), SYSTEM, &prompts, 48);
+    if stop_wanted() {
+        learn_set(|s| s.active = false);
+        crate::info!("practice: training interrupted; it starts again when the machine is idle");
+        return;
+    }
+    let (rp, keep) = all.split_at(all.len() * 3 / 4);
+    // replay alternates the model's own answers and tool conversations
+    let tools: Vec<Example> = aios_engine::exam::practice().iter().take(24).map(|t| {
+        let (toks, mask) = encode_chat(&l.m, t);
+        Example { toks, mask }
+    }).collect();
+    let mut replay = Vec::new();
+    for i in 0..rp.len().max(tools.len()) {
+        if let Some(x) = rp.get(i) { replay.push(x.clone()); }
+        if let Some(x) = tools.get(i) { replay.push(x.clone()); }
+    }
+    let text = l.m.tok.encode(GENERAL_TEXT, false);
+    let eval = EvalSet { knowledge: held, retention: keep.to_vec(), text: text[..text.len().min(512)].to_vec(), ctx: 256 };
+    learn_set(|s| s.phase = "practice: measuring the current version".into());
+    let base = learn::evaluate(pool, &l.m, current.as_ref(), &eval);
+    // the gates that decide are the held-out score (next) and Juku's exam
+    // (after activation); here only general text must not get worse than
+    // 5% perplexity. The replay budget of fact learning (+0.10 nats on the
+    // model's own answers) rejects every run (measured 2026-12-12, v18-v24,
+    // also on the PC with Qwen3-0.6B before phase D): +0.30 here.
+    let cfg = LearnCfg { steps: (new.len() * 2).clamp(30, 80), lr: 1e-4, rank: 8, replay_per_new: 1, eval_every: 10, min_knowledge_gain: -1.0, max_retention_increase: 0.30, ..LearnCfg::default() };
+    learn_set(|s| {
+        s.base = Some((base.knowledge, base.retention, base.ppl));
+        s.budget = (base.ppl * (1.0 + cfg.max_ppl_increase), base.retention + cfg.max_retention_increase);
+        s.phase = "practice: training".into();
+        s.total = cfg.steps;
+    });
+    let (set, verdict, _) = learn::learn_from(pool, &l.m, current.as_ref(), &new, &replay, &eval, &base, &cfg, &mut |p| {
+        match p {
+            Progress::Step { step, loss, replay_loss, .. } => {
+                crate::info!("practice: step {} loss {:.3} replay {:.3}", step, loss, replay_loss);
+                learn_set(|s| {
+                    s.step = step;
+                    s.losses.push(loss);
+                    s.replay_losses.push(replay_loss);
+                    s.phase = "practice: training".into();
+                })
+            }
+            Progress::Eval { step, report, within } => {
+                crate::info!("practice: step {} eval: solutions {:.3} (from {:.3}), retention {:.3} (from {:.3}), perplexity {:.2} (from {:.2}) {}", step, report.knowledge, base.knowledge, report.retention, base.retention, report.ppl, base.ppl, if within { "within budget" } else { "over budget" });
+                learn_set(|s| {
+                    s.evals.push((step, report.knowledge, report.retention, report.ppl, within));
+                    s.phase = "practice: evaluating".into();
+                })
+            }
+        }
+        !stop_wanted()
+    });
+    let minutes = (ms() - t0) as f32 / 60_000.0;
+    let mut vs = kn::versions();
+    let next = vs.iter().map(|v| v.v).max().unwrap_or(0) + 1;
+    let finish = |v: String| {
+        crate::info!("practice: {}", v);
+        learn_set(|s| {
+            s.active = false;
+            s.phase = "done".into();
+            s.verdict = v;
+            s.finished_ms = ms();
+        });
+    };
+    match verdict {
+        Verdict::Accepted { step, report } => {
+            let set = set.unwrap();
+            let bytes = set.to_gguf(&l.m.cfg.arch, &format!("aios-learned-v{}", next));
+            if let Err(e) = kn::write_file(l.vol, &kn::adapter_path(next), &bytes) {
+                return finish(format!("could not save the adapter: {}", e));
+            }
+            vs.push(Version { v: next, status: "trial".into(), model, facts: Vec::new(), step, knowledge: (base.knowledge, report.knowledge), retention: (base.retention, report.retention), ppl: (base.ppl, report.ppl), minutes, note: format!("practice: {} verified JavaScript solutions", recs.len()) });
+            let _ = kn::save_versions(vs);
+            pr::record_training(next, parent, recs.len(), "trained; the held-out score decides");
+            post(Entry::new(Kind::Ai, "practice", vec![
+                format!("trained v{} on {} verified JavaScript solutions ({:.0} min)", next, recs.len(), minutes),
+                format!("practised solutions: {:.2} -> {:.2} nats/token; general ability: retention {:.2} -> {:.2}, perplexity {:.1} -> {:.1}", base.knowledge, report.knowledge, base.retention, report.retention, base.ppl, report.ppl),
+                "next: it is scored on the held-out tasks; it is kept only if it solves more".into(),
+            ]));
+            finish(format!("trained v{} (trial)", next));
+        }
+        Verdict::Rejected { reason, best } => {
+            let r = best.unwrap_or(base);
+            vs.push(Version { v: next, status: "rejected".into(), model, facts: Vec::new(), step: 0, knowledge: (base.knowledge, r.knowledge), retention: (base.retention, r.retention), ppl: (base.ppl, r.ppl), minutes, note: format!("practice: {}", reason) });
+            let _ = kn::save_versions(vs);
+            pr::record_training(next, parent, recs.len(), &format!("rejected in training: {}", reason));
+            post(Entry::new(Kind::Warn, "practice", vec![format!("training on {} verified solutions rejected: {}", recs.len(), reason), "nothing was changed".into()]));
+            finish(format!("v{} rejected: {}", next, reason));
+        }
+        Verdict::Cancelled => {
+            learn_set(|s| s.active = false);
+            crate::info!("practice: training interrupted; it starts again when the machine is idle");
+        }
+    }
 }
 
 fn exam_finish(l: &mut Loaded, x: ExamRun) {
