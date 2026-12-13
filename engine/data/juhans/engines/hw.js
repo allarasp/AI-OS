@@ -5,6 +5,8 @@
 // E-series values, a component table (pinouts and key data from the
 // manufacturers' datasheets), interface standards, and this computer's
 // own hardware from the "sys" probe (AI-OS's system_info).
+// test: answer("What is the bandwidth of DDR4-2133?", "en", {}).includes("17067 MB/s")
+// test: answer("What is the bandwidth of DDR4-3200?", "en", {}).includes("25600 MB/s")
 // test: answer("What resistor do I need for a red LED (2.0 V, 20 mA) on a 5 V supply?", "en", {}).includes("150 Ω")
 // test: answer("What is the colour code of a 4.7 kΩ resistor with 5% tolerance?", "en", {}) === "4.7 kΩ ±5%: yellow, violet, red, gold."
 // test: answer("What value is a resistor with bands brown, black, orange?", "en", {}).includes("10 kΩ")
@@ -220,7 +222,8 @@ function answer(q, lang, ctx) {
   // ---- standards
   for (const [re, en, ee] of STD) if (re.test(l) && /current|vool|max|power|mA|amp|võimsus/.test(l) && !/charger|laadija/.test(l)) return say(lang, en, ee);
   if ((m = l.match(/ddr(\d)-(\d{3,4})/))) {
-    const mts = Number(m[2]), mb = mts * 8;
+    // the rates are multiples of 100/3 MT/s: DDR4-2133 is 2133⅓, 2666 is 2666⅔
+    const mts = Number(m[2]), exact = Math.round(mts * 3 / 100) * 100 / 3, mb = Math.round((Math.abs(exact - mts) < 1 ? exact : mts) * 8);
     return say(lang, "DDR" + m[1] + "-" + mts + ": " + mts + " MT/s × 8 bytes = " + mb + " MB/s ≈ " + (mb / 1000).toFixed(1) + " GB/s per module (64-bit channel); dual channel doubles it.", "DDR" + m[1] + "-" + mts + ": " + mts + " MT/s × 8 baiti = " + mb + " MB/s ≈ " + (mb / 1000).toFixed(1).replace(".", ",") + " GB/s mooduli kohta; kahe kanaliga kaks korda rohkem.");
   }
   if (/\bawg\b|wire gauge|juhtme ristlõige|ristlõige/.test(l)) {

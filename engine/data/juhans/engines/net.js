@@ -35,6 +35,7 @@
 // test: answer("What does HTTP status 301 mean?", "en", {}).includes("Moved Permanently")
 // test: answer("Is 172.20.1.1 a private IP address?", "en", {}).startsWith("Yes")
 // test: answer("Is 8.8.8.8 a private IP address?", "en", {}).startsWith("No")
+// test: needs("Is 192.168.50.1 a private address?", "en").length === 0
 // test: answer("Which protocol does ping use?", "en", {}).includes("ICMP")
 // test: answer("What is the maximum data rate of 802.11n with one spatial stream at 40 MHz and short guard interval?", "en", {}).includes("150")
 // test: answer("What does DHCP do?", "en", {}) === null
@@ -109,7 +110,8 @@ function needs(q, lang) {
   if (/round trip|latency|\bping\b.*\d|ms\b.*\b(to|kuni)\b|viivitus/.test(l) && h) return ["net", "ping:" + h];
   if (/internet|veeb/.test(l) && /(work|up|down|online|töötab|ei tööta|ühendus|connected)/.test(l)) return ["net", "ping:gw", "dns:example.com", "http:example.com"];
   if (h && /reach|connect|up\b|online|respond|kättesaadav|ühendu|ligi|vastab/.test(l)) return ["net", "dns:" + h, "tcp:" + h + ":443"];
-  if (h && /\bip\b|address|aadress|resolve|lahenda/.test(l) && !/subnet|\/\d/.test(l)) return ["net", "dns:" + h];
+  // an address literal needs no lookup, and "is X private?" is a range question
+  if (h && /\bip\b|address|aadress|resolve|lahenda/.test(l) && !/subnet|\/\d|private|public|privaat|avalik|internal|sisevõrgu/.test(l) && !/^\d+(\.\d+){3}$/.test(h)) return ["net", "dns:" + h];
   if (mine && /\bip\b|address|aadress|gateway|lüüs|dns|network|võrk|connected|ühendatud/.test(l)) return ["net"];
   return [];
 }

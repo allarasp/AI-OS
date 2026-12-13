@@ -15,6 +15,11 @@
 // test: answer("What does 'set ai_cache' do?", "en", {}).includes("repeated question")
 // test: answer("How do I change the keyboard layout in AI-OS?", "en", {}).includes("set keyboard=")
 // test: answer("What is Juku?", "en", {}) === null
+// test: answer("Which command shows Juku's exam scores?", "en", {}).includes("'llm exam'")
+// test: answer("Mis käsuga näen Juhanite tulemusi?", "et", {}).includes("'llm juhans'")
+// test: answer("How do I undo the last learned version?", "en", {}).includes("'llm rollback'")
+// test: answer("How do I make AI-OS faster?", "en", {}) === null
+// test: answer("Kuidas ma tean, kas Juku vastus on õige?", "et", {}) === null
 // test: check("How do I see the network?", "Type `netstat -a` in the console.", "en", {}).includes("netstat")
 // test: check("How do I see the network?", "Type `net` in the console.", "en", {}) === null
 // test: check("How?", "Use 'set ai_turbo=on'.", "en", {}).includes("ai_turbo")
@@ -26,13 +31,14 @@
 
 function say(lang, en, ee) { return lang === "et" ? ee : en; }
 var TXT = typeof TABLE_aios_commands === "string" ? TABLE_aios_commands : "";
-var CMDS = [], WORDS = {}, LLM = {}, LEARN = {}, SETS = [];
+var CMDS = [], WORDS = {}, LLM = {}, LEARN = {}, SETS = [], MAN = [];
 TXT.split("\n").forEach(function (line) {
   const k = line[0], r = line.slice(1);
   if (k === "C") { const [c, d] = r.split("|"); CMDS.push([c, d]); WORDS[c.split(" ")[0]] = 1; }
   else if (k === "W") WORDS[r] = 1;
   else if (k === "L") LLM[r] = 1;
   else if (k === "R") LEARN[r] = 1;
+  else if (k === "M") MAN.push(r);
   else if (k === "S") { const i = r.indexOf("|"); SETS.push([r.slice(0, i), r.slice(i + 1)]); }
 });
 // words that say nothing about which feature is meant
@@ -53,6 +59,25 @@ function settingFor(q) {
   }
   // every content word of the question must fit the setting
   return best && !tie && bs >= ws.length ? best : null;
+}
+
+// "which command / how do I ...": the manual line that fits the question's
+// words clearly best (at least two of them, and more than any other line)
+var MSTOP = /^(which|what|command|commands|käsk|käsuga|käsu|käske|show|shows|näitab|näen|näha|vaatan|vaadata|kuidas|milline|mille|where|kust|kus|juku|jukul|jukut|juku's|ai-os|aios|there|have|does|with|from|into|that|this|mida|kuna|ning|kas|olen|saan|teha|make|want)$/;
+function stem(w) { return w.slice(0, Math.max(4, Math.min(w.length - 1, 5))); }
+function manualFor(q) {
+  const ws = (String(q).toLowerCase().match(/[a-zõäöü'-]+/g) || []).map(w => w.replace(/'s$/, "")).filter(w => w.length > 2 && !MSTOP.test(w) && !STOP.test(w));
+  // a line matches a word when one of its words starts with the word's stem
+  const lines = MAN.map(x => " " + (x.toLowerCase().match(/[a-zõäöü0-9-]+/g) || []).join(" ")), N = lines.length;
+  // a word found in many lines says little: weight each by its rarity
+  const idf = ws.map(w => { const df = lines.filter(h => h.includes(" " + stem(w))).length; return df ? Math.log((N + 1) / df) : 0; });
+  let best = null, bs = 0, second = 0, bn = 0;
+  lines.forEach((h, i) => {
+    let sc = 0, n = 0;
+    ws.forEach((w, j) => { if (idf[j] && h.includes(" " + stem(w))) { sc += idf[j]; n++; } });
+    if (sc > bs) { second = bs; bs = sc; best = MAN[i]; bn = n; } else if (sc > second) second = sc;
+  });
+  return bn >= 2 && bs >= 3 && bs > 1.3 * second ? best : null;
 }
 
 function answer(q, lang) {
@@ -77,6 +102,11 @@ function answer(q, lang) {
       if (onoff && (off || on)) return say(lang, "Type 'set " + st[0] + "=" + (off ? "off" : "on") + "' in the console (" + st[1].replace(/\s*\(on\/off\).*$/, "") + ").", "Kirjuta konsooli 'set " + st[0] + "=" + (off ? "off" : "on") + "' (" + st[1].replace(/\s*\(on\/off\).*$/, "") + ").");
       if (!onoff) return say(lang, "Type 'set " + st[0] + "=VALUE' in the console: " + st[1] + ".", "Kirjuta konsooli 'set " + st[0] + "=VÄÄRTUS': " + st[1] + ".");
     }
+  }
+  // only about AI-OS itself: the manual also names Rust, maths, networks
+  if (/\b(command|which|how (do|can) i|milline|kuidas)\b|käsk|käsu/.test(l) && /ai-?os|juku|juhan|console|konsool|command|käsk|käsu|learned|õpitud|\bllm\b/.test(l)) {
+    const line = manualFor(s);
+    if (line) return say(lang, "From the AI-OS manual: " + line, "AI-OS-i juhendist: " + line);
   }
   return null;
 }

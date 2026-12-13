@@ -256,7 +256,7 @@ function answer(q, lang) {
     }
     if (/median|mediaan/.test(l)) return say(lang, "The median of " + xs.join(", ") + " is " + show(M.median(xs), lang) + ".", "Mediaan on " + show(M.median(xs), lang) + ".");
     if (/\b(mean|average)\b|keskmine/.test(l)) return say(lang, "The mean of " + xs.join(", ") + " is " + show(M.mean(xs), lang) + ".", "Keskmine on " + show(M.mean(xs), lang) + ".");
-    if (/\bmode\b|mood/.test(l)) return say(lang, "The mode is " + M.mode(xs).join(", ") + ".", "Mood on " + M.mode(xs).join(", ") + ".");
+    if (/\bmode\b|(^|[^a-zõäöü])mood([^a-zõäöü]|$)/.test(l)) return say(lang, "The mode is " + M.mode(xs).join(", ") + ".", "Mood on " + M.mode(xs).join(", ") + ".");
     if (/greatest common divisor|\bgcd\b|suurim ühistegur|süt/.test(l)) return say(lang, "The greatest common divisor of " + xs.join(" and ") + " is " + M.gcd(...xs) + ".", "Suurim ühistegur on " + M.gcd(...xs) + ".");
     if (/least common multiple|\blcm\b|vähim ühiskordne|vük/.test(l)) return say(lang, "The least common multiple of " + xs.join(", ") + " is " + M.lcm(...xs) + ".", "Vähim ühiskordne on " + M.lcm(...xs) + ".");
   }

@@ -109,7 +109,11 @@ real machine.
 - **AI-OS guide** (`aios.js` + `tables/aios_commands.txt`, generated from
   the kernel source): what each console command and setting does, which
   setting turns a feature on or off ("turn off prompt lookup" gives `set
-  ai_guess=off`). Check: every console command, `llm` or `learn`
+  ai_guess=off`), and for "which command / how do I ..." questions about
+  AI-OS itself the user manual's line that fits best (words weighted by
+  rarity across the manual, word starts matched, at least two of them and
+  clearly ahead of the next line; single-word matches gave wrong answers,
+  so they are refused). Check: every console command, `llm` or `learn`
   subcommand and setting named in the model's answer must exist.
 - **Research**: no engine. Its questions are open (current events, sources)
   and its tools are already web search and reading pages; a citation check
@@ -142,8 +146,41 @@ the kernel (QEMU without KVM, much slower than the machine): engine loads
 5-40 ms, math.js 850 ms (once); all engines resident take about 22 MB.
 The tables add 432 KB (word forms) and 6 KB (commands) to the kernel.
 
-**On the machine** (`tools/juhan_bench.py`, the whole chat path, adapter v4):
-see the results section below.
+**On the machine** (`tools/juhan_bench.py`: every question through the
+whole chat path, a fresh conversation each, adapter v4; seconds and energy
+are the request's own, from the episode log; the baseline is build 5812254,
+the same chat path without engines):
+
+| set | build | correct | without the model | s/request | Wh/request | Wh/correct |
+|---|---|---|---|---|---|---|
+| benchmark (155) | baseline | 119 | 6 | 54.0 | 0.221 | 0.288 |
+| benchmark (155) | engines 0d89503 | 146 | 96 | 21.6 | 0.087 | 0.093 |
+| held out, in-domain (74) | baseline | 54 | 3 | 54.2 | 0.221 | 0.303 |
+| held out, in-domain (74) | engines 0d89503 | 73 | 73 | 0.4 | 0.002 | 0.002 |
+| held out, outside every engine (19) | baseline | 19 | 0 | 84.7 | 0.344 | 0.344 |
+| held out, outside every engine (19) | engines 0d89503 | 19 | 0 | 81.4 | 0.332 | 0.332 |
+
+Per set on the benchmark, baseline → engines: Estonian 6 → 19 of 20,
+hardware 14 → 18, mathematics 16 → 19, AI-OS 15 → 17, network 18 → 19,
+research 11 → 14 (no engine: the model's run-to-run spread), Rust 19 → 19,
+web 19 → 20. Questions outside every engine cost the same as before: the
+engines take a few milliseconds to decline. On the machine math.js loads in
+236 ms and the other engines in 2-9 ms; all 182 engine tests pass there.
+
+Two grading keys were out of date and were corrected before these numbers
+(example.com now resolves to a Cloudflare address; "12155 MB" of RAM is a
+correct answer); both runs were rescored with the same keys.
+
+The run's misses, fixed afterwards (not yet measured on the machine): "is
+192.168.50.1 private?" looked the address up instead of checking the
+ranges; "mooduli" (Estonian: module's) hit the statistics mode; the VAT
+skill ignored a rate named in the question ("23% VAT" gave 24%); three
+"which command" questions about AI-OS (now the manual retrieval, and the
+manual gained its missing `llm rollback` line). Left: one Estonian case
+question in context ("kollane maja" or "kollase maja") and the model's
+answers on Rust/research questions without an engine answer. In Node the
+benchmark and held-out sets now give 166 of 248 answered by an engine, all
+correct.
 
 ## The V2.0 training package: retired
 

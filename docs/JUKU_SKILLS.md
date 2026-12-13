@@ -162,7 +162,9 @@ the EliteDesk:
   answers from code and tables, shown as "its tools, no language model";
   facts in the prompt; a check of Juku's answer with one repair round.
   `engines` runs their tests; `set ai_engines=off` turns them off. In the
-  manual.
+  manual. The AI-OS guide also answers "which command / how do I" from the
+  manual's best-matching line. Measured on the machine: benchmark 119 →
+  146 of 155 correct, held-out 54 → 73 of 74, 0.22 → 0.09 Wh per request.
 - **Tools and bounds**: an engine asks for probes, AI-OS runs them: this
   computer's network and system data, DNS, 3 pings, one TCP connect, one
   HTTPS GET of / per host named in the question, JavaScript in a fresh

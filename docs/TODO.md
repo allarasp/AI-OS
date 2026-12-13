@@ -114,8 +114,15 @@ How it is kept (see CLAUDE.md):
   (`cargo test juhan_bench_routing -- --nocapture` lists the misses;
   research 0/15). The engines no longer depend on it (capability
   dispatch), but the model's role prompt does.
-- The AI-OS guide's table has help lines only for the top-level commands:
-  `llm` and `learn` subcommands need descriptions (the one held-out miss).
+- The AI-OS guide answers "which command" questions from the manual only
+  when two rare words match; single words ("disks", "journal") are refused
+  because they also gave wrong answers ("clock" → CPU clocks). Per-command
+  descriptions of the `llm`/`learn` subcommands would let it answer those.
+- Estonian: a case question in context ("kollane maja või kollase maja,
+  kui küsime: mille ees?") is not answered; the engine knows the forms but
+  not which case a question word asks for.
+- Measure the fixes made after the 0d89503 run on the machine (private
+  address, "mooduli", VAT rate, manual retrieval).
 - Estonian: full verb conjugation (all persons, conditional, quotative)
   from the same Wiktionary extract; the comma rule is a heuristic, measure
   it on real text.

@@ -69,6 +69,17 @@ def boot(keep):
     return vm
 
 
+def wait_n(vm, pat, n, timeout):
+    """Like wait, but until the pattern has matched n times."""
+    m = []
+    for _ in range(timeout):
+        m = re.findall(pat, vm.log())
+        if len(m) >= n or "AI-OS CRASH" in vm.log():
+            return m
+        time.sleep(1)
+    return m
+
+
 def wait(vm, pat, timeout):
     for _ in range(timeout):
         m = re.findall(pat, vm.log())
@@ -155,7 +166,8 @@ if not wait(vm, r"model changed from AIOS tiny test to AIOS tiny two; it starts 
 vm.type("llm load\n")
 if not wait(vm, r"model is AIOS tiny test; its earlier progress with this model is back", 300):
     fails.append("switch back")
-back = wait(vm, r"learn: resumed pkg at step (\d+)", 300)
+# the resume after the reboot is already in the log: wait for the second
+back = wait_n(vm, r"learn: resumed pkg at step (\d+)", 2, 300)
 if len(back) < 2 or int(back[-1]) < at:
     fails.append(f"progress after switching back: {back}")
 # retiring the package: nothing is learned after it, the reason is kept

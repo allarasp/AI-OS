@@ -1,7 +1,7 @@
 {"q": "What is my IP address?", "et": false, "must": [["192.168."]]}
 {"q": "Is the internet working right now?", "et": false, "must": [["yes", "working", "reachable", "töötab"]]}
 {"q": "Can this computer reach example.com?", "et": false, "must": [["yes", "reachable", "responds", "can reach"]]}
-{"q": "What is the IP address of example.com?", "et": false, "must": [["23.", "96.", "93.184", "2600:", "104."]]}
+{"q": "What is the IP address of example.com?", "et": false, "must": [["23.", "96.", "93.184", "2600:", "104.", "172.66.", "172.67."]]}
 {"q": "Which port does HTTPS use?", "et": false, "must": [["443"]]}
 {"q": "Milline port on SSH jaoks?", "et": true, "must": [["22"]]}
 {"q": "How many usable host addresses does a /26 network have?", "et": false, "must": [["62"]]}

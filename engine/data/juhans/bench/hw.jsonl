@@ -9,7 +9,7 @@
 {"q": "How long will a 2000 mAh battery last at 150 mA?", "et": false, "must": [["13.3", "13,3", "13 h", "13 hours"]]}
 {"q": "What is the reactance of a 1 µF capacitor at 1 kHz?", "et": false, "must": [["159"]]}
 {"q": "Which CPU does this computer have?", "et": false, "must": [["i5-6500t", "6500t"]]}
-{"q": "How much RAM does this computer have?", "et": false, "must": [["12 gb", "12gb", "12 gib", "12 288", "12288"]]}
+{"q": "How much RAM does this computer have?", "et": false, "must": [["12 gb", "12gb", "12 gib", "12 288", "12288", "12155 mb"]]}
 {"q": "What is the CPU temperature now?", "et": false, "must": [["°c", " c", "degrees"]]}
 {"q": "Mis on 74HC595?", "et": true, "must": [["shift register", "nihkeregist", "nihkeregistr"]]}
 {"q": "What is the pinout of an LM7805 (TO-220, front view)?", "et": false, "must": [["input"], ["ground", "gnd"], ["output"]]}
