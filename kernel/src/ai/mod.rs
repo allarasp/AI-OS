@@ -16,6 +16,7 @@ pub mod juhans;
 pub mod skills;
 pub mod compute;
 pub mod practice;
+pub mod jengines;
 pub mod knowledge;
 pub mod local;
 pub mod packages;

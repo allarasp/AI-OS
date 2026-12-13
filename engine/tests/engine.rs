@@ -682,3 +682,63 @@ fn practice_tasks_are_sound() {
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
+
+/// Juhan engines: probe requests are validated and bounded; every engine
+/// loads with its prelude and passes its own tests (in Node, when it is
+/// here: the kernel runs the same scripts in QuickJS).
+#[test]
+fn juhan_engines() {
+    use aios_engine::jengine::{probes, reply, tables_script, test_script, uses_mathjs, Probe, Reply, ENGINES, HELPERS};
+    assert_eq!(probes(r#"["net","dns:Example.com","tcp:example.com:443","ping:gw","http:example.com"]"#), vec![Probe::Net, Probe::Dns("example.com".into()), Probe::Tcp("example.com".into(), 443), Probe::Ping("gw".into()), Probe::Http("example.com".into())]);
+    assert!(probes(r#"["dns:localhost","dns:a b.com","tcp:x.com:0","tcp:x.com:99999","file:/etc","dns:-x.com","http:gw"]"#).is_empty());
+    assert_eq!(probes(r#"["net","net","sys","dns:a.ee","dns:b.ee","dns:c.ee","dns:d.ee","dns:e.ee"]"#).len(), 6);
+    assert_eq!(reply(r#""text""#), Reply::Text("text".into()));
+    assert_eq!(reply("null"), Reply::None);
+    assert_eq!(reply(r#"["a",""]"#), Reply::List(vec!["a".into()]));
+    assert_eq!(reply(r#"{"error":"x"}"#), Reply::Error("x".into()));
+    if std::process::Command::new("node").arg("--version").output().is_err() {
+        eprintln!("node not found: the engines are tested in QEMU only");
+        return;
+    }
+    let mathjs = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../third_party/mathjs/math.js")).unwrap();
+    for (id, src) in ENGINES {
+        let mut js = String::from("const vm = require('vm'); const c = {}; vm.createContext(c);\n");
+        let tables = tables_script(src);
+        for part in [aios_engine::skill::PRELUDE, if uses_mathjs(src) { &mathjs } else { "" }, HELPERS, &tables, src] {
+            js.push_str(&format!("vm.runInContext({}, c);\n", aios_engine::skill::quote(part)));
+        }
+        js.push_str(&format!("console.log(vm.runInContext({}, c, {{timeout: 20000}}));\n", aios_engine::skill::quote(&test_script(src))));
+        let p = std::env::temp_dir().join(format!("aios-engine-{}-{}.js", id, std::process::id()));
+        std::fs::write(&p, js).unwrap();
+        let o = std::process::Command::new("node").arg(&p).output().unwrap();
+        let _ = std::fs::remove_file(&p);
+        let out = String::from_utf8_lossy(&o.stdout).to_string();
+        let j = aios_engine::json::parse(out.trim()).unwrap_or_else(|| panic!("{}: {}", id, String::from_utf8_lossy(&o.stderr)));
+        let fails: Vec<&str> = j.arr().iter().filter_map(|x| x.s()).collect();
+        assert!(fails.is_empty(), "{}: failing tests: {:?}", id, fails);
+        assert!(j.arr().len() >= 10, "{}: too few tests", id);
+    }
+}
+
+/// The engine benchmark's questions: how many are routed to their own
+/// Juhan (prints the misses; the floor guards against a routing change for
+/// the worse).
+#[test]
+fn juhan_bench_routing() {
+    use aios_engine::juhan::{builtin, route};
+    let js = builtin();
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/data/juhans/bench");
+    let mut total = (0, 0);
+    for id in ["math", "net", "hw", "et", "web", "rust", "aios", "research"] {
+        let Ok(t) = std::fs::read_to_string(format!("{}/{}.jsonl", dir, id)) else { continue };
+        let qs: Vec<String> = t.lines().filter_map(aios_engine::json::parse).filter_map(|j| j.get("q").s().map(String::from)).collect();
+        let mut miss = Vec::new();
+        let n = qs.iter().filter(|q| { let ok = js[route(q, &js).0].id == id; if !ok { miss.push(format!("{} -> {}", q, js[route(q, &js).0].id)); } ok }).count();
+        println!("{:<9} routed here {}/{}", id, n, qs.len());
+        for m in miss { println!("    {}", m); }
+        total = (total.0 + n, total.1 + qs.len());
+    }
+    // today's level (2026-12-13: 90/155); capability dispatch keeps the
+    // engines independent of it, but it still picks the model's role prompt
+    assert!(total.0 >= 88, "routing got worse: {}/{}", total.0, total.1);
+}

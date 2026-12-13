@@ -1,0 +1,20 @@
+{"q": "What resistor do I need for a red LED (2.0 V, 20 mA) on a 5 V supply?", "et": false, "must": [["150"]]}
+{"q": "What is the colour code of a 4.7 kΩ resistor with 5% tolerance?", "et": false, "must": [["yellow"], ["violet"], ["red"], ["gold"]]}
+{"q": "What value is a resistor with bands brown, black, orange?", "et": false, "must": [["10 k", "10k", "10000", "10 000"]]}
+{"q": "What is the nearest E12 value to 5.1 kΩ?", "et": false, "must": [["5.6", "4.7", "5,6", "4,7"]]}
+{"q": "Two resistors of 220 Ω and 330 Ω in parallel: what is the total?", "et": false, "must": [["132"]]}
+{"q": "A voltage divider with R1 = 10 kΩ and R2 = 4.7 kΩ on 12 V: what is the output voltage?", "et": false, "must": [["3.84", "3,84", "3.8"]]}
+{"q": "What is the time constant of a 10 kΩ resistor with a 100 µF capacitor?", "et": false, "must": [["1 s", "1 second", "1.0 s", "1s"]]}
+{"q": "Kui suur on 2 A vool läbi 12 V lambi? Mis on võimsus?", "et": true, "must": [["24"]]}
+{"q": "How long will a 2000 mAh battery last at 150 mA?", "et": false, "must": [["13.3", "13,3", "13 h", "13 hours"]]}
+{"q": "What is the reactance of a 1 µF capacitor at 1 kHz?", "et": false, "must": [["159"]]}
+{"q": "Which CPU does this computer have?", "et": false, "must": [["i5-6500t", "6500t"]]}
+{"q": "How much RAM does this computer have?", "et": false, "must": [["12 gb", "12gb", "12 gib", "12 288", "12288"]]}
+{"q": "What is the CPU temperature now?", "et": false, "must": [["°c", " c", "degrees"]]}
+{"q": "Mis on 74HC595?", "et": true, "must": [["shift register", "nihkeregist", "nihkeregistr"]]}
+{"q": "What is the pinout of an LM7805 (TO-220, front view)?", "et": false, "must": [["input"], ["ground", "gnd"], ["output"]]}
+{"q": "What is the maximum current of a USB 2.0 port?", "et": false, "must": [["500"]]}
+{"q": "How much power does a 5 V 2 A USB charger deliver?", "et": false, "must": [["10"]]}
+{"q": "What wire gauge (AWG) is needed for 10 A over a short run in a chassis?", "et": false, "must": [["awg"]]}
+{"q": "Mis on DDR4-2133 maksimaalne ülekandekiirus ühe mooduli kohta?", "et": true, "must": [["17", "17066", "17 066", "17,0", "17.0"]]}
+{"q": "What is the forward voltage of a typical silicon diode?", "et": false, "must": [["0.6", "0.7", "0,6", "0,7"]]}

@@ -80,7 +80,11 @@ EliteDesk where the hardware matters.
    solutions, held-out scores decide. First run: v4 26/31, the trained v25
    23/31 (rejected: its own first answers teach nothing new). See
    AI_ENGINE.md.
-3. A teacher model and model migration (phase G, decisions 8 and 9).
+3. Juhan engines: each specialist's deterministic toolkit (code, reference
+   tables, bounded live probes, a check of the model's answer). Done
+   2026-12-13 for seven Juhans; the V2.0 training package retired. See
+   [JUHAN_ENGINES.md](JUHAN_ENGINES.md).
+4. A teacher model and model migration (phase G, decisions 8 and 9).
 
 **Later:** NVMe driver; file snapshots; a native coding agent on Juku;
 the browser's missing parts (workers, WebSocket, canvas, GitHub's folder

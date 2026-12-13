@@ -1,0 +1,20 @@
+{"q": "How do I change the keyboard layout in AI-OS?", "et": false, "must": [["setting", "keyboard", "klaviatuur"]]}
+{"q": "How do I see what Juku has learned?", "et": false, "must": [["learning center", "llm versions", "learn"]]}
+{"q": "Kuidas ma näen Juku oskusi?", "et": true, "must": [["skills"]]}
+{"q": "How do I turn off Juku's practice?", "et": false, "must": [["ai_practice=off", "ai_practice"]]}
+{"q": "Which command shows the network state?", "et": false, "must": [["net", "ifconfig", "wifi", "status"]]}
+{"q": "How do I make Juku remember a fact?", "et": false, "must": [["remember"]]}
+{"q": "How do I undo the last learned version?", "et": false, "must": [["llm rollback", "rollback"]]}
+{"q": "Mis käsk näitab Juku eksami tulemusi?", "et": true, "must": [["llm exam"]]}
+{"q": "How do I run JavaScript in the AI-OS console?", "et": false, "must": [["js "]]}
+{"q": "How do I compute a derivative in the AI-OS console?", "et": false, "must": [["math"]]}
+{"q": "How do I see the CPU temperature in AI-OS?", "et": false, "must": [["status", "hw", "monitor", "temp"]]}
+{"q": "What does 'practice now' do?", "et": false, "must": [["practi", "task", "ülesan"]]}
+{"q": "How do I turn off prompt lookup?", "et": false, "must": [["ai_guess=off", "ai_guess"]]}
+{"q": "Kuidas ma vaatan Juhanite tulemusi?", "et": true, "must": [["llm juhans"]]}
+{"q": "How do I list the files in a folder in AI-OS?", "et": false, "must": [["ls", "files"]]}
+{"q": "Which app shows the learning progress?", "et": false, "must": [["learning center", "õppekeskus"]]}
+{"q": "How do I connect to Wi-Fi in AI-OS?", "et": false, "must": [["wi-fi", "wifi"]]}
+{"q": "How do I ask Juku to make a skill?", "et": false, "must": [["skill", "oskus"]]}
+{"q": "Kuidas Juku õppimist peatada?", "et": true, "must": [["learn pause", "pause"]]}
+{"q": "What is Juku?", "et": false, "must": [["ai", "assistant", "tehisintellekt"]]}

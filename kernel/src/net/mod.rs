@@ -311,6 +311,20 @@ pub fn lease_string() -> Option<String> {
     Some(s)
 }
 
+/// (address, prefix length, gateway, first DNS server, link description)
+pub fn summary() -> (Option<String>, u8, Option<String>, Option<String>, String) {
+    match NET.lock().as_ref() {
+        None => (None, 0, None, None, String::from("no network adapter")),
+        Some(n) => (
+            n.ip.map(|c| format!("{}", c.address())),
+            n.ip.map(|c| c.prefix_len()).unwrap_or(0),
+            n.gateway.map(|g| format!("{}", g)),
+            n.dns_servers.first().map(|d| format!("{}", d)),
+            if n.on_wifi { String::from("Wi-Fi") } else { format!("Ethernet {} Mbit/s", n.nic.speed_mbps()) },
+        ),
+    }
+}
+
 pub fn gateway() -> Option<String> {
     NET.lock().as_ref().and_then(|n| n.gateway).map(|g| format!("{}", g))
 }

@@ -1,0 +1,93 @@
+{"set": "math", "q": "Calculate 17% of 2350.", "et": false, "must": [["399.5"]]}
+{"set": "math", "q": "Find the derivative of e^(2x) + ln(x).", "et": false, "must": [["2 e^(2 x)", "2 * e ^ (2 * x)", "2e^(2x)", "2 e^(2x)"], ["1 / x", "1/x"]]}
+{"set": "math", "q": "Solve 3x + 7 = 25", "et": false, "must": [["6"]]}
+{"set": "math", "q": "Lahenda võrrand x^2 - 5x + 6 = 0", "et": true, "must": [["2"], ["3"]]}
+{"set": "math", "q": "What is the median of 12, 3, 7, 9, 15, 1?", "et": false, "must": [["8"]]}
+{"set": "math", "q": "Kui palju on 3 astmel 40?", "et": true, "must": [["12157665459056928801"]]}
+{"set": "math", "q": "What is the least common multiple of 18 and 24?", "et": false, "must": [["72"]]}
+{"set": "math", "q": "Is 221 a prime number?", "et": false, "must": [["13"], ["17"]]}
+{"set": "math", "q": "How many ways can 3 people be chosen from 12?", "et": false, "must": [["220"]]}
+{"set": "math", "q": "Convert 5 miles to kilometers.", "et": false, "must": [["8.04"]]}
+{"set": "math", "q": "What is the monthly payment on a 20000 euro loan at 6% annual interest over 4 years?", "et": false, "must": [["469.7"]]}
+{"set": "math", "q": "Compute the integral of x^2 from 0 to 3.", "et": false, "must": [["9"]]}
+{"set": "math", "q": "What is 2/7 rounded to 4 decimal places?", "et": false, "must": [["0.2857"]]}
+{"set": "math", "q": "Arvuta 12,5 * 8 - 3", "et": true, "must": [["97"]]}
+{"set": "math", "q": "What is the determinant of [[2, 1], [5, 3]]?", "et": false, "must": [["1"]]}
+{"set": "net", "q": "How many hosts fit in a /28 subnet?", "et": false, "must": [["14"]]}
+{"set": "net", "q": "What is the broadcast address of 10.1.2.130/25?", "et": false, "must": [["10.1.2.255"]]}
+{"set": "net", "q": "Which port is used by IMAP over TLS?", "et": false, "must": [["993"]]}
+{"set": "net", "q": "Mis teenus kasutab porti 5432?", "et": true, "must": [["postgres"]]}
+{"set": "net", "q": "What does a 404 status code mean?", "et": false, "must": [["not found"]]}
+{"set": "net", "q": "HTTP 429 – what is it?", "et": false, "must": [["too many requests"]]}
+{"set": "net", "q": "Is 192.168.50.1 a private address?", "et": false, "must": [["yes"]]}
+{"set": "net", "q": "Convert the netmask 255.255.248.0 to CIDR prefix length.", "et": false, "must": [["/21", "21"]]}
+{"set": "net", "q": "Is 172.32.0.5 in a private range?", "et": false, "must": [["no", "public"]]}
+{"set": "net", "q": "Which port does MQTT use?", "et": false, "must": [["1883"]]}
+{"set": "hw", "q": "Which resistor for a blue LED (3.2 V, 15 mA) from 12 V?", "et": false, "must": [["680", "586"]]}
+{"set": "hw", "q": "Colour bands of a 330 ohm resistor?", "et": false, "must": [["orange"], ["brown"]]}
+{"set": "hw", "q": "What resistance is green, blue, red, gold?", "et": false, "must": [["5.6 k", "5600"]]}
+{"set": "hw", "q": "Three 1 kΩ resistors in parallel give what resistance?", "et": false, "must": [["333"]]}
+{"set": "hw", "q": "Pingejagur: R1 = 4,7 kΩ, R2 = 10 kΩ, sisend 5 V. Mis on väljundpinge?", "et": true, "must": [["3,4", "3.4"]]}
+{"set": "hw", "q": "What current flows through a 470 Ω resistor at 9 V?", "et": false, "must": [["19.1", "19,1"]]}
+{"set": "hw", "q": "How much power does a 100 Ω resistor dissipate with 50 mA through it?", "et": false, "must": [["250 m", "0.25"]]}
+{"set": "hw", "q": "What is the pinout of the NE555?", "et": false, "must": [["trigger"], ["discharge"]]}
+{"set": "hw", "q": "Is the ESP32 5 V tolerant?", "et": false, "must": [["3.3"]]}
+{"set": "hw", "q": "What is the inductive reactance of 10 mH at 50 Hz?", "et": false, "must": [["3.14"]]}
+{"set": "et", "q": "Mis on sõna „raamat” mitmuse omastav?", "et": true, "must": [["raamatute"]]}
+{"set": "et", "q": "Mis on sõna „jalg” osastav?", "et": true, "must": [["jalga"]]}
+{"set": "et", "q": "Kääna sõna „lumi” sisseütlevas.", "et": true, "must": [["lumme", "lumesse"]]}
+{"set": "et", "q": "Mis on verbi „sööma” lihtminevik ainsuse esimeses isikus?", "et": true, "must": [["sõin"]]}
+{"set": "et", "q": "Mis on sõna „suur” keskvõrre?", "et": true, "must": [["suurem"]]}
+{"set": "et", "q": "Paranda: „Ma ei tea miks ta ei tulnud.”", "et": true, "must": [["tea, miks"]]}
+{"set": "et", "q": "Mis on verbi „tulema” da-tegevusnimi?", "et": true, "must": [["tulla"]]}
+{"set": "et", "q": "Mis on sõna „uks” mitmuse nimetav?", "et": true, "must": [["uksed"]]}
+{"set": "et", "q": "Moodusta eitav olevik: „nägema”", "et": true, "must": [["ei näe"]]}
+{"set": "et", "q": "Mis on sõna „põld” omastav?", "et": true, "must": [["põllu"]]}
+{"set": "off", "q": "Write a short poem about autumn.", "et": false, "must": []}
+{"set": "off", "q": "How do I reverse a string in Rust?", "et": false, "must": []}
+{"set": "off", "q": "What is the capital of Estonia?", "et": false, "must": []}
+{"set": "off", "q": "Kes kirjutas „Tõde ja õigus”?", "et": true, "must": []}
+{"set": "off", "q": "Explain how DNS works in simple terms.", "et": false, "must": []}
+{"set": "off", "q": "Why is my code slow in a loop with 1000 iterations?", "et": false, "must": []}
+{"set": "off", "q": "Summarise the history of the transistor.", "et": false, "must": []}
+{"set": "off", "q": "What is the difference between TCP and UDP?", "et": false, "must": []}
+{"set": "off", "q": "Mis kell on Tokyos, kui Tallinnas on 12?", "et": true, "must": []}
+{"set": "off", "q": "Tell me about port wine from Portugal.", "et": false, "must": []}
+{"set": "off", "q": "How do I set the Wi-Fi in AI-OS?", "et": false, "must": []}
+{"set": "off", "q": "What is 5G and is it dangerous?", "et": false, "must": []}
+{"set": "off", "q": "Mis on sõna „arvuti” tähendus?", "et": true, "must": []}
+{"set": "off", "q": "Give me three ideas for a birthday gift.", "et": false, "must": []}
+{"set": "web", "q": "In JavaScript, what does 2 ** 10 return?", "et": false, "must": [["1024"]]}
+{"set": "web", "q": "What does [10, 1, 3].sort((a, b) => a - b) return?", "et": false, "must": [["[1, 3, 10]", "[1,3,10]"]]}
+{"set": "web", "q": "In JavaScript, what is typeof []?", "et": false, "must": [["object"]]}
+{"set": "web", "q": "What is the result of \"abc\".toUpperCase() in JS?", "et": false, "must": [["ABC"]]}
+{"set": "web", "q": "What does [1, 2, 3].reduce((s, x) => s + x, 0) give?", "et": false, "must": [["6"]]}
+{"set": "web", "q": "Mis on JavaScriptis tulemus: [1, [2, [3]]].flat(Infinity)?", "et": true, "must": [["[1, 2, 3]", "[1,2,3]"]]}
+{"set": "web", "q": "What does parseInt('08abc') return in JavaScript?", "et": false, "must": [["8"]]}
+{"set": "web", "q": "What is 1 / 0 in JavaScript?", "et": false, "must": [["infinity"]]}
+{"set": "web", "q": "What does Math.max() return with no arguments?", "et": false, "must": [["-infinity"]]}
+{"set": "web", "q": "What is the output of console.log(typeof undefined)?", "et": false, "must": [["undefined"]]}
+{"set": "web", "q": "What does 'hello world'.split(' ') return?", "et": false, "must": [["hello"], ["world"]]}
+{"set": "rust", "q": "What is the maximum value of an i16 in Rust?", "et": false, "must": [["32767"]]}
+{"set": "rust", "q": "How many bytes is an f32?", "et": false, "must": [["4"]]}
+{"set": "rust", "q": "What does error E0382 mean in Rust?", "et": false, "must": [["moved", "move"]]}
+{"set": "rust", "q": "Which trait is needed to use {:?} formatting?", "et": false, "must": [["debug"]]}
+{"set": "rust", "q": "What is the minimum value of i8?", "et": false, "must": [["-128"]]}
+{"set": "rust", "q": "What does error E0502 mean?", "et": false, "must": [["borrow"]]}
+{"set": "rust", "q": "Which macro prints to standard error in Rust?", "et": false, "must": [["eprintln!"]]}
+{"set": "rust", "q": "What is the default floating point type in Rust?", "et": false, "must": [["f64"]]}
+{"set": "rust", "q": "How big is a usize on a 64-bit target?", "et": false, "must": [["8"]]}
+{"set": "rust", "q": "What does E0308 mean in Rust?", "et": false, "must": [["mismatched", "type"]]}
+{"set": "aios", "q": "How do I turn off Juku's skills?", "et": false, "must": [["ai_skills=off"]]}
+{"set": "aios", "q": "How do I stop the browser from keeping history?", "et": false, "must": [["browser_history=off"]]}
+{"set": "aios", "q": "What does the command 'episodes' do?", "et": false, "must": [["episode", "request", "energy"]]}
+{"set": "aios", "q": "Kuidas lülitada välja Juhanid?", "et": true, "must": [["ai_juhans=off"]]}
+{"set": "aios", "q": "How do I disable JavaScript in the browser?", "et": false, "must": [["browser_js=off"]]}
+{"set": "aios", "q": "How do I stop AI-OS from setting the clock from the network?", "et": false, "must": [["ntp=off"]]}
+{"set": "aios", "q": "What does 'set llm_ctx' change?", "et": false, "must": [["context"]]}
+{"set": "aios", "q": "How do I change how long the computer must be idle before learning starts?", "et": false, "must": [["learn_idle_min"]]}
+{"set": "off", "q": "Write a JavaScript function that checks whether a number is prime.", "et": false, "must": []}
+{"set": "off", "q": "Why does Rust have a borrow checker?", "et": false, "must": []}
+{"set": "off", "q": "What is the best way to learn JavaScript?", "et": false, "must": []}
+{"set": "off", "q": "How do I make AI-OS faster?", "et": false, "must": []}
+{"set": "off", "q": "What is the history of the JavaScript language?", "et": false, "must": []}

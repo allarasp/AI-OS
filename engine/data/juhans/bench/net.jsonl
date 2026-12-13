@@ -1,0 +1,20 @@
+{"q": "What is my IP address?", "et": false, "must": [["192.168."]]}
+{"q": "Is the internet working right now?", "et": false, "must": [["yes", "working", "reachable", "töötab"]]}
+{"q": "Can this computer reach example.com?", "et": false, "must": [["yes", "reachable", "responds", "can reach"]]}
+{"q": "What is the IP address of example.com?", "et": false, "must": [["23.", "96.", "93.184", "2600:", "104."]]}
+{"q": "Which port does HTTPS use?", "et": false, "must": [["443"]]}
+{"q": "Milline port on SSH jaoks?", "et": true, "must": [["22"]]}
+{"q": "How many usable host addresses does a /26 network have?", "et": false, "must": [["62"]]}
+{"q": "What is the network address and broadcast address of 192.168.10.77/27?", "et": false, "must": [["192.168.10.64"], ["192.168.10.95"]]}
+{"q": "Is 10.0.5.20 in the subnet 10.0.4.0/23?", "et": false, "must": [["yes", "is in", "belongs", "within"]]}
+{"q": "What is the subnet mask for /20?", "et": false, "must": [["255.255.240.0"]]}
+{"q": "Mis on DNS-i ülesanne?", "et": true, "must": [["nim", "aadress"]]}
+{"q": "What does HTTP status code 503 mean?", "et": false, "must": [["service unavailable", "unavailable"]]}
+{"q": "What does HTTP status 301 mean?", "et": false, "must": [["moved permanently", "permanent"]]}
+{"q": "Is 172.20.1.1 a private IP address?", "et": false, "must": [["yes", "private"]]}
+{"q": "Which protocol does ping use?", "et": false, "must": [["icmp"]]}
+{"q": "Mis on minu vaikelüüs (gateway)?", "et": true, "must": [["192.168."]]}
+{"q": "How long does a round trip to 1.1.1.1 take from this computer?", "et": false, "must": [["ms"]]}
+{"q": "Which DNS server does this computer use?", "et": false, "must": [["192.168.", "1.1.1.1", "8.8.8.8"]]}
+{"q": "What is the maximum data rate of 802.11n with one spatial stream at 40 MHz and short guard interval?", "et": false, "must": [["150"]]}
+{"q": "Mis port on DNS-il?", "et": true, "must": [["53"]]}

@@ -381,7 +381,27 @@ pub fn active_id(vol: usize) -> Option<String> {
 }
 
 pub fn set_active(vol: usize, id: &str) -> Result<(), String> {
+    // a package chosen again is no longer retired
+    let _ = crate::fs::delete(vol, &job_path(id, "retired.txt"));
     kn::write_file(vol, &format!("{}/active", packages::ROOT), id.as_bytes())
+}
+
+/// Stop learning package `id` for good: no package is active after this,
+/// and its directory records why (retired.txt). Progress stays.
+pub fn retire(vol: usize, id: &str, why: &str) -> Result<(), String> {
+    kn::write_file(vol, &job_path(id, "retired.txt"), why.as_bytes())?;
+    {
+        let mut v = VIEW.lock();
+        v.state.clear();
+        v.phase.clear();
+        v.reason.clear();
+        v.chapters.clear();
+    }
+    kn::write_file(vol, &format!("{}/active", packages::ROOT), b"")
+}
+
+pub fn retired(vol: usize, id: &str) -> Option<String> {
+    crate::fs::read(vol, &job_path(id, "retired.txt")).ok().map(|b| String::from_utf8_lossy(&b).trim().to_string())
 }
 
 fn stop_wanted() -> bool {

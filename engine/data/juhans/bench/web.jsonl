@@ -1,0 +1,20 @@
+{"q": "What does [1, 2, 3].map(x => x * 2) return in JavaScript?", "et": false, "must": [["[2, 4, 6]", "[2,4,6]"]]}
+{"q": "What is typeof null in JavaScript?", "et": false, "must": [["\"object\"", "'object'", "object"]]}
+{"q": "What does 0.1 + 0.2 === 0.3 give in JavaScript, and why?", "et": false, "must": [["false"], ["floating", "binary", "precision"]]}
+{"q": "Write a JavaScript function that removes duplicates from an array.", "et": false, "must": [["set"]]}
+{"q": "What does Array.prototype.flat() do?", "et": false, "must": [["flatten", "nested"]]}
+{"q": "What is the result of '5' + 3 in JavaScript?", "et": false, "must": [["\"53\"", "'53'", "53"]]}
+{"q": "What is the result of '5' - 3 in JavaScript?", "et": false, "must": [["2"]]}
+{"q": "How do I parse JSON safely in JavaScript?", "et": false, "must": [["json.parse"], ["try"]]}
+{"q": "What does the CSS property display: flex do?", "et": false, "must": [["flex"]]}
+{"q": "What is the difference between let and var?", "et": false, "must": [["block", "scope"]]}
+{"q": "Run in JavaScript: [3, 1, 10, 2].sort() — what is the result?", "et": false, "must": [["[1, 10, 2, 3]", "[1,10,2,3]"]]}
+{"q": "What does String.prototype.padStart(5, '0') do to '42'?", "et": false, "must": [["00042"]]}
+{"q": "How do I get the current year in JavaScript?", "et": false, "must": [["getfullyear"]]}
+{"q": "What does 'use strict' do?", "et": false, "must": [["strict mode", "strict"]]}
+{"q": "What HTTP method does fetch use by default?", "et": false, "must": [["get"]]}
+{"q": "Kuidas JavaScriptis massiivi summat arvutada?", "et": true, "must": [["reduce"]]}
+{"q": "What does Promise.all do if one promise rejects?", "et": false, "must": [["reject"]]}
+{"q": "What is the output of console.log([...\"hello\"].reverse().join(\"\"))?", "et": false, "must": [["olleh"]]}
+{"q": "How do I deep-copy an object in modern JavaScript?", "et": false, "must": [["structuredclone", "json.parse"]]}
+{"q": "What is NaN === NaN?", "et": false, "must": [["false"]]}

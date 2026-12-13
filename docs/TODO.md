@@ -99,7 +99,28 @@ How it is kept (see CLAUDE.md):
 - Embedding routing only if keyword routing measures poorly on real
   requests (`llm juhans` shows each Juhan's requests and ratings).
 - The Estonian Juhan's own adapter (decision 10: the first use of adapter
-  training for language) and its dictionary.
+  training for language). (Its dictionary is done: the engine's Wiktionary
+  table, 2026-12-13.)
+
+## Juhan engines (2026-12-13, docs/JUHAN_ENGINES.md)
+
+- Engines (and skills) answer only with a model loaded: `Req::Chat` stops
+  at "no model loaded" before any tier. A model-free path would make the
+  exact answers work on the smallest machines too.
+- Research check: citations must come from the pages the tools read; needs
+  the tool results in check()'s ctx (today it gets the question and the
+  answer only).
+- Routing: 90 of the 155 benchmark questions reach their own Juhan
+  (`cargo test juhan_bench_routing -- --nocapture` lists the misses;
+  research 0/15). The engines no longer depend on it (capability
+  dispatch), but the model's role prompt does.
+- The AI-OS guide's table has help lines only for the top-level commands:
+  `llm` and `learn` subcommands need descriptions (the one held-out miss).
+- Estonian: full verb conjugation (all persons, conditional, quotative)
+  from the same Wiktionary extract; the comma rule is a heuristic, measure
+  it on real text.
+- Engines as tools the model can call (`ask_engine`) for parts of a larger
+  question, not only whole questions.
 
 ## Speculative decoding (phase D, 2026-12-12)
 

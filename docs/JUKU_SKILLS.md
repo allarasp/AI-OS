@@ -157,6 +157,28 @@ the EliteDesk:
   General on their test set (ROADMAP decision 10); not yet built: today
   they are edited in `engine/data/juhans.txt`.
 
+### Juhan engines (2026-12-13)
+- **Teach**: each Juhan has an engine (docs/JUHAN_ENGINES.md): exact
+  answers from code and tables, shown as "its tools, no language model";
+  facts in the prompt; a check of Juku's answer with one repair round.
+  `engines` runs their tests; `set ai_engines=off` turns them off. In the
+  manual.
+- **Tools and bounds**: an engine asks for probes, AI-OS runs them: this
+  computer's network and system data, DNS, 3 pings, one TCP connect, one
+  HTTPS GET of / per host named in the question, JavaScript in a fresh
+  sandbox; at most 6 per question, each with a time limit. Engines have
+  no natives (no files, settings or network of their own).
+- **Juku may** use them on every request without asking (read-only).
+- **Never**: probes beyond the hosts the question names; no port scans
+  (one port per host, 6 probes per question, enforced in native code).
+
+### Retiring a training package (2026-12-13)
+- **Teach**: `learn retire [reason]` stops learning the active package for
+  good (its progress and versions stay); `learn use <id>` brings it back.
+  In the manual.
+- **Ask the user** before retiring or choosing a package: the user decides
+  what Juku learns.
+
 ### Learning Center, episodes and the exam
 - **Teach**: what the Learning Center shows, `llm episodes`, how learning
   is gated, Juku's exam (`llm exam`: every learned version is tested on

@@ -339,6 +339,25 @@ pub fn run(line: &str) -> Outcome {
                 Err(er) => card(Kind::Error, vec![er]),
             }
         }
+        "engines" | "engine" => {
+            // the Juhans' engines: tests in the kernel's QuickJS
+            let mut lines = Vec::new();
+            for (id, _) in aios_engine::jengine::ENGINES {
+                let t0 = crate::time::uptime_ms();
+                match crate::ai::jengines::test(id) {
+                    Some((ok, n, fails)) => {
+                        crate::info!("engines: {} {}/{} tests pass", id, ok, n);
+                        lines.push(format!("{}: {}/{} tests pass ({} ms){}", id, ok, n, crate::time::uptime_ms() - t0, if fails.is_empty() { String::new() } else { " FAILED".into() }));
+                        for f in fails.iter().take(3) {
+                            lines.push(format!("  failed: {}", f.chars().take(160).collect::<String>()));
+                        }
+                    }
+                    None => lines.push(format!("{}: could not run its tests", id)),
+                }
+            }
+            lines.push("each Juhan's engine answers what it can compute, look up or measure without the language model; 'set ai_engines=off' turns them off".into());
+            Outcome::Entries(vec![e(Kind::Ai, "Juhan engines", lines)])
+        }
         "practice" => {
             // phase F: verifiable practice and learning from what passes
             let card = |k: Kind, l: Vec<String>| Outcome::Entries(vec![e(k, "practice", l)]);
@@ -1032,6 +1051,13 @@ fn learn_cmd(rest: &str) -> Outcome {
             Ok(()) => ok(vec![format!("switching to package '{}'...", arg)]),
             Err(m) => err(m),
         },
+        "retire" => {
+            let reason = if arg.is_empty() { "retired by the user" } else { arg };
+            match local::submit(local::Req::RetirePackage { reason: reason.to_string() }) {
+                Ok(()) => ok(vec!["retiring the active package...".into()]),
+                Err(m) => err(m),
+            }
+        }
         "pause" | "stop" => {
             school::PAUSED.store(true, core::sync::atomic::Ordering::Release);
             local::kick();
@@ -1083,7 +1109,8 @@ fn learn_cmd(rest: &str) -> Outcome {
                 }
             }
             if !ids.is_empty() {
-                l.push(format!("imported: {}", ids.join(", ")));
+                let shown: Vec<String> = ids.iter().map(|id| match school::retired(dv, id) { Some(_) => format!("{} (retired)", id), None => id.clone() }).collect();
+                l.push(format!("imported: {}", shown.join(", ")));
             }
             if !new.is_empty() {
                 l.push(format!("in /aios/learn, not imported yet: {} ('learn import /aios/learn/<name>')", new.join(", ")));

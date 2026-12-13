@@ -8,7 +8,7 @@ use alloc::string::{String, ToString};
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-const MATHJS: &str = include_str!("../../../third_party/mathjs/math.js");
+pub const MATHJS: &str = include_str!("../../../third_party/mathjs/math.js");
 const MEM: usize = 96 << 20;
 const BUDGET_MS: u64 = 3000;
 

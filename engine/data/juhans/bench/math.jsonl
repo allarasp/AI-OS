@@ -1,0 +1,20 @@
+{"q": "What is 17.5% of 2480?", "et": false, "must": [["434"]]}
+{"q": "Mis on 23% käibemaks summast 1250 eurot?", "et": true, "must": [["287,5", "287.5", "287,50", "287.50"]]}
+{"q": "What is the derivative of x^3 * sin(x)?", "et": false, "must": [["3x^2", "3 x^2", "3*x^2", "3 * x ^ 2", "3x²"], ["cos"]]}
+{"q": "Solve 3x + 7 = 25.", "et": false, "must": [["x = 6", "x=6", "6"]]}
+{"q": "Solve the equation x^2 - 5x + 6 = 0.", "et": false, "must": [["2"], ["3"]]}
+{"q": "What is the standard deviation of 2, 4, 4, 4, 5, 5, 7, 9? Use the population standard deviation.", "et": false, "must": [["2"]]}
+{"q": "What is the median of 7, 1, 3, 9, 4, 12?", "et": false, "must": [["5.5", "5,5"]]}
+{"q": "Is 2027 a prime number?", "et": false, "must": [["yes", "is prime", "is a prime"]]}
+{"q": "What is the greatest common divisor of 462 and 1071?", "et": false, "must": [["21"]]}
+{"q": "Kui palju on 2 astmel 64?", "et": true, "must": [["18446744073709551616", "18 446 744 073 709 551 616", "1.8446744073709552e19", "1,8446744073709552e19"]]}
+{"q": "What is the determinant of the matrix [[2, 1], [7, 4]]?", "et": false, "must": [["1"]]}
+{"q": "Convert 72 km/h to m/s.", "et": false, "must": [["20"]]}
+{"q": "What is the integral of 2x from 0 to 3?", "et": false, "must": [["9"]]}
+{"q": "Mitu kombinatsiooni on 5 elemendi valimiseks 20 hulgast?", "et": true, "must": [["15504", "15 504"]]}
+{"q": "A loan of 15000 euros at 6% yearly interest for 5 years: what is the monthly payment?", "et": false, "must": [["289.99", "289,99", "290"]]}
+{"q": "What is 15! (15 factorial)?", "et": false, "must": [["1307674368000", "1 307 674 368 000"]]}
+{"q": "Simplify (x^2 - 1)/(x - 1).", "et": false, "must": [["x + 1", "x+1"]]}
+{"q": "What is the area of a circle with radius 4 cm, rounded to two decimals?", "et": false, "must": [["50.27", "50,27"]]}
+{"q": "Mis on 0,125 murruna?", "et": true, "must": [["1/8"]]}
+{"q": "What is log base 2 of 1024?", "et": false, "must": [["10"]]}

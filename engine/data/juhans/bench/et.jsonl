@@ -1,0 +1,20 @@
+{"q": "Mis on sõna „kahvel” omastav ja osastav?", "et": true, "must": [["kahvli"], ["kahvlit"]]}
+{"q": "Mis on sõna „tuba” mitmuse osastav?", "et": true, "must": [["tube", "tubasid"]]}
+{"q": "Paranda lause: „Ma ei tea kas ta tuleb.”", "et": true, "must": [["tea, kas"]]}
+{"q": "Paranda: „Ta ütles et tuleb homme.”", "et": true, "must": [["ütles, et"]]}
+{"q": "Kuidas on õige: „kolmapäeval” või „Kolmapäeval” lause keskel?", "et": true, "must": [["kolmapäeval"], ["väike", "väikese"]]}
+{"q": "Mis on verbi „minema” da-infinitiiv?", "et": true, "must": [["minna"]]}
+{"q": "Mis on sõna „käsi” ainsuse omastav?", "et": true, "must": [["käe"]]}
+{"q": "Tõlgi eesti keelde: „The computer is running slowly.”", "et": true, "must": [["arvuti"], ["aeglaselt"]]}
+{"q": "Translate into Estonian: “Please restart the router.”", "et": false, "must": [["ruuter"], ["taaskäivita", "käivita uuesti"]]}
+{"q": "Mis on sõna „inimene” mitmuse omastav?", "et": true, "must": [["inimeste"]]}
+{"q": "Kas „kuni” ees on vaja koma lauses „Oota kuni ma tulen”?", "et": true, "must": [["koma"]]}
+{"q": "Mis on sõna „jõgi” osastav?", "et": true, "must": [["jõge"]]}
+{"q": "Mis on sõna „süda” omastav?", "et": true, "must": [["südame"]]}
+{"q": "Pane sõna „laud” seesütlevasse käändesse.", "et": true, "must": [["lauas"]]}
+{"q": "Mis on „ilus” keskvõrre?", "et": true, "must": [["ilusam"]]}
+{"q": "Mis on „hea” ülivõrre?", "et": true, "must": [["parim", "kõige parem"]]}
+{"q": "Kirjuta sõna „tänav” mitmuse nimetav.", "et": true, "must": [["tänavad"]]}
+{"q": "Kumb on õige: „kollane maja” või „kollase maja”, kui küsime: mille ees sa seisad?", "et": true, "must": [["kollase maja ees"]]}
+{"q": "Mis on sõna „vesi” osastav?", "et": true, "must": [["vett"]]}
+{"q": "Mis on sõna „mees” omastav?", "et": true, "must": [["mehe"]]}

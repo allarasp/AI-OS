@@ -47,6 +47,8 @@ pub fn activity(name: &str) -> &'static str {
         "run_skill" | "skill_answer" => "running a skill",
         "save_skill" => "testing a new skill",
         "practice_test" => "testing practice code",
+        "juhan_pre" => "checking with the specialist's tools",
+        "juhan_check" => "checking the answer",
         _ => "using a tool",
     }
 }
@@ -160,6 +162,16 @@ pub fn poll() {
         }
         // learning skills at idle (local.rs): the candidate, the result
         "skill_candidate" => reply(c.id, super::skills::candidate()),
+        // a Juhan's engine before the model (probes, answer or facts) and
+        // its check of the model's answer
+        "juhan_pre" => {
+            let (id, q, lang) = (s("juhan"), s("q"), s("lang"));
+            crate::sys::task::spawn("juhan-pre", async move { reply(c.id, super::jengines::pre(id, q, lang).await) });
+        }
+        "juhan_check" => {
+            let r = super::jengines::check(&s("juhan"), &s("q"), &s("answer"), &s("lang")).unwrap_or_default();
+            reply(c.id, r)
+        }
         // phase F: a practice solution against its task's hidden tests
         "practice_test" => {
             let out = match super::practice::task(&s("task")) {

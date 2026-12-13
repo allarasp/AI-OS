@@ -1,0 +1,15 @@
+{"q": "In which year was the University of Tartu founded?", "et": false, "must": [["1632"]]}
+{"q": "Who wrote the Estonian national epic Kalevipoeg?", "et": false, "must": [["kreutzwald"]]}
+{"q": "What is the height of Suur Munamägi?", "et": false, "must": [["318"]]}
+{"q": "Kes oli Eesti esimene president pärast taasiseseisvumist?", "et": true, "must": [["meri"]]}
+{"q": "What is the capital of Australia?", "et": false, "must": [["canberra"]]}
+{"q": "Who created the Rust programming language?", "et": false, "must": [["graydon hoare"]]}
+{"q": "In which year did Estonia join the European Union?", "et": false, "must": [["2004"]]}
+{"q": "What is the chemical symbol of tungsten?", "et": false, "must": [["w"]]}
+{"q": "Who developed the QuickJS JavaScript engine?", "et": false, "must": [["bellard"]]}
+{"q": "Mis aastal asutati Skype?", "et": true, "must": [["2003"]]}
+{"q": "What is the boiling point of water at sea level in Fahrenheit?", "et": false, "must": [["212"]]}
+{"q": "Which company makes the Qwen language models?", "et": false, "must": [["alibaba"]]}
+{"q": "When was the first version of Linux released?", "et": false, "must": [["1991"]]}
+{"q": "What is the speed of light in vacuum in km/s?", "et": false, "must": [["299792", "299 792", "300000", "300 000"]]}
+{"q": "Kui pikk on Peipsi järve rannajoon? Anna allikas.", "et": true, "must": [["km"]]}

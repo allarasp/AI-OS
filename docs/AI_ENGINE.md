@@ -594,3 +594,10 @@ Juku practises tasks it can check itself and learns only from what passes
   repeated after every boot (35 min each). It now waits until the facts
   change; the budget itself is a TODO item.
 
+## Juhan engines (2026-12-13)
+
+Each Juhan has a deterministic engine (JavaScript and tables in its own
+QuickJS runtime, bounded probes run by the kernel): exact answers without
+the model, facts for the prompt, and a check of the model's answer with
+one repair round. Design, per-Juhan review and measurements:
+[JUHAN_ENGINES.md](JUHAN_ENGINES.md).

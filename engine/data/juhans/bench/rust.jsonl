@@ -1,0 +1,20 @@
+{"q": "Which trait lets a type be printed with {} in Rust?", "et": false, "must": [["display"]]}
+{"q": "What is the difference between String and &str?", "et": false, "must": [["owned", "borrow", "slice"]]}
+{"q": "How do I read a file to a String in Rust?", "et": false, "must": [["read_to_string"]]}
+{"q": "What does the ? operator do in Rust?", "et": false, "must": [["error", "err"], ["return", "propagat"]]}
+{"q": "Which macro creates a vector in Rust?", "et": false, "must": [["vec!"]]}
+{"q": "How do I iterate over a vector with indices in Rust?", "et": false, "must": [["enumerate"]]}
+{"q": "What does #[derive(Debug)] do?", "et": false, "must": [["{:?}", "debug"]]}
+{"q": "What is the default integer type in Rust?", "et": false, "must": [["i32"]]}
+{"q": "How do you share data between threads safely in Rust?", "et": false, "must": [["arc"], ["mutex", "rwlock", "atomic"]]}
+{"q": "What does 'cannot borrow as mutable more than once at a time' mean?", "et": false, "must": [["mutable", "&mut"]]}
+{"q": "How do I convert a String to an integer in Rust?", "et": false, "must": [["parse"]]}
+{"q": "Kuidas Rustis vektorit sorteerida?", "et": true, "must": [["sort"]]}
+{"q": "What is the size of a u64 in bytes?", "et": false, "must": [["8"]]}
+{"q": "What does Option::unwrap_or do?", "et": false, "must": [["default", "none"]]}
+{"q": "What is a lifetime in Rust?", "et": false, "must": [["reference", "valid", "borrow"]]}
+{"q": "Which crate attribute makes a crate not use the standard library?", "et": false, "must": [["no_std"]]}
+{"q": "How do I create a HashMap and insert a value in Rust?", "et": false, "must": [["hashmap::new"], ["insert"]]}
+{"q": "What does the 'move' keyword do on a closure?", "et": false, "must": [["ownership", "move"]]}
+{"q": "What is the maximum value of u8?", "et": false, "must": [["255"]]}
+{"q": "How do you write a unit test in Rust?", "et": false, "must": [["#[test]"]]}

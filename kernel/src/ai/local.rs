@@ -53,6 +53,9 @@ pub enum Req {
     Import { vol: usize, path: String },
     /// learn this imported package from now on
     UsePackage { id: String },
+    /// stop learning the active package for good (its progress is kept;
+    /// 'learn use <id>' brings it back)
+    RetirePackage { reason: String },
     /// save the package job now (before a reboot)
     SaveJob,
     /// Juku's exam on a version now (None: the active one; 0: no adapter)
@@ -562,6 +565,22 @@ fn leader(_cpu: usize, _arg: u64) {
                         post(Entry::new(Kind::Good, "learning", vec![format!("now learning package '{}'", id)]));
                     }
                     Err(e) => post(Entry::new(Kind::Error, "learning", vec![format!("no package '{}': {}", id, e)])),
+                }
+            }
+            Req::RetirePackage { reason } => {
+                let dv = super::knowledge::data_vol();
+                if let (Some(l), Some(j)) = (cur.as_mut(), job.as_mut()) {
+                    j.checkpoint(&super::school::Ctx { pool: &pool, m: &l.m, adapter: &mut l.adapter, prefix: l.prefix.as_ref() });
+                }
+                match super::school::active_id(dv) {
+                    Some(id) => {
+                        let when = super::agent::now_text().unwrap_or_default();
+                        let _ = super::school::retire(dv, &id, &format!("{}\t{}\n", when, reason));
+                        job = None;
+                        crate::info!("learn: package {} retired: {}", id, reason);
+                        post(Entry::new(Kind::Good, "learning", vec![format!("package '{}' retired: it is no longer learned (its progress and versions are kept; 'learn use {}' brings it back)", id, id)]));
+                    }
+                    None => post(Entry::new(Kind::Warn, "learning", vec!["no package is being learned".into()])),
                 }
             }
             Req::SaveJob => {
@@ -1116,6 +1135,45 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
             skill_hints = j.get("hints").map(|h| h.arr().iter().filter_map(|x| x.str().map(String::from)).collect()).unwrap_or_default();
         }
     }
+    // the routed Juhan's engine: an exact answer without the model, or
+    // exact facts (computed, looked up, measured) for the model's prompt
+    let mut engine_facts: Vec<String> = Vec::new();
+    let mut engine_id = String::new();
+    if !think && super::jengines::enabled() && crate::sys::config::get("ai_juhans").map(|v| v != "off").unwrap_or(true) {
+        let js = aios_engine::juhan::builtin();
+        let (i, _) = aios_engine::juhan::route(&question, &js);
+        let id = js[i].id.clone();
+        {
+            let lang = question_lang(&question).unwrap_or("en");
+            let t0 = ms();
+            super::set_live(Some(Entry::new(Kind::Ai, &title, vec![format!("{}: checking with the specialists' tools...", js[i].name)])));
+            let r = super::agent::call("juhan_pre", &format!("{{\"juhan\":{},\"q\":{},\"lang\":\"{}\"}}", crate::sys::model::esc(&id), crate::sys::model::esc(&question), lang), &stop);
+            if let Ok(j) = crate::sys::json::parse(&r) {
+                let probes = j.get("probes").and_then(|v| v.num()).unwrap_or(0.0) as usize;
+                if let Some(answer) = j.get("answer").and_then(|v| v.str()).map(String::from) {
+                    let id = j.get("engine").and_then(|v| v.str()).unwrap_or(&id).to_string();
+                    let name = js.iter().find(|x| x.id == id).map(|x| x.name.clone()).unwrap_or_else(|| id.clone());
+                    let now = super::agent::now_text().unwrap_or_else(|| "unknown".into());
+                    super::agent::log_chat(format!("{}\tuser\t{}", now, question.replace('\n', " ")));
+                    super::agent::log_chat(format!("{}\tassistant\t{}\t[engine {}]", now, answer.replace('\n', " "), id));
+                    HISTORY.lock().push(Msg::new("assistant", &answer));
+                    *LAST_QA.lock() = Some((question.clone(), answer.clone()));
+                    let tools = vec![format!("engine:{}", id)];
+                    super::episodes::record(meter, super::episodes::Done { tier: "engine", juhan: &id, model: &model_name, tools: &tools, memory: false, tok_in: 0, tok_out: 0, outcome: "answered", question: &question, answer: &answer });
+                    super::set_live(None);
+                    let how = if probes > 0 { format!(", {} measurement{}", probes, if probes == 1 { "" } else { "s" }) } else { String::new() };
+                    let title = format!("Juku · {}  (its tools, no language model)", name);
+                    post(Entry::new(Kind::Ai, &title, lines_of(&answer, Some(format!("answered by the {} engine in {} ms{}, without the language model", name, ms() - t0, how)))));
+                    set(|s| s.state = "ready".into());
+                    return;
+                }
+                engine_facts = j.get("facts").map(|h| h.arr().iter().filter_map(|x| x.str().map(String::from)).collect()).unwrap_or_default();
+                if super::jengines::has(&id) {
+                    engine_id = id;
+                }
+            }
+        }
+    }
     // the same question answered before, and its answer cannot have changed
     if crate::sys::config::get("ai_cache").map(|v| v != "off").unwrap_or(true) {
         if let Some((origin, when, answer)) = super::episodes::cached(&question) {
@@ -1190,6 +1248,11 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
         facts
     } else {
         format!("{}{}Skills that may fit (call run_skill with the name and args): {}", facts, if facts.is_empty() { "" } else { "\n" }, skill_hints.join("; "))
+    };
+    let facts = if engine_facts.is_empty() {
+        facts
+    } else {
+        format!("{}{}{}", facts, if facts.is_empty() { "" } else { "\n" }, engine_facts.join("\n"))
     };
     let now = super::agent::now_text().unwrap_or_else(|| "unknown".into());
     {
@@ -1271,6 +1334,7 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
     let mut stopped = "";
     let mut answer = String::new();
     let mut no_tools = false;
+    let mut checked = false;
     for round in 0..4 {
         let allow = chat::tools_allowed(round, &prev) && !no_tools;
         // render; drop the oldest turns if the conversation outgrew the context
@@ -1445,6 +1509,22 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
         });
         if !shown.is_empty() {
             answer = plain(&shown);
+        }
+        // the Juhan engine checks the final answer once; a problem it finds
+        // goes back to the model for one more round
+        if raw.is_empty() && stopped.is_empty() && !shown.is_empty() && !engine_id.is_empty() && !checked && round < 3 {
+            checked = true;
+            let lang = question_lang(&question).unwrap_or("en");
+            let r = super::agent::call("juhan_check", &format!("{{\"juhan\":{},\"q\":{},\"answer\":{},\"lang\":\"{}\"}}", crate::sys::model::esc(&engine_id), crate::sys::model::esc(&question), crate::sys::model::esc(&answer), lang), &stop);
+            if !r.trim().is_empty() {
+                crate::info!("engines: {} check: {}", engine_id, r);
+                tools_used.push(format!("check:{}", engine_id));
+                // the answer is already in the history (pushed above)
+                HISTORY.lock().push(Msg::new("user", &format!("[AI-OS check of your answer: {}. Answer the question again, correctly, without mentioning this check.]", r.trim())));
+                prev = vec!["(check)".into()];
+                no_tools = true;
+                continue;
+            }
         }
         if raw.is_empty() || (calls.is_empty() && !allow) || round == 3 || !stopped.is_empty() {
             break;

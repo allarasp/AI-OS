@@ -158,6 +158,23 @@ if not wait(vm, r"model is AIOS tiny test; its earlier progress with this model 
 back = wait(vm, r"learn: resumed pkg at step (\d+)", 300)
 if len(back) < 2 or int(back[-1]) < at:
     fails.append(f"progress after switching back: {back}")
+# retiring the package: nothing is learned after it, the reason is kept
+vm.type("learn retire test of retirement\n")
+if not wait(vm, r"learn: package \S+ retired: test of retirement", 120):
+    fails.append("learn retire")
+steps = len(re.findall(r"learn: step \d+ chapter", vm.log()))
+time.sleep(20)
+if len(re.findall(r"learn: step \d+ chapter", vm.log())) > steps:
+    fails.append("still learning after retire")
+# ... and choosing it again brings it back (the rest of the test trains)
+resumed = len(re.findall(r"learn: resumed pkg at step", vm.log()))
+vm.type("learn use pkg\n")
+for _ in range(300):
+    if len(re.findall(r"learn: resumed pkg at step", vm.log())) > resumed or "AI-OS CRASH" in vm.log():
+        break
+    time.sleep(1)
+if len(re.findall(r"learn: resumed pkg at step", vm.log())) <= resumed:
+    fails.append("learn use after retire")
 # the UI core lends its idle time (no wait for the test) ...
 vm.type("set ui_ai_idle_min=0\n")
 vm.type("set learn_prof=on\n")
