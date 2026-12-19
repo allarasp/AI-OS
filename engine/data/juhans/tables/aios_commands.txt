@@ -156,6 +156,7 @@ Sbrowser_js|JavaScript in the browser (on/off) [on]
 Sbrowser_view|the browser's view mode
 Sdev|the remote development service on port 7700 (on/off) [on]
 Sdev_token|the pairing token of the development service (secret: never show it)
+Sgame_mouse|how fast the mouse turns in Core Breach, 1-10, or off for no mouse look [5]
 Shome_city|the home city for weather and local time [Tallinn]
 Shome_country|the home country
 Sjs_debug|browser JavaScript debugging output (on/off) [off]
@@ -188,7 +189,8 @@ M# words in brackets help the search find them for Estonian questions.
 M# Keep in step with the code (docs/JUKU_SKILLS.md).
 MAI-OS is an operating system written from scratch in Rust that runs directly on this computer, with no Linux or Windows underneath; Juku is its built-in AI (operatsioonisüsteem).
 MJuku is the AI of AI-OS: a local open-weight language model (Qwen3 4B) running on this computer's own CPU, privately; it is not Claude or ChatGPT, and it keeps learning on this machine (kes sa oled, kes sind tegi).
-MThe apps are in the dock at the bottom of the screen: Juku (the console), Browser, Files, Notes, Sheets, Paint, Calculator, Circuits (a game), Monitor, Learning Center and Settings; 'open <app>' in the console also opens one (rakendused, ava).
+MThe apps are in the dock at the bottom of the screen: Juku (the console), Browser, Files, Notes, Sheets, Paint, Calculator, Circuits (a game), Monitor, Learning Center, Settings and Core Breach (a game); 'open <app>' in the console also opens one (rakendused, ava).
+MCore Breach is a first-person shooter game (like the 1990s classics): fight the base's rogue security robots through three levels to the core; open it from the dock or with 'open breach'; the mouse turns (the game holds the mouse while you play, Esc pauses and lets it go; 'set game_mouse=1..10' sets the speed, 5 by default, 'off' turns mouse look off), W/S or arrows move, A/D strafe, Left/Right turn, Shift runs, the left button, Ctrl or F fires, the right button, Space or E opens doors and presses the exit switch, 1-4 or the wheel choose a weapon, Tab shows the map; red and blue doors need the keycard of their colour (mäng, tulistamismäng, Doom).
 MTo change the keyboard layout, open Settings > Keyboard and pick English (US) or Estonian, or type 'set keyboard=ee' or 'set keyboard=us' in the console (klaviatuur, paigutus, keel).
 MOn the Estonian keyboard layout AltGr+2 gives @, AltGr+e gives €, AltGr+s gives š and AltGr+z gives ž; the key left of 1 then s or z gives š or ž (eesti klaviatuur).
 MTo connect to Wi-Fi, open Settings > Wi-Fi, choose the network and type its password; in the console 'wifi scan' lists networks and 'wifi join <network> <password>' joins one (WiFi, traadita võrk, ühenda).

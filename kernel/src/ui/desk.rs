@@ -13,7 +13,7 @@
 //! straight onto the framebuffer, so moving it costs two small rectangle
 //! copies instead of a frame.
 
-use super::apps::{browser::Browser, calc::Calc, circuits::Circuits, editor::Editor, files::Files, learning::Learning, monitor::Monitor, paint::Paint, settings::Settings, sheet::Sheet};
+use super::apps::{breach::Breach, browser::Browser, calc::Calc, circuits::Circuits, editor::Editor, files::Files, learning::Learning, monitor::Monitor, paint::Paint, settings::Settings, sheet::Sheet};
 use super::theme::*;
 use super::{shell, Console, Entry, FileDrag, Surface};
 use crate::gfx::{mix, rgb, Canvas, Color, Screen, Size};
@@ -46,9 +46,10 @@ pub enum AppId {
     Settings,
     Browser,
     Learning,
+    Breach,
 }
 
-const DOCK: [(AppId, &str); 11] = [(AppId::Console, "Juku"), (AppId::Browser, "Browser"), (AppId::Files, "Files"), (AppId::Notes, "Notes"), (AppId::Sheets, "Sheets"), (AppId::Paint, "Paint"), (AppId::Calc, "Calculator"), (AppId::Circuits, "Circuits (game)"), (AppId::Monitor, "Monitor"), (AppId::Learning, "Learning Center"), (AppId::Settings, "Settings")];
+const DOCK: [(AppId, &str); 12] = [(AppId::Console, "Juku"), (AppId::Browser, "Browser"), (AppId::Files, "Files"), (AppId::Notes, "Notes"), (AppId::Sheets, "Sheets"), (AppId::Paint, "Paint"), (AppId::Calc, "Calculator"), (AppId::Circuits, "Circuits (game)"), (AppId::Monitor, "Monitor"), (AppId::Learning, "Learning Center"), (AppId::Settings, "Settings"), (AppId::Breach, "Core Breach (game)")];
 
 /// Requests from apps to the desktop (open another app, ...).
 pub enum DeskReq {
@@ -272,6 +273,7 @@ impl App {
             AppId::Settings => (aw / 2 - 380, ay + 30, 760.min(aw - 24), (ah - 60).min(500)),
             AppId::Browser => ((aw - 1100.min(aw - 24)) / 2, ay + 8, 1100.min(aw - 24), ah - 16),
             AppId::Learning => ((aw - 900.min(aw - 24)) / 2, ay + 8, 900.min(aw - 24), ah - 16),
+            AppId::Breach => ((aw - 960.min(aw - 24)) / 2, ay + 8, 960.min(aw - 24), (ah - 16).min(680)),
         }
     }
 
@@ -295,6 +297,7 @@ impl App {
             AppId::Settings => Content::App(Box::new(Settings::new())),
             AppId::Browser => Content::App(Box::new(Browser::new())),
             AppId::Learning => Content::App(Box::new(Learning::new())),
+            AppId::Breach => Content::App(Box::new(Breach::new())),
             AppId::Paint => {
                 let (_, _, w, h) = self.default_rect(AppId::Paint);
                 Content::App(Box::new(Paint::new(w - 2 - 76 - 20, h - TITLE_H - 1 - 26 - 18)))
@@ -458,6 +461,13 @@ impl App {
         self.console.dirty = true;
         self.dirty = true;
     }
+    /// The window in front wants frames continuously (a game).
+    pub fn animating(&self) -> bool {
+        match self.wins.last().map(|w| &w.content) {
+            Some(Content::App(a)) => a.animating(),
+            _ => false,
+        }
+    }
     pub fn tick_caret(&mut self) {
         if self.wins.last().map(|w| w.app == AppId::Console).unwrap_or(false) {
             self.console.tick_caret();
@@ -513,7 +523,23 @@ impl App {
     }
 
     /// Mouse input; returns a command if a surface produced one.
+    /// The window in front holds the mouse (a game's mouse look).
+    fn grabbed(&self) -> bool {
+        self.menu.is_none()
+            && match self.wins.last().map(|w| &w.content) {
+                Some(Content::App(a)) => a.grabs_pointer(),
+                _ => false,
+            }
+    }
+
     pub fn pointer(&mut self, ev: MouseEvent) -> Option<shell::Outcome> {
+        if self.grabbed() {
+            self.buttons = ev.buttons;
+            if let Some(Content::App(a)) = self.wins.last_mut().map(|w| &mut w.content) {
+                a.pointer_motion(ev.dx, ev.dy, ev.wheel, ev.buttons);
+            }
+            return None;
+        }
         let (sw, sh) = (self.frame.w, self.frame.h);
         // light acceleration
         // speed 2 = the original feel; 1 slower, 3..5 faster
@@ -1113,6 +1139,19 @@ impl App {
                     }
                     cv.circle(x + w - 17, y + h - 17, 5, BG);
                 }
+                AppId::Breach => {
+                    // a crosshair over a red-lit corridor
+                    cv.round_rect(x + 8, y + 8, w - 16, h - 16, 6, rgb(0x3a, 0x12, 0x10));
+                    cv.fill(x + 12, y + h / 2 + 2, w - 24, h / 2 - 14, rgb(0x5a, 0x22, 0x18));
+                    let (cx, cy) = (x + w / 2, y + h / 2);
+                    let c = rgb(0xff, 0x6a, 0x30);
+                    cv.circle(cx, cy, 10, c);
+                    cv.circle(cx, cy, 8, rgb(0x3a, 0x12, 0x10));
+                    cv.fill(cx - 15, cy - 1, 11, 2, c);
+                    cv.fill(cx + 5, cy - 1, 11, 2, c);
+                    cv.fill(cx - 1, cy - 15, 2, 11, c);
+                    cv.fill(cx - 1, cy + 5, 2, 11, c);
+                }
                 AppId::Learning => {
                     // a rising learning curve over a small grid
                     cv.round_rect(x + 9, y + 9, w - 18, h - 18, 6, mix(PANEL_HI, BG, 40));
@@ -1160,7 +1199,10 @@ impl App {
                 let win = &mut self.wins[i];
                 match &mut win.content {
                     Content::Console => self.console.render_into(&mut win.canvas),
-                    Content::App(a) => a.render(&mut win.canvas),
+                    Content::App(a) => {
+                        a.set_focus(focused && self.menu.is_none());
+                        a.render(&mut win.canvas)
+                    }
                 }
             }
             let title = match &self.wins[i].content {
@@ -1223,7 +1265,7 @@ impl App {
     }
 
     fn draw_cursor(&mut self) {
-        if !crate::hw::mouse::present() {
+        if !crate::hw::mouse::present() || self.grabbed() {
             return;
         }
         let (cx, cy) = self.cursor;

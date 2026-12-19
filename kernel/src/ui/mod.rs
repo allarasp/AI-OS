@@ -105,6 +105,20 @@ pub trait Surface {
         None
     }
     fn wheel(&mut self, _lines: i32) {}
+    /// True while the surface wants a new frame continuously (a game);
+    /// asked of the window in front only.
+    fn animating(&self) -> bool {
+        false
+    }
+    /// Told before each render whether its window is the one in front.
+    fn set_focus(&mut self, _front: bool) {}
+    /// True while the surface holds the mouse (a game's mouse look): the
+    /// pointer is hidden and stays put, and every move goes to
+    /// `pointer_motion` as relative counts. Asked of the window in front.
+    fn grabs_pointer(&self) -> bool {
+        false
+    }
+    fn pointer_motion(&mut self, _dx: i32, _dy: i32, _wheel: i32, _buttons: u8) {}
     /// Pointer moved while a button pressed inside the client is held.
     fn drag(&mut self, _x: i32, _y: i32) {}
     /// The button was released (client coordinates, may be outside).

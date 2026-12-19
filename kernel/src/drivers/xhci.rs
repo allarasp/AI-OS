@@ -552,6 +552,16 @@ impl Xhci {
 
 fn process_report(k: &mut Kbd, r: &[u8; 8]) {
     keyboard::set_hid_modifiers(r[0]);
+    for &u in &k.prev[2..8] {
+        if u > 3 && !r[2..8].contains(&u) {
+            keyboard::set_held(u, false);
+        }
+    }
+    for &u in &r[2..8] {
+        if u > 3 {
+            keyboard::set_held(u, true);
+        }
+    }
     let mut newest = None;
     for &u in &r[2..8] {
         if u > 3 && !k.prev[2..8].contains(&u) {

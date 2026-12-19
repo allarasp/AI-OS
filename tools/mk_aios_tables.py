@@ -30,6 +30,7 @@ DESC = {
     "browser_view": "the browser's view mode",
     "dev": "the remote development service on port 7700 (on/off) [on]",
     "dev_token": "the pairing token of the development service (secret: never show it)",
+    "game_mouse": "how fast the mouse turns in Core Breach, 1-10, or off for no mouse look [5]",
     "home_city": "the home city for weather and local time [Tallinn]",
     "home_country": "the home country",
     "js_debug": "browser JavaScript debugging output (on/off) [off]",

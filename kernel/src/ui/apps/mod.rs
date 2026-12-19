@@ -1,5 +1,6 @@
 //! Built-in applications (each one a `Surface` shown in a window).
 
+pub mod breach;
 pub mod browser;
 pub mod calc;
 pub mod circuits;

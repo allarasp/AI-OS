@@ -525,6 +525,7 @@ fn run_loop(mut app: ui::App) -> ! {
     let mut live_seen = 0u64;
     let mut next_sample = 0u64;
     let mut next_caret = 0u64;
+    let mut next_anim = 0u64;
     let mut iter_start = time::uptime_ms();
     loop {
         // a UI loop turn over 150 ms is a visible freeze: say so
@@ -602,6 +603,11 @@ fn run_loop(mut app: ui::App) -> ! {
             sys::telemetry::sample();
             app.dirty = true;
             next_sample = now + sys::tune::UI_REFRESH_MS.load(Ordering::Relaxed) as u64;
+        }
+        // a game in front: about 60 frames a second
+        if now >= next_anim && app.animating() {
+            app.dirty = true;
+            next_anim = now + 16;
         }
         if now >= next_caret {
             app.tick_caret();

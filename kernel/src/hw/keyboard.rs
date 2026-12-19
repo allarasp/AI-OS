@@ -41,6 +41,24 @@ pub struct KeyEvent {
 pub static EVENTS: Ring<KeyEvent, 128> = Ring::new(KeyEvent { key: Key::None, ctrl: false, alt: false, shift: false });
 pub static PS2_PRESENT: AtomicBool = AtomicBool::new(false);
 
+/// Keys held down right now, by HID usage (games read this; typing uses
+/// EVENTS). USB reports and PS/2 make/break codes both keep it.
+static HELD: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+
+pub fn set_held(usage: u8, down: bool) {
+    let (w, b) = ((usage >> 6) as usize, 1u64 << (usage & 63));
+    if down {
+        HELD[w].fetch_or(b, Ordering::Relaxed);
+    } else {
+        HELD[w].fetch_and(!b, Ordering::Relaxed);
+    }
+}
+
+/// Is the key with this HID usage held down?
+pub fn held(usage: u8) -> bool {
+    HELD[(usage >> 6) as usize].load(Ordering::Relaxed) & (1u64 << (usage & 63)) != 0
+}
+
 static SHIFT: AtomicBool = AtomicBool::new(false);
 static CTRL: AtomicBool = AtomicBool::new(false);
 static ALT: AtomicBool = AtomicBool::new(false);
@@ -375,9 +393,6 @@ fn scancode(sc: u8) {
         }
         _ => {}
     }
-    if release {
-        return;
-    }
     let usage = if ext {
         match code {
             0x1c => 0x58,
@@ -397,6 +412,12 @@ fn scancode(sc: u8) {
     } else {
         SET1.get(code as usize).copied().unwrap_or(0)
     };
+    if usage != 0 {
+        set_held(usage, !release);
+    }
+    if release {
+        return;
+    }
     if usage != 0 {
         press(usage);
     }

@@ -245,3 +245,13 @@ How it is kept (see CLAUDE.md):
   at its Wi-Fi address through the tunnel needs a second port or a
   per-host tunnel. (2026-12-10)
 - **`tools/aios tap`** as a shortcut for `run "tap X Y"`. (2026-12-10)
+
+## Core Breach (the shooter game, 2026-12-19)
+
+- **Mouse look up/down**: the mouse turns left/right only; looking up and
+  down would shift the horizon (y-shearing). (2026-12-19)
+- **Sounds cut each other**: the HDA queue plays one stream, so each sound
+  stops the last. Mix short effects into the queue instead. (2026-12-19)
+- **More levels**: the maps are ASCII in `ui/apps/breach.rs`; a level file
+  format (/aios/games/breach/*.txt) would let users and Juku make levels.
+  (2026-12-19)

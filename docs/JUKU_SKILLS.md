@@ -215,6 +215,16 @@ the EliteDesk:
 - **Ask the user** before importing, turning off or removing a package;
   **never** as a tool call: the user decides what Juku knows.
 
+### Core Breach, the shooter game (2026-12-19)
+- **Teach**: what it is (a first-person shooter: three levels, robots,
+  keycards, an exit switch), how to open it (dock, `open breach`, also
+  "game"/"doom") and the controls (mouse look; Esc frees the mouse). In
+  the manual.
+- **Settings**: `game_mouse` (1-10, off): **allowed** when the user asks
+  for faster or slower turning.
+- **Tools**: `open` with the app name only: **allowed** when the user asks
+  to play. Juku does not play it and reads nothing from it.
+
 ### Learning Center, episodes and the exam
 - **Teach**: what the Learning Center shows, `llm episodes`, how learning
   is gated, Juku's exam (`llm exam`: every learned version is tested on
