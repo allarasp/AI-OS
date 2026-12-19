@@ -83,7 +83,8 @@ fn main() {
             let rix = kpack::Index::build(&rt);
             let mut hit = 0;
             for c in &p.exam {
-                let r = kpack::best_recipe(&p.recipes, &rix, &c.q, &c.lang);
+                let asked = kpack::exam_question(c);
+                let r = kpack::best_recipe(&p.recipes, &rix, kpack::core_question(&asked), &c.lang);
                 if r.is_some() {
                     hit += 1;
                 }

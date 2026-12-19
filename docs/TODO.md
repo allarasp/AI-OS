@@ -152,6 +152,10 @@ How it is kept (see CLAUDE.md):
 - **Packages from other AIs**: try the prompt in KNOWLEDGE_PACKAGES.md on
   one topic (Estonian grammar or home electrics) and see what needs
   fixing in the format or the prompt. (2026-12-19)
+- **Recipe matching is by words**: a new phrasing ("A bakery sells rolls
+  at 4 for €1.40...") ties three recipes at 25% and gets none. Match by
+  meaning with the model's embeddings (recipes embedded at load, the
+  question once), BM25 as the fallback. (2026-12-19)
 - **Library passages compete for the prompt** with the manual and memory
   facts: no budget across them yet. (2026-12-19)
 

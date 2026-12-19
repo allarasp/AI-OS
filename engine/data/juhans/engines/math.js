@@ -18,6 +18,8 @@
 // test: answer("What is the sample standard deviation of 1, 2, 3, 4?", "en", {}).includes("1.290994")
 // test: answer("What is the median of 7, 1, 3, 9, 4, 12?", "en", {}).includes("5.5")
 // test: answer("Mis on arvude 3, 5, 10 keskmine?", "et", {}).includes("6")
+// test: answer("A car drives 150 km at 60 km/h and then 150 km at 100 km/h. What is its average speed?", "en", {}) === null
+// test: answer("What is the average of 4, 8 and 15?", "en", {}).includes("9")
 // test: answer("Is 2027 a prime number?", "en", {}).startsWith("Yes")
 // test: answer("Is 91 prime?", "en", {}).includes("7 × 13")
 // test: answer("What is the greatest common divisor of 462 and 1071?", "en", {}).includes("21")
@@ -244,7 +246,10 @@ function answer(q, lang) {
   }
   // statistics over a list of numbers
   const xs = list(s);
-  if (xs.length >= 2) {
+  // only a plain list of numbers: "150 km at 60 km/h" is a word problem
+  // (an average speed is total distance / total time, not a mean)
+  const measured = /\d\s*(?:km|m|cm|mm|h|min|s|kg|g|l|ml|€|eur|euros?|%|mph|kmh|tundi|minutit)\b|\d\s*€|speed|kiirus|\bper\b|\/h\b/i.test(s);
+  if (xs.length >= 2 && !measured) {
     if (/standard deviation|standardhälve|std\b/.test(l)) {
       const sample = /sample|valimi/.test(l);
       const v = M.std(xs, sample ? "unbiased" : "uncorrected");

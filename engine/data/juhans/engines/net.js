@@ -15,6 +15,9 @@
 // test: answer("Which DNS server does this computer use?", "en", {probes: {net: NET}}).includes("10.0.0.1")
 // test: answer("Is the internet working right now?", "en", {probes: {net: NET, "ping:gw": {ok: true, ms: 1, avg_ms: 0.6}, "dns:example.com": {ok: true, ip: "93.184.215.14", ms: 21}, "http:example.com": {ok: true, status: 200, ms: 180}}}).startsWith("Yes")
 // test: answer("Is the internet working right now?", "en", {probes: {net: NET, "ping:gw": {ok: true, avg_ms: 0.6}, "dns:example.com": {ok: false, error: "timeout"}, "http:example.com": {ok: false, error: "no address"}}}).includes("DNS")
+// test: answer("A train has 8 cars with 64 seats each. 3/4 of the seats are taken. How many passengers remain?", "en", {probes: {}}) === null
+// test: answer("How many usable hosts does a /26 network have?", "en", {probes: {}}).startsWith("A /26")
+// test: answer("How many hosts in 192.168.0.0/22?", "en", {probes: {}}).includes("1022")
 // test: answer("Internet ei tööta", "et", {probes: {net: {up: false, link: "Ethernet link down (no cable); Wi-Fi: not connected"}}}).includes("kaabel")
 // test: answer("Can this computer reach example.com?", "en", {probes: {net: NET, "dns:example.com": {ok: true, ip: "93.184.215.14", ms: 20}, "tcp:example.com:443": {ok: true, ms: 95}}}).startsWith("Yes")
 // test: answer("What is the IP address of example.com?", "en", {probes: {net: NET, "dns:example.com": {ok: true, ip: "93.184.215.14", ms: 20}}}).includes("93.184.215.14")
@@ -193,7 +196,7 @@ function answer(q, lang, ctx) {
         m[1] + "/" + b + ": võrguaadress " + n2ip(nw) + ", broadcast " + n2ip(bc) + ", mask " + n2ip(mask(b)) + ", hostid " + n2ip(nw + 1) + " - " + n2ip(bc - 1) + " (" + hosts + " kasutatavat).");
     }
   }
-  if ((m = l.match(/(?:\/|prefix\s+)(\d{1,2})\b/)) && /host|address|aadress|mask|mitu|how many/.test(l)) {
+  if ((m = l.match(/(?:(?:^|[\s(])\/|\d\.\d+\/|prefix\s+)(\d{1,2})\b/)) && /host|address|aadress|mask|subnet|alamvõrk|network|võrk|ip\b/.test(l)) {
     const b = Number(m[1]);
     if (b <= 32) {
       const hosts = b >= 31 ? (b === 31 ? 2 : 1) : Math.pow(2, 32 - b) - 2;

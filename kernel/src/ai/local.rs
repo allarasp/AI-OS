@@ -393,6 +393,7 @@ fn leader(_cpu: usize, _arg: u64) {
                     QUIET.store(true, Ordering::Relaxed);
                     let saved = core::mem::take(&mut *HISTORY.lock());
                     let saved_qa = LAST_QA.lock().take();
+                    LAST_TOOLS.lock().clear();
                     let q = aios_engine::kpack::exam_question(&case);
                     chat(&pool, l, &[Msg::new("user", &q)], false, 768);
                     let answer = LAST_QA.lock().take().map(|x| x.1).unwrap_or_default();
@@ -405,7 +406,10 @@ fn leader(_cpu: usize, _arg: u64) {
                     let ok = aios_engine::kpack::grade(&case, &answer);
                     let secs = ((ms() - t0) / 1000) as u32;
                     crate::info!("know: exam {} q{} {}: {} in {} s", id, i, if with { "with" } else { "without" }, if ok { "right" } else { "wrong" }, secs);
-                    if let Some(v) = super::kpacks::record_exam(&id, i, with, ok, secs) {
+                    let used = core::mem::take(&mut *LAST_TOOLS.lock()).join(",");
+                    let tail: String = answer.trim().chars().rev().take(160).collect::<Vec<_>>().into_iter().rev().collect::<String>().replace(['\n', '\t'], " ");
+                    crate::info!("know: exam {} q{} {} answer ...{} [{}]", id, i, if with { "with" } else { "without" }, tail, used);
+                    if let Some(v) = super::kpacks::record_exam(&id, i, with, ok, secs, &used, &tail) {
                         crate::info!("know: {} {}", id, v);
                         post(Entry::new(Kind::Good, "knowledge package", vec![format!("'{}': {}", id, v)]));
                     }
@@ -1154,7 +1158,7 @@ fn program(pool: &CorePool, l: &mut Loaded, question: &str, r: &aios_engine::kpa
     for e in r.examples.iter().take(2) {
         user.push_str(&format!("\nQuestion: {}\n```js\n{}\n```\n", e.q, e.work.trim()));
     }
-    user.push_str(&format!("\nQuestion: {}\n", question.lines().next().unwrap_or(question)));
+    user.push_str(&format!("\nQuestion: {}\n", super::kpacks::core_question(question)));
     let _ = lang;
     let mut attempt = user.clone();
     for _ in 0..2 {
@@ -1164,7 +1168,8 @@ fn program(pool: &CorePool, l: &mut Loaded, question: &str, r: &aios_engine::kpa
         let j = crate::sys::json::parse(&r).ok()?;
         let ok = matches!(j.get("ok"), Some(crate::sys::json::Node { v: crate::sys::json::Value::Bool(true), .. }));
         if ok {
-            let log = j.get("log").and_then(|v| v.str()).unwrap_or("").trim().to_string();
+            // the sandbox gives the printed lines as an array
+            let log = j.get("log").map(|v| v.arr().iter().filter_map(|x| x.str()).collect::<Vec<_>>().join("\n")).unwrap_or_default().trim().to_string();
             let val = j.get("value").and_then(|v| v.str()).unwrap_or("").trim().to_string();
             let out = if !log.is_empty() { log } else { val };
             if !out.is_empty() && out != "undefined" {
@@ -1213,6 +1218,8 @@ pub static LAST_LOOKUP: IrqLock<Vec<u32>> = IrqLock::new(Vec::new());
 
 /// The last question and answer, for 'llm good' / 'llm bad'.
 pub static LAST_QA: IrqLock<Option<(String, String)>> = IrqLock::new(None);
+/// The tools the last model answer used (a package exam records them).
+pub static LAST_TOOLS: IrqLock<Vec<String>> = IrqLock::new(Vec::new());
 
 /// The language of a question: Some("et"), Some("en") or None (unclear).
 /// Estonian unless common English words are there ("on" and "is" are
@@ -1306,6 +1313,7 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
                     *LAST_QA.lock() = Some((question.clone(), answer.clone()));
                     crate::info!("llm: engine {} answered", id);
                     let tools = vec![format!("engine:{}", id)];
+                    *LAST_TOOLS.lock() = tools.clone();
                     super::episodes::record(meter, super::episodes::Done { tier: "engine", juhan: &id, model: &model_name, tools: &tools, memory: false, tok_in: 0, tok_out: 0, outcome: "answered", question: &question, answer: &answer });
                     super::set_live(None);
                     let how = if probes > 0 { format!(", {} measurement{}", probes, if probes == 1 { "" } else { "s" }) } else { String::new() };
@@ -1818,6 +1826,7 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
         super::episodes::record(meter, super::episodes::Done { tier, juhan: &juhan_id, model: &model_name, tools: &tools, memory: used_memory, tok_in: new_prompt, tok_out: n, outcome, question: &question, answer: &answer });
     }
     *LAST_QA.lock() = Some((question, answer.clone()));
+    *LAST_TOOLS.lock() = tools_used.clone();
     let mut footer = format!(
         "{} tokens at {:.1} tok/s{}, prompt {} new tokens at {:.0} tok/s{}{}",
         n, gtps,

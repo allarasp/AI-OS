@@ -15,7 +15,7 @@
 //! status: testing | on | off | rejected; without/with: "ok/n" or "-".
 //! `/aios/know/installed/<id>.zip`: the installed copy (the imported file
 //! stays where it was); `<id>.exam.tsv` next to it: the exam's results so
-//! far (case, arm, ok, seconds).
+//! far (case, arm, ok, seconds, tools used, the answer's end).
 
 use aios_engine::kpack::{self, Index, Method, Package, Recipe};
 use alloc::format;
@@ -353,8 +353,13 @@ pub struct Help {
     pub recipe: Option<(String, Recipe)>,
 }
 
+pub fn core_question(q: &str) -> &str {
+    kpack::core_question(q)
+}
+
 pub fn help(q: &str, lang: &str) -> Help {
     ensure_loaded();
+    let q = core_question(q);
     let mut h = Help { facts: Vec::new(), recipe: None };
     if crate::sys::config::get("ai_knowledge").map(|v| v == "off").unwrap_or(false) {
         return h;
@@ -433,10 +438,12 @@ pub fn results(id: &str) -> Vec<(usize, bool, bool, u32)> {
 }
 
 /// Record an exam answer; when the exam is complete, decide.
-pub fn record_exam(id: &str, case: usize, with: bool, ok: bool, secs: u32) -> Option<String> {
+/// (tools: what the answer used, e.g. "recipe:pace,program"; tail: the
+/// answer's end, for reading why an answer failed)
+pub fn record_exam(id: &str, case: usize, with: bool, ok: bool, secs: u32, tools: &str, tail: &str) -> Option<String> {
     let dv = vol();
     let mut t = crate::fs::read(dv, &exam_path(id)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-    t.push_str(&format!("{}\t{}\t{}\t{}\n", case, if with { "with" } else { "without" }, if ok { 1 } else { 0 }, secs));
+    t.push_str(&format!("{}\t{}\t{}\t{}\t{}\t{}\n", case, if with { "with" } else { "without" }, if ok { 1 } else { 0 }, secs, tools, tail.replace(['\t', '\n'], " ")));
     let _ = super::knowledge::write_file(dv, &exam_path(id), t.as_bytes());
     let rs = results(id);
     let n = PACKS.lock().iter().find(|p| p.id == id).map(|p| p.pkg.exam.len()).unwrap_or(0);

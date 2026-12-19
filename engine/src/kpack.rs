@@ -553,6 +553,19 @@ pub fn recipe_text(r: &Recipe) -> String {
     format!("{} {} {}", r.title, r.when.join(" "), r.keywords.join(" "))
 }
 
+/// The question without an instruction about the answer's form ("(End
+/// with a line ...)", "Answer in one word."): those words say nothing
+/// about which method fits.
+pub fn core_question(q: &str) -> &str {
+    let t = q.trim_end();
+    for mark in ["\n(End with", "\n(Lõpeta", " (End with", " (Lõpeta"] {
+        if let Some(i) = t.rfind(mark) {
+            return &t[..i];
+        }
+    }
+    t
+}
+
 /// A recipe for a question: the one whose sample questions fit it best,
 /// if it fits clearly (covers enough of the question and beats the next).
 pub fn best_recipe<'a>(recipes: &'a [Recipe], ix: &Index, q: &str, lang: &str) -> Option<(&'a Recipe, f32)> {
