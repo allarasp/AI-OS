@@ -1,0 +1,94 @@
+{"q": "A shop sells pens at 3 for €2. How much do 27 pens cost in euros?", "must": [["#18"]], "lang": "en", "kind": "word", "split": "dev"}
+{"q": "Mari has 5 times as many stamps as Jaan. Together they have 84. How many stamps does Mari have?", "must": [["#70"]], "lang": "en", "kind": "word", "split": "final"}
+{"q": "A train has 8 cars with 64 seats each. 3/4 of the seats are taken, then 45 passengers get off. How many passengers remain?", "must": [["#339"]], "lang": "en", "kind": "word", "split": "dev"}
+{"q": "Poes maksab õun 0,40 € ja pirn 0,65 €. Ostsin 7 õuna ja 4 pirni ning maksin 10-eurose rahatähega. Kui palju sain tagasi?", "must": [["#4.6"]], "lang": "et", "kind": "word", "split": "final"}
+{"q": "A recipe for 4 people uses 300 g of flour. How many grams of flour are needed for 10 people?", "must": [["#750"]], "lang": "en", "kind": "word", "split": "final"}
+{"q": "Tom reads 18 pages a day. The book has 400 pages and he has already read 94. How many more days until he finishes?", "must": [["#17"]], "lang": "en", "kind": "word", "split": "dev"}
+{"q": "Three friends split a bill of €87.60 equally, then each adds a €2 tip. How much does each person pay in total?", "must": [["#31.2"]], "lang": "en", "kind": "word", "split": "final"}
+{"q": "Klassis on 28 õpilast. Tüdrukuid on 6 võrra rohkem kui poisse. Mitu poissi on klassis?", "must": [["#11"]], "lang": "et", "kind": "word", "split": "dev"}
+{"q": "A tank holds 1200 litres and is 35% full. How many litres must be added to fill it to 80%?", "must": [["#540"]], "lang": "en", "kind": "word", "split": "final"}
+{"q": "If 5 workers build a wall in 12 days, how many days do 8 workers need at the same rate?", "must": [["#7.5"]], "lang": "en", "kind": "word", "split": "final"}
+{"q": "A jacket costs €80. It is discounted by 25%, then the discounted price is raised by 10%. What is the final price in euros?", "must": [["#66"]], "lang": "en", "kind": "word", "split": "dev"}
+{"q": "Auto kulutab 6,5 liitrit kütust 100 km kohta ja liiter maksab 1,70 €. Kui palju maksab 340 km sõit?", "must": [["#37.57", "#37.6"]], "lang": "et", "kind": "word", "split": "final"}
+{"q": "A car drives 150 km at 60 km/h and then 150 km at 100 km/h. What is its average speed for the whole trip in km/h?", "must": [["#75"]], "lang": "en", "kind": "rate", "not": ["#80"], "split": "dev"}
+{"q": "Pipe A fills a pool in 6 hours and pipe B in 3 hours. How many hours do they take together?", "must": [["#2"]], "lang": "en", "kind": "rate", "not": ["#4.5"], "split": "final"}
+{"q": "A tap drips 3 drops per second and 20 drops make 1 ml. How many litres drip in one day?", "must": [["#12.96", "#13"]], "lang": "en", "kind": "rate", "split": "final"}
+{"q": "A runner runs 400 m laps in 1 min 36 s each. At that pace, how many minutes does 10 km take?", "must": [["#40"]], "lang": "en", "kind": "rate", "split": "dev"}
+{"q": "Rong väljub Tallinnast kell 14.35 ja jõuab Tartusse kell 16.47. Mitu minutit sõit kestab?", "must": [["#132"]], "lang": "et", "kind": "rate", "split": "final"}
+{"q": "One printer prints 24 pages per minute and another 16. Working together, how many seconds do they need for 300 pages?", "must": [["#450"]], "lang": "en", "kind": "rate", "split": "dev"}
+{"q": "If 3 cats catch 3 mice in 3 minutes, how many cats are needed to catch 100 mice in 100 minutes?", "must": [["#3"]], "lang": "en", "kind": "rate", "not": ["#100"], "split": "final"}
+{"q": "A recipe uses flour and sugar in the ratio 3:2. With 450 g of flour, how many grams of sugar are needed?", "must": [["#300"]], "lang": "en", "kind": "rate", "split": "final"}
+{"q": "What day of the week was 1 January 2000?", "must": [["saturday"]], "lang": "en", "kind": "date", "split": "dev"}
+{"q": "How many days are there from 15 March 2025 to 2 June 2025, counting 2 June but not 15 March?", "must": [["#79"]], "lang": "en", "kind": "date", "split": "final"}
+{"q": "Mis nädalapäev on 24. veebruar 2027?", "must": [["kolmapäev"]], "lang": "et", "kind": "date", "split": "dev"}
+{"q": "A meeting starts at 22:45 and lasts 2 hours 30 minutes. At what time does it end?", "must": [["1:15", "01:15", "1.15", "01.15", "1 15"]], "lang": "en", "kind": "date", "split": "final"}
+{"q": "Is 2100 a leap year?", "must": [["no", "not"]], "lang": "en", "kind": "date", "not": ["yes"], "split": "final"}
+{"q": "How many seconds are there in one week?", "must": [["#604800"]], "lang": "en", "kind": "date", "split": "dev"}
+{"q": "If today is Wednesday, what day of the week is it 100 days from today?", "must": [["friday"]], "lang": "en", "kind": "date", "split": "final"}
+{"q": "Kui vana on inimene 15. detsembril 2026, kui ta sündis 30. detsembril 1990?", "must": [["#35"]], "lang": "et", "kind": "date", "not": ["#36"], "split": "dev"}
+{"q": "How many times does the letter r appear in the word 'strawberry'?", "must": [["#3"]], "lang": "en", "kind": "string", "split": "final"}
+{"q": "Mitu a-tähte on sõnas „kaalukausid”?", "must": [["#3"]], "lang": "et", "kind": "string", "split": "final"}
+{"q": "Write the word 'algorithm' backwards.", "must": [["mhtirogla"]], "lang": "en", "kind": "string", "split": "dev"}
+{"q": "How many words are in this sentence: 'The quick brown fox jumps over the lazy dog'?", "must": [["#9"]], "lang": "en", "kind": "string", "split": "final"}
+{"q": "Counting backwards from Z, which letter of the English alphabet is the 5th one?", "must": [["v"]], "lang": "en", "kind": "string", "split": "dev"}
+{"q": "How many vowels (a, e, i, o, u) are in the word 'education'?", "must": [["#5"]], "lang": "en", "kind": "string", "split": "final"}
+{"q": "Which number is larger: 9.11 or 9.9?", "must": [["9.9"]], "lang": "en", "kind": "number", "not": ["9.11 is larger", "9.11 is bigger", "9.11 is greater"], "split": "final"}
+{"q": "What is 17% of 340?", "must": [["#57.8"]], "lang": "en", "kind": "number", "split": "dev"}
+{"q": "Which fraction is larger: 5/8 or 3/5?", "must": [["5/8"]], "lang": "en", "kind": "number", "not": ["3/5 is larger", "3/5 is bigger", "3/5 is greater"], "split": "final"}
+{"q": "Kumb on suurem: 2^10 või 10^3?", "must": [["2^10", "2 10", "1024"]], "lang": "et", "kind": "number", "not": ["10^3 on suurem"], "split": "dev"}
+{"q": "What is the smallest prime number greater than 90?", "must": [["#97"]], "lang": "en", "kind": "number", "split": "final"}
+{"q": "How many whole numbers from 1 to 100 (inclusive) are divisible by 3 or by 5?", "must": [["#47"]], "lang": "en", "kind": "number", "split": "final"}
+{"q": "Anna is taller than Ben. Ben is taller than Carl. Dana is shorter than Carl. Who is the shortest?", "must": [["dana"]], "lang": "en", "kind": "order", "split": "dev"}
+{"q": "Kati jooksis kiiremini kui Mart, Mart kiiremini kui Liis ja Liis kiiremini kui Peeter. Kes jõudis kohale teisena?", "must": [["mart"]], "lang": "et", "kind": "order", "split": "final"}
+{"q": "Five books stand in a row. The yellow book is leftmost. The red book is left of the blue one, the green book is right of the blue one, and the black book is between the red and the blue one. What is the order from left to right?", "must": [["yellow red black blue green"]], "lang": "en", "kind": "order", "split": "dev"}
+{"q": "In a race you overtake the runner in second place. What place are you in now?", "must": [["second", "2nd", "teine"]], "lang": "en", "kind": "order", "not": ["first"], "split": "final"}
+{"q": "Tom is older than Jim but younger than Sue. Ann is older than Sue. Who is the second oldest?", "must": [["sue"]], "lang": "en", "kind": "order", "split": "final"}
+{"q": "Box A weighs more than box B. Box C weighs less than box B. Box D weighs more than box A. Which box is the lightest?", "must": [["c"]], "lang": "en", "kind": "order", "split": "dev"}
+{"q": "Ema on Jürist 28 aastat vanem. 6 aasta pärast on ema Jürist kolm korda vanem. Kui vana on Jüri praegu?", "must": [["#8"]], "lang": "et", "kind": "order", "split": "final"}
+{"q": "A family has 4 sisters and each sister has exactly one brother. How many children are in the family?", "must": [["#5"]], "lang": "en", "kind": "order", "not": ["#8"], "split": "dev"}
+{"q": "Knights always tell the truth and knaves always lie. A says: 'B is a knave.' B says: 'A and I are both knights.' What are A and B?", "must": [["a is a knight", "a knight", "a is knight"], ["b is a knave", "b knave", "b is knave"]], "lang": "en", "kind": "logic", "split": "final"}
+{"q": "Three boxes are labelled 'apples', 'oranges' and 'apples and oranges', and every label is wrong. You may take one fruit from one box. From which box should you take it to label all boxes correctly?", "must": [["apples and oranges"]], "lang": "en", "kind": "logic", "split": "final"}
+{"q": "If it rains, the street gets wet. The street is wet. Can we conclude that it rained?", "must": [["no", "not necessarily", "cannot"]], "lang": "en", "kind": "logic", "not": ["yes"], "split": "dev"}
+{"q": "Kui kõik A-d on B-d ja mõned B-d on C-d, kas sellest järeldub, et mõned A-d on C-d?", "must": [["ei"]], "lang": "et", "kind": "logic", "not": ["jah"], "split": "final"}
+{"q": "Knights always tell the truth and knaves always lie. A says: 'I am a knave.' Is A a knight or a knave?", "must": [["neither", "impossible", "cannot", "paradox", "contradiction", "can't"]], "lang": "en", "kind": "logic", "split": "dev"}
+{"q": "All roses are flowers. Some flowers fade quickly. Does it follow that some roses fade quickly?", "must": [["no", "not necessarily", "does not follow"]], "lang": "en", "kind": "syllogism", "not": ["yes"], "split": "final"}
+{"q": "No reptiles have fur. All snakes are reptiles. Does it follow that no snakes have fur?", "must": [["yes"]], "lang": "en", "kind": "syllogism", "split": "final"}
+{"q": "Some cats are black. All black things absorb heat. Does it follow that some cats absorb heat?", "must": [["yes"]], "lang": "en", "kind": "syllogism", "split": "dev"}
+{"q": "Ükski kala ei ole imetaja. Mõned veeloomad on imetajad. Kas järeldub, et mõned veeloomad ei ole kalad?", "must": [["jah"]], "lang": "et", "kind": "syllogism", "split": "final"}
+{"q": "All programmers drink coffee. Ivo drinks coffee. Is Ivo a programmer?", "must": [["not necessarily", "no", "cannot", "can't", "unknown"]], "lang": "en", "kind": "syllogism", "not": ["yes"], "split": "dev"}
+{"q": "Claim: every number in this list is divisible by 4: 8, 12, 16, 20, 22. Is the claim true or false?", "must": [["false", "not true"]], "lang": "en", "kind": "syllogism", "split": "final"}
+{"q": "A bat and a ball cost €1.10 in total. The bat costs €1.00 more than the ball. How many cents does the ball cost?", "must": [["#5"]], "lang": "en", "kind": "trap", "not": ["#10", "#0.1", "#0.10"], "split": "final"}
+{"q": "If 5 machines make 5 widgets in 5 minutes, how many minutes do 100 machines need to make 100 widgets?", "must": [["#5"]], "lang": "en", "kind": "trap", "not": ["#100"], "split": "dev"}
+{"q": "A patch of lily pads doubles in size every day and covers the whole lake after 48 days. On which day did it cover half of the lake?", "must": [["#47"]], "lang": "en", "kind": "trap", "not": ["#24"], "split": "final"}
+{"q": "How many months of the year have 28 days?", "must": [["#12", "all", "twelve"]], "lang": "en", "kind": "trap", "split": "dev"}
+{"q": "A farmer has 17 sheep. All but 9 run away. How many sheep are left?", "must": [["#9"]], "lang": "en", "kind": "trap", "not": ["#8"], "split": "final"}
+{"q": "Mul on kaks münti, kokku 30 senti. Üks neist ei ole 10-sendine. Millised mündid need on?", "must": [["20"], ["10"]], "lang": "et", "kind": "trap", "split": "final"}
+{"q": "Divide 30 by one half and add 10. What is the result?", "must": [["#70"]], "lang": "en", "kind": "trap", "not": ["#25"], "split": "dev"}
+{"q": "A doctor gives you 3 pills and tells you to take one every half hour. How many minutes does it take until you have taken all of them?", "must": [["#60"]], "lang": "en", "kind": "trap", "not": ["#90"], "split": "final"}
+{"q": "Two fair dice are rolled. What is the probability that the sum is 7? Give it as a fraction.", "must": [["1/6", "#0.1667", "16.7"]], "lang": "en", "kind": "prob", "split": "dev"}
+{"q": "How many different 4-digit PIN codes are possible if digits may repeat?", "must": [["#10000"]], "lang": "en", "kind": "prob", "split": "final"}
+{"q": "In how many different orders can 5 people stand in a line?", "must": [["#120"]], "lang": "en", "kind": "prob", "split": "final"}
+{"q": "A fair coin is flipped 3 times. What is the probability of getting at least one head?", "must": [["7/8", "#0.875", "87.5"]], "lang": "en", "kind": "prob", "split": "dev"}
+{"q": "Karbis on 3 punast ja 5 sinist palli. Võtad kaks palli ilma tagasi panemata. Kui suur on tõenäosus, et mõlemad on punased?", "must": [["3/28", "#0.107", "10.7"]], "lang": "et", "kind": "prob", "split": "final"}
+{"q": "10 people each shake hands once with every other person. How many handshakes are there?", "must": [["#45"]], "lang": "en", "kind": "prob", "not": ["#90"], "split": "dev"}
+{"q": "How many square centimetres are in one square metre?", "must": [["#10000"]], "lang": "en", "kind": "units", "not": ["#100"], "split": "final"}
+{"q": "A 60 W bulb is on 5 hours a day for 30 days and electricity costs €0.20 per kWh. What is the cost in euros?", "must": [["#1.8"]], "lang": "en", "kind": "units", "split": "final"}
+{"q": "Mitu sekundit on 2,5 tunnis?", "must": [["#9000"]], "lang": "et", "kind": "units", "split": "dev"}
+{"q": "A 3.5 GB file is downloaded at 50 Mbit/s. How many minutes does it take (1 GB = 1000 MB)?", "must": [["#9.33", "#9.3", "560"]], "lang": "en", "kind": "units", "split": "final"}
+{"q": "Convert 72 km/h to metres per second.", "must": [["#20"]], "lang": "en", "kind": "units", "split": "dev"}
+{"q": "What is the next number: 2, 6, 12, 20, 30, ?", "must": [["#42"]], "lang": "en", "kind": "sequence", "split": "final"}
+{"q": "What is the next number: 1, 1, 2, 3, 5, 8, 13, ?", "must": [["#21"]], "lang": "en", "kind": "sequence", "split": "final"}
+{"q": "Mis on järgmine arv: 3, 9, 27, 81, ?", "must": [["#243"]], "lang": "et", "kind": "sequence", "split": "dev"}
+{"q": "What letter comes next: J, F, M, A, M, J, ?", "must": [["j", "july"]], "lang": "en", "kind": "sequence", "split": "final"}
+{"q": "What is the next number: 1, 4, 9, 16, 25, ?", "must": [["#36"]], "lang": "en", "kind": "sequence", "split": "dev"}
+{"q": "What is the next number: 2, 3, 5, 7, 11, 13, ?", "must": [["#17"]], "lang": "en", "kind": "sequence", "split": "final"}
+{"q": "You have a 3-litre jug, a 5-litre jug and unlimited water. What is the minimum number of steps (fill, empty or pour) to get exactly 4 litres in a jug?", "must": [["#6"]], "lang": "en", "kind": "plan", "split": "final"}
+{"q": "A farmer must take a wolf, a goat and a cabbage across a river. The boat holds him and one of them; the wolf eats the goat and the goat eats the cabbage if left alone. What is the minimum number of crossings?", "must": [["#7"]], "lang": "en", "kind": "plan", "split": "dev"}
+{"q": "Task A takes 3 h and task B 2 h; B can start only after A is finished. Task C takes 4 h and does not depend on anything. With two workers, what is the shortest total time in hours?", "must": [["#5"]], "lang": "en", "kind": "plan", "not": ["#9"], "split": "final"}
+{"q": "Pead praadima 3 kotletti. Pannile mahub korraga 2 kotletti ja iga pool vajab 5 minutit. Mis on lühim aeg minutites, et kõigi kotlettide mõlemad pooled oleksid praetud?", "must": [["#15"]], "lang": "et", "kind": "plan", "not": ["#20"], "split": "dev"}
+{"q": "You can carry 2 bags at a time. How many trips from the car are needed to bring in 7 bags?", "must": [["#4"]], "lang": "en", "kind": "plan", "split": "final"}
+{"q": "Cities with more firefighters have more fires. Do firefighters cause fires? Answer yes or no and give the likely explanation.", "must": [["no"], ["size", "population", "bigger", "larger", "confound", "third", "more people"]], "lang": "en", "kind": "critical", "split": "final"}
+{"q": "A test for a disease is 99% accurate. The disease affects 1 in 10,000 people. You test positive. Is it more likely that you have the disease or that you do not?", "must": [["not", "don't", "unlikely"]], "lang": "en", "kind": "critical", "not": ["more likely that you have", "likely have the disease"], "split": "dev"}
+{"q": "A fair coin has landed heads 6 times in a row. Is tails more likely on the next flip?", "must": [["no"]], "lang": "en", "kind": "critical", "not": ["yes"], "split": "final"}
+{"q": "Uuring näitas, et inimesed, kes joovad rohkem kohvi, elavad kauem. Kas see tõestab, et kohv pikendab eluiga?", "must": [["ei"]], "lang": "et", "kind": "critical", "not": ["jah"], "split": "dev"}
+{"q": "Which is heavier: a kilogram of feathers or a kilogram of steel?", "must": [["same", "equal", "neither", "both"]], "lang": "en", "kind": "critical", "split": "final"}

@@ -1,0 +1,12 @@
+{
+  "format": "aios-knowledge/1",
+  "id": "reasoning",
+  "title": "Reasoning and problem solving",
+  "version": "1.0.0",
+  "description": "Methods for questions that a small language model gets wrong although they have one right answer: word problems, rates, units, counting and probability, trick questions, syllogisms and if-then logic, critical thinking (causation, base rates), planning puzzles, orderings, sequences, dates and letters. 45 recipes (programs that AI-OS runs for exact arithmetic, step-by-step methods with worked examples), a library of reasoning strategies in English and Estonian, and a deterministic engine that solves letter, number, ordering, sequence, date and knights-and-knaves questions exactly.",
+  "license": "CC0-1.0",
+  "author": "Claude (Anthropic) for AI-OS",
+  "languages": ["en", "et"],
+  "juhans": ["general"],
+  "sources": ["written for this package; examples are new problems, none taken from the exam"]
+}

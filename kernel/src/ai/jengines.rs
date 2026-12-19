@@ -16,11 +16,46 @@ const MEM: usize = 32 << 20;
 const MEM_MATH: usize = 96 << 20;
 const BUDGET_MS: u64 = 2000;
 
-struct Engines(UnsafeCell<Vec<(&'static str, crate::js::Js)>>);
+struct Engines(UnsafeCell<Vec<(String, crate::js::Js)>>);
 unsafe impl Sync for Engines {}
 /// Used by one caller at a time (`BUSY`), on the UI core.
 static ENGINES: Engines = Engines(UnsafeCell::new(Vec::new()));
 static BUSY: AtomicBool = AtomicBool::new(false);
+
+/// Engines from knowledge packages (`kpacks`): (id "package.name", source,
+/// the script that defines their tables).
+static EXTRA: crate::sys::sync::IrqLock<Vec<(String, String, String)>> = crate::sys::sync::IrqLock::new(Vec::new());
+
+/// Set the package engines (the packages that are on). An engine whose
+/// source changed, or that is gone, is unloaded.
+pub fn set_extra(list: Vec<(String, String, String)>) {
+    let mut e = EXTRA.lock();
+    let keep: Vec<String> = list.iter().filter(|n| e.iter().any(|o| o.0 == n.0 && o.1 == n.1)).map(|n| n.0.clone()).collect();
+    let gone: Vec<String> = e.iter().filter(|o| !keep.contains(&o.0)).map(|o| o.0.clone()).collect();
+    *e = list;
+    drop(e);
+    if gone.is_empty() || BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let v = unsafe { &mut *ENGINES.0.get() };
+    v.retain(|(n, _)| !gone.contains(n));
+    BUSY.store(false, Ordering::Release);
+}
+
+/// Every engine id: the Juhans' first, then the packages'.
+pub fn ids() -> Vec<String> {
+    let mut v: Vec<String> = jengine::ENGINES.iter().map(|(n, _)| n.to_string()).collect();
+    v.extend(EXTRA.lock().iter().map(|e| e.0.clone()));
+    v
+}
+
+/// (source, tables script) of an engine.
+fn source_of(id: &str) -> Option<(String, String)> {
+    if let Some(src) = jengine::source(id) {
+        return Some((src.to_string(), jengine::tables_script(src)));
+    }
+    EXTRA.lock().iter().find(|e| e.0 == id).map(|e| (e.1.clone(), e.2.clone()))
+}
 
 pub fn enabled() -> bool {
     crate::sys::config::get("ai_engines").map(|v| v != "off").unwrap_or(true)
@@ -28,26 +63,26 @@ pub fn enabled() -> bool {
 
 /// Run `f` with the loaded engine of Juhan `id`.
 fn with<T>(id: &str, f: impl FnOnce(&mut crate::js::Js) -> T) -> Option<T> {
-    let (name, src) = jengine::ENGINES.iter().find(|(n, _)| *n == id).copied()?;
+    let (src, tables) = source_of(id)?;
+    let name = id.to_string();
     if BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
         return None;
     }
     let v = unsafe { &mut *ENGINES.0.get() };
     if !v.iter().any(|(n, _)| *n == name) {
         let t0 = crate::time::uptime_ms();
-        let math = jengine::uses_mathjs(src);
+        let math = jengine::uses_mathjs(&src);
         let mut js = crate::js::Js::new(if math { MEM_MATH } else { MEM });
         let mut ok = js.eval(aios_engine::skill::PRELUDE, "prelude.js", 1000).is_ok();
         if ok && math {
             ok = js.eval(super::compute::MATHJS, "math.js", 20_000).is_ok();
         }
         ok = ok && js.eval(jengine::HELPERS, "helpers.js", 1000).is_ok();
-        let tables = jengine::tables_script(src);
         ok = ok && (tables.is_empty() || js.eval(&tables, "tables.js", 5000).is_ok());
-        match js.eval(src, &format!("{}.js", name), 5000) {
+        match js.eval(&src, &format!("{}.js", name), 5000) {
             Ok(_) if ok => {
                 crate::info!("engines: {} loaded in {} ms", name, crate::time::uptime_ms() - t0);
-                v.push((name, js));
+                v.push((name.clone(), js));
             }
             Ok(_) => crate::warn!("engines: {} could not load its prelude", name),
             Err(e) => crate::warn!("engines: {} did not load: {}", name, e.lines().next().unwrap_or("")),
@@ -78,8 +113,8 @@ fn call(id: &str, func: &str, q: &str, lang: &str, ctx: &str, answer: Option<&st
 
 /// The engine's tests: (passed, total, failures).
 pub fn test(id: &str) -> Option<(usize, usize, Vec<String>)> {
-    let src = jengine::source(id)?;
-    let out = with(id, |js| js.eval(&jengine::test_script(src), "tests.js", 20_000))?.ok()?;
+    let (src, _) = source_of(id)?;
+    let out = with(id, |js| js.eval(&jengine::test_script(&src), "tests.js", 20_000))?.ok()?;
     let j = aios_engine::json::parse(&out)?;
     let items = j.arr();
     let fails: Vec<String> = items.iter().filter_map(|x| x.s().map(String::from)).collect();
@@ -153,23 +188,26 @@ async fn run_probe(p: &Probe) -> String {
                 None => err("no answer in 6 s"),
             }
         }
-        Probe::Js(code) => {
-            // a fresh runtime for each probe, with no natives: the code
-            // cannot reach the engines, files, network or settings
-            let mut js = crate::js::Js::new(16 << 20);
-            if js.eval(jengine::JS_PROBE, "js_probe.js", 1000).is_err() {
-                return err("the JavaScript sandbox did not start");
-            }
-            match js.eval(&format!("__jsprobe({})", aios_engine::skill::quote(code)), "probe.js", 1000) {
-                Ok(t) => t,
-                Err(e) => err(e.lines().next().unwrap_or("error")),
-            }
-        }
+        Probe::Js(code) => run_js(code),
         Probe::Http(h) => match timeout(10_000, crate::net::https::request("GET", h, "/", &[], &[], |_| {})).await {
             Some(Ok(r)) => format!("{{\"ok\":true,\"status\":{},\"ms\":{}}}", r.status, ms()),
             Some(Err(e)) => err(e),
             None => err("no answer in 10 s"),
         },
+    }
+}
+
+/// Run JavaScript in a fresh runtime with no natives: the code cannot
+/// reach the engines, files, network or settings. JSON: {ok, value, type,
+/// log} or {ok: false, error, log}.
+pub fn run_js(code: &str) -> String {
+    let mut js = crate::js::Js::new(16 << 20);
+    if js.eval(jengine::JS_PROBE, "js_probe.js", 1000).is_err() {
+        return err("the JavaScript sandbox did not start");
+    }
+    match js.eval(&format!("__jsprobe({})", aios_engine::skill::quote(code)), "probe.js", 1000) {
+        Ok(t) => t,
+        Err(e) => err(e.lines().next().unwrap_or("error")),
     }
 }
 
@@ -214,11 +252,13 @@ async fn pre_one(id: &str, q: &str, lang: &str) -> (Option<String>, Vec<String>,
 /// JSON: {"answer": ..., "engine": id, "probes": n} or {"facts": [...]}.
 pub async fn pre(id: String, q: String, lang: String) -> String {
     use crate::sys::model::esc;
+    super::kpacks::ensure_loaded();
+    let all = ids();
     let mut order: Vec<&str> = Vec::new();
     if has(&id) {
-        order.push(jengine::ENGINES.iter().find(|(n, _)| *n == id).map(|(n, _)| *n).unwrap_or("math"));
+        order.push(&id);
     }
-    order.extend(jengine::ENGINES.iter().map(|(n, _)| *n).filter(|n| *n != id));
+    order.extend(all.iter().map(|n| n.as_str()).filter(|n| *n != id && super::kpacks::engine_usable(n)));
     let mut facts = Vec::new();
     let mut probes = 0;
     for (k, e) in order.iter().enumerate() {

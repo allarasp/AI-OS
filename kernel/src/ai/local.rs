@@ -146,8 +146,16 @@ fn set(f: impl FnOnce(&mut Status)) {
 }
 
 fn post(e: Entry) {
+    // an exam question (knowledge packages) is not shown
+    if QUIET.load(Ordering::Relaxed) {
+        return;
+    }
     super::OUTBOX.lock().push(e);
 }
+
+/// While a knowledge package's exam question runs: nothing is shown,
+/// logged or recorded as the user's, and no cached answer is reused.
+pub static QUIET: AtomicBool = AtomicBool::new(false);
 
 pub fn post_entry(e: Entry) {
     post(e)
@@ -374,6 +382,36 @@ fn leader(_cpu: usize, _arg: u64) {
     while cores::RUN.load(Ordering::Acquire) {
         let req = QUEUE.lock().pop_front();
         let Some(req) = req else {
+            // nothing asked: a knowledge package's exam, one question at a
+            // time, without and with the package (quietly: not shown, not
+            // the user's statistics)
+            if let Some(l) = cur.as_mut() {
+                if let Some((id, i, with, case)) = super::kpacks::next_exam() {
+                    cores::HOT.store(true, Ordering::Relaxed);
+                    let t0 = ms();
+                    *super::kpacks::ARM.lock() = Some((id.clone(), with));
+                    QUIET.store(true, Ordering::Relaxed);
+                    let saved = core::mem::take(&mut *HISTORY.lock());
+                    let saved_qa = LAST_QA.lock().take();
+                    let q = aios_engine::kpack::exam_question(&case);
+                    chat(&pool, l, &[Msg::new("user", &q)], false, 768);
+                    let answer = LAST_QA.lock().take().map(|x| x.1).unwrap_or_default();
+                    *HISTORY.lock() = saved;
+                    *LAST_QA.lock() = saved_qa;
+                    QUIET.store(false, Ordering::Relaxed);
+                    *super::kpacks::ARM.lock() = None;
+                    cores::HOT.store(false, Ordering::Relaxed);
+                    set(|s| s.state = "ready".into());
+                    let ok = aios_engine::kpack::grade(&case, &answer);
+                    let secs = ((ms() - t0) / 1000) as u32;
+                    crate::info!("know: exam {} q{} {}: {} in {} s", id, i, if with { "with" } else { "without" }, if ok { "right" } else { "wrong" }, secs);
+                    if let Some(v) = super::kpacks::record_exam(&id, i, with, ok, secs) {
+                        crate::info!("know: {} {}", id, v);
+                        post(Entry::new(Kind::Good, "knowledge package", vec![format!("'{}': {}", id, v)]));
+                    }
+                    continue;
+                }
+            }
             // nothing asked: Juku's exam on versions without a score, one
             // case at a time; package learning waits for it (the scores
             // decide which version answers, an exam takes about 9 min)
@@ -1085,6 +1123,76 @@ fn reflex(l: &mut Loaded, title: &str, question: &str, rx: aios_engine::reflex::
     true
 }
 
+/// Text from the model for a separate prompt (the chat's session is reset
+/// and its cached prefix restored afterwards). Greedy: for programs.
+fn gen_plain(pool: &CorePool, l: &mut Loaded, system: &str, user: &str, max: usize, stop: &dyn Fn() -> bool) -> Option<String> {
+    let msgs = vec![Msg::new("system", system), Msg::new("user", user)];
+    let ids = l.m.tok.encode(&chat::render(&l.m.tok, &msgs, false), true);
+    l.s.reset();
+    let ad = l.adapter.as_ref().map(|a| &a.1 as &dyn aios_engine::qwen3::Adapter);
+    let out = l.m.forward_with(pool, &mut l.s, &ids, false, ad).ok().and_then(|lg| aios_engine::spec::decode(pool, &l.m, &mut l.s, ad, lg, max, &|_| {}, &mut |lg, _| aios_engine::sampler::argmax(lg), stop));
+    let text = out.map(|o| l.m.tok.decode(&o));
+    l.s.reset();
+    if let Some((b, k, _)) = l.prefix.as_ref().map(|p| (p.0.clone(), p.1, p.2)) {
+        let _ = l.s.load_prefix(&b, k);
+    }
+    text
+}
+
+/// A recipe of method "program": the model writes a JavaScript program for
+/// the question, AI-OS runs it in the sandbox (one retry with the error).
+/// (program, its output)
+fn program(pool: &CorePool, l: &mut Loaded, question: &str, r: &aios_engine::kpack::Recipe, lang: &str, stop: &dyn Fn() -> bool) -> Option<(String, String)> {
+    let system = "You write short JavaScript programs that compute the exact answer to a question. Reply with only one ```js code block and nothing else. The program declares the given values, computes step by step with clear variable names, and prints the final result with console.log. No input, no network, no files, no external libraries.";
+    let mut user = format!("Method: {}\n", r.title);
+    for (i, st) in r.steps.iter().enumerate() {
+        user.push_str(&format!("{}. {}\n", i + 1, st));
+    }
+    if !r.pitfalls.is_empty() {
+        user.push_str(&format!("Avoid: {}\n", r.pitfalls.join("; ")));
+    }
+    for e in r.examples.iter().take(2) {
+        user.push_str(&format!("\nQuestion: {}\n```js\n{}\n```\n", e.q, e.work.trim()));
+    }
+    user.push_str(&format!("\nQuestion: {}\n", question.lines().next().unwrap_or(question)));
+    let _ = lang;
+    let mut attempt = user.clone();
+    for _ in 0..2 {
+        let t = gen_plain(pool, l, system, &attempt, 400, stop)?;
+        let code = code_block(&t)?;
+        let r = super::agent::call("run_js", &format!("{{\"code\":{}}}", crate::sys::model::esc(&code)), stop);
+        let j = crate::sys::json::parse(&r).ok()?;
+        let ok = matches!(j.get("ok"), Some(crate::sys::json::Node { v: crate::sys::json::Value::Bool(true), .. }));
+        if ok {
+            let log = j.get("log").and_then(|v| v.str()).unwrap_or("").trim().to_string();
+            let val = j.get("value").and_then(|v| v.str()).unwrap_or("").trim().to_string();
+            let out = if !log.is_empty() { log } else { val };
+            if !out.is_empty() && out != "undefined" {
+                crate::info!("llm: program for \"{}\" printed {}", question.chars().take(60).collect::<String>(), out.chars().take(80).collect::<String>());
+                return Some((code, out.chars().take(600).collect()));
+            }
+        }
+        let e = j.get("error").and_then(|v| v.str()).unwrap_or("it printed nothing").to_string();
+        crate::info!("llm: program failed: {}", e.chars().take(120).collect::<String>());
+        attempt = format!("{}\nThis program failed:\n```js\n{}\n```\nError: {}\nWrite a corrected program.", user, code, e);
+    }
+    None
+}
+
+/// The code of the first ``` block (or all of the text if it has none and
+/// looks like code).
+fn code_block(t: &str) -> Option<String> {
+    let t = t.trim();
+    if let Some(i) = t.find("```") {
+        let rest = &t[i + 3..];
+        let rest = rest.split_once('\n').map(|x| x.1).unwrap_or(rest);
+        let end = rest.find("```").unwrap_or(rest.len());
+        let c = rest[..end].trim().to_string();
+        return if c.is_empty() { None } else { Some(c) };
+    }
+    if t.contains("console.log") { Some(t.to_string()) } else { None }
+}
+
 /// The file a request asks the answer to be saved in: "... ja lisa see
 /// faili test2.txt", "save it to notes/x.md". Only a named .txt/.md file
 /// with a save verb; a bare name goes to /aios/notes.
@@ -1190,12 +1298,13 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
                 let probes = j.get("probes").and_then(|v| v.num()).unwrap_or(0.0) as usize;
                 if let Some(answer) = j.get("answer").and_then(|v| v.str()).map(String::from) {
                     let id = j.get("engine").and_then(|v| v.str()).unwrap_or(&id).to_string();
-                    let name = js.iter().find(|x| x.id == id).map(|x| x.name.clone()).unwrap_or_else(|| id.clone());
+                    let name = js.iter().find(|x| x.id == id).map(|x| x.name.clone()).or_else(|| super::kpacks::engine_name(&id)).unwrap_or_else(|| id.clone());
                     let now = super::agent::now_text().unwrap_or_else(|| "unknown".into());
                     super::agent::log_chat(format!("{}\tuser\t{}", now, question.replace('\n', " ")));
                     super::agent::log_chat(format!("{}\tassistant\t{}\t[engine {}]", now, answer.replace('\n', " "), id));
                     HISTORY.lock().push(Msg::new("assistant", &answer));
                     *LAST_QA.lock() = Some((question.clone(), answer.clone()));
+                    crate::info!("llm: engine {} answered", id);
                     let tools = vec![format!("engine:{}", id)];
                     super::episodes::record(meter, super::episodes::Done { tier: "engine", juhan: &id, model: &model_name, tools: &tools, memory: false, tok_in: 0, tok_out: 0, outcome: "answered", question: &question, answer: &answer });
                     super::set_live(None);
@@ -1212,8 +1321,37 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
             }
         }
     }
+    // knowledge packages: passages that fit the question, and a recipe
+    // (a method with worked examples) for its kind of question
+    let mut pkg_facts: Vec<String> = Vec::new();
+    let mut pkg_tools: Vec<String> = Vec::new();
+    if !think {
+        let lang = question_lang(&question).unwrap_or("en");
+        let h = super::kpacks::help(&question, lang);
+        pkg_facts = h.facts;
+        if !pkg_facts.is_empty() {
+            pkg_tools.push("library".into());
+        }
+        if let Some((pkg, r)) = h.recipe {
+            pkg_tools.push(format!("recipe:{}", r.id));
+            let mut text = aios_engine::kpack::recipe_prompt(&r, &pkg);
+            if r.method == aios_engine::kpack::Method::Program {
+                super::set_live(Some(Entry::new(Kind::Ai, &title, vec![format!("{}: writing a program to compute it...", r.title)])));
+                match program(pool, l, &question, &r, lang, &stop) {
+                    Some((code, out)) => {
+                        pkg_tools.push("program".into());
+                        text = format!("{}\n\nAI-OS ran this program for the question:\n```js\n{}\n```\nIts output: {}\nThe output is exact if the program models the question correctly: check that it does. {}", text, code.trim(), out.trim(), super::kpacks::steps_instruction(lang));
+                    }
+                    None => text = format!("{}\n{}", text, super::kpacks::steps_instruction(lang)),
+                }
+            } else if r.method == aios_engine::kpack::Method::Steps {
+                text = format!("{}\n{}", text, super::kpacks::steps_instruction(lang));
+            }
+            pkg_facts.push(text);
+        }
+    }
     // the same question answered before, and its answer cannot have changed
-    if crate::sys::config::get("ai_cache").map(|v| v != "off").unwrap_or(true) {
+    if crate::sys::config::get("ai_cache").map(|v| v != "off").unwrap_or(true) && !QUIET.load(Ordering::Relaxed) {
         if let Some((origin, when, answer)) = super::episodes::cached(&question) {
             let now = super::agent::now_text().unwrap_or_else(|| "unknown".into());
             super::agent::log_chat(format!("{}\tuser\t{}", now, question.replace('\n', " ")));
@@ -1292,6 +1430,11 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
     } else {
         format!("{}{}{}", facts, if facts.is_empty() { "" } else { "\n" }, engine_facts.join("\n"))
     };
+    let facts = if pkg_facts.is_empty() {
+        facts
+    } else {
+        format!("{}{}{}", facts, if facts.is_empty() { "" } else { "\n" }, pkg_facts.join("\n"))
+    };
     let now = super::agent::now_text().unwrap_or_else(|| "unknown".into());
     {
         // a 4B model often answers Estonian questions in English, and the
@@ -1365,7 +1508,7 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
     let mut used: Vec<String> = Vec::new();
     let mut prev: Vec<String> = Vec::new();
     let prefill = if !think && l.m.tok.hybrid_think { "<think>\n\n</think>\n\n" } else { "" };
-    let mut tools_used: Vec<String> = Vec::new();
+    let mut tools_used: Vec<String> = pkg_tools.clone();
     let turn_start = HISTORY.lock().len().saturating_sub(1);
     let (mut n, mut new_prompt, mut t_prompt) = (0usize, 0usize, 0u64);
     let t_start = ms();
@@ -1624,7 +1767,7 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
     // "search a recipe and add it to test2.txt": the model often answers
     // without the last step (seen on the machine). The request names the
     // file and asks for it, so AI-OS saves the answer itself and says so.
-    if let Some(path) = save_target(&question).filter(|_| !answer.trim().is_empty() && !tools_used.iter().any(|t| t == "write_file" || t == "make_note")) {
+    if let Some(path) = save_target(&question).filter(|_| !QUIET.load(Ordering::Relaxed) && !answer.trim().is_empty() && !tools_used.iter().any(|t| t == "write_file" || t == "make_note")) {
         let (vol, p) = crate::fs::parse_path(&path);
         let old = crate::fs::read(vol, &p).ok().map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
         let text = if old.trim().is_empty() { format!("{}\n", answer.trim()) } else { format!("{}\n\n{}\n", old.trim_end(), answer.trim()) };

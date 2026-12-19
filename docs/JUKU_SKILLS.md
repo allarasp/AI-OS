@@ -196,6 +196,19 @@ the EliteDesk:
 - **Ask the user** before retiring or choosing a package: the user decides
   what Juku learns.
 
+### Knowledge packages (docs/KNOWLEDGE_PACKAGES.md)
+- **Teach**: what a knowledge package is (knowledge, recipes, engines; no
+  training), how to import one (/aios/know, `learn import`, the Learning
+  Center's Import button), the package exam (without vs with, rejected
+  when it does not help), `learn packages|show|on|off|exam|remove`, and
+  that answers name the recipe and program used. In the manual.
+- **Tools**: the package engines run with the Juhans' engines (same
+  sandbox and bounds); a `program` recipe's code runs in `run_js` (empty
+  QuickJS context, 1 s, 16 MB, no natives): **allowed**, it can touch
+  nothing.
+- **Ask the user** before importing, turning off or removing a package;
+  **never** as a tool call: the user decides what Juku knows.
+
 ### Learning Center, episodes and the exam
 - **Teach**: what the Learning Center shows, `llm episodes`, how learning
   is gated, Juku's exam (`llm exam`: every learned version is tested on

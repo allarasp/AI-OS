@@ -761,3 +761,61 @@ fn juhan_bench_routing() {
     // engines independent of it, but it still picks the model's role prompt
     assert!(total.0 >= 88, "routing got worse: {}/{}", total.0, total.1);
 }
+
+#[test]
+fn kpack_grading() {
+    use aios_engine::kpack::{grade, norm, parse_case};
+    let c = |s: &str| parse_case(s).unwrap();
+    assert_eq!(norm("Price: 1 024,50 € and 9.9."), "price 1024.50 and 9.9");
+    assert_eq!(norm("It's 5/8, 2^10, 01:15!"), "it's 5/8 2^10 01:15");
+    let bat = c(r##"{"q":"bat","must":[["#5"]],"not":["#10","#0.1"]}"##);
+    assert!(grade(&bat, "The ball costs 5 cents."));
+    assert!(grade(&bat, "x + (x + 100) = 110, so x = 5.\nAnswer: 5 cents"));
+    assert!(!grade(&bat, "The ball costs 10 cents."));
+    assert!(!grade(&bat, "It is 0.10 €"));
+    assert!(!grade(&bat, "50"));
+    let money = c(r##"{"q":"m","must":[["#4.6"]]}"##);
+    assert!(grade(&money, "Vastus: 4,60 €"));
+    assert!(!grade(&money, "Sain tagasi 5,40 €.\nVastus: 5,40 €"));
+    let word = c(r##"{"q":"w","must":[["no","not necessarily"]],"not":["yes"]}"##);
+    assert!(grade(&word, "No. Answer: not necessarily"));
+    assert!(!grade(&word, "Yes, it follows."));
+    assert!(!grade(&word, "Nothing follows from that, nope")); // "no" only as a word
+    let order = c(r##"{"q":"o","must":[["yellow red black blue green"]]}"##);
+    assert!(grade(&order, "Answer: Yellow, red, black, blue, green."));
+    assert!(grade(&order, "yellow → red → black → blue → green"));
+    let frac = c(r##"{"q":"f","must":[["3/28","#0.107"]]}"##);
+    assert!(grade(&frac, "P = 3/8 · 2/7 = 6/56 = 3/28"));
+    assert!(grade(&frac, "about 10.7%, i.e. 0.107"));
+    let big = c(r##"{"q":"b","must":[["#604800"]]}"##);
+    assert!(grade(&big, "604,800 seconds"));
+    assert!(grade(&big, "604 800 sekundit"));
+    let time = c(r##"{"q":"t","must":[["1:15","01:15"]]}"##);
+    assert!(grade(&time, "It ends at 01:15 the next day."));
+    assert!(!grade(&time, "It ends at 11:15."));
+}
+
+#[test]
+fn kpack_package_checks() {
+    use aios_engine::kpack::{parse, best_recipe, recipe_text, Index};
+    let f = |p: &str, s: &str| (p.to_string(), s.as_bytes().to_vec());
+    let man = r#"{"format":"aios-knowledge/1","id":"t","title":"T","version":"1","description":"d","license":"CC0","sources":["x"]}"#;
+    let rec = r#"{"id":"ratio","title":"Ratios and proportions","when":["How much flour for 10 people if 4 need 300 g?","If 3 pens cost 2 euros, what do 27 cost?"],"keywords":["ratio","proportion","per"],"method":"program","steps":["find the rate per unit","multiply"],"examples":[{"q":"5 apples cost 2 euros; 20 apples?","work":"console.log(20 * 2 / 5)","answer":"8 euros"}]}"#;
+    let p = parse(&[f("manifest.json", man), f("recipes/r.jsonl", rec), f("library/how.md", "# Ratios\n\nA ratio compares.\n\n## Unit rate\n\nDivide first.")]).unwrap();
+    assert_eq!(p.passages.len(), 2);
+    assert_eq!(p.passages[1].title, "Ratios > Unit rate");
+    let ix = Index::build(&p.recipes.iter().map(recipe_text).collect::<Vec<_>>());
+    assert!(best_recipe(&p.recipes, &ix, "A cake for 6 people needs 450 g flour; how much for 10 people?", "en").is_some());
+    assert!(best_recipe(&p.recipes, &ix, "Who wrote Kalevipoeg?", "en").is_none());
+    // a program example without console.log, and an exam question copied from an example
+    let bad = rec.replace("console.log(20 * 2 / 5)", "20*2/5");
+    assert!(parse(&[f("manifest.json", man), f("recipes/r.jsonl", &bad)]).is_err());
+    let exam = r##"{"q":"5 apples cost 2 euros; 20 apples?","must":[["#8"]]}"##;
+    assert!(parse(&[f("manifest.json", man), f("recipes/r.jsonl", rec), f("exam.jsonl", exam)]).is_err());
+    // patterns pick a recipe by its structure words (whole words, the longest wins)
+    let syl = r#"{"id":"syl","title":"Syllogisms","when":["All A are B. Some B are C. Are some A C?","No A are B; all C are A."],"patterns":["does it follow"],"steps":["draw circles"],"examples":[{"q":"All x are y. Is z?","answer":"no"}]}"#;
+    let p = parse(&[f("manifest.json", man), f("recipes/r.jsonl", &format!("{}\n{}", rec, syl))]).unwrap();
+    let ix = Index::build(&p.recipes.iter().map(recipe_text).collect::<Vec<_>>());
+    assert_eq!(best_recipe(&p.recipes, &ix, "Some cats are black. All black things absorb heat. Does it follow, that some cats absorb heat?", "en").map(|r| r.0.id.as_str()), Some("syl"));
+    assert!(best_recipe(&p.recipes, &ix, "Does it followers count?", "en").map(|r| r.0.id != "syl").unwrap_or(true));
+}

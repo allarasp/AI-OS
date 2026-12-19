@@ -126,6 +126,10 @@ static STATS: IrqLock<Option<Stats>> = IrqLock::new(None);
 
 /// Record a finished request (any core). Returns the episode id.
 pub fn record(m: Meter, d: Done) -> String {
+    // a knowledge package's exam question is not the user's request
+    if super::local::QUIET.load(core::sync::atomic::Ordering::Relaxed) {
+        return String::new();
+    }
     let ms = crate::time::uptime_ms().saturating_sub(m.t0);
     let mj = match (m.e0, crate::sys::telemetry::energy_uj()) {
         (Some(a), Some(b)) if b >= a => Some(((b - a) / 1000.0) as u64),

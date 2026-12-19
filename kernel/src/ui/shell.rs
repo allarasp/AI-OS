@@ -36,7 +36,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("mkdir", "mkdir <path>: create a folder"),
     ("write", "write <path> <text>: create or replace a text file"),
     ("disks", "SATA disks and the AI-OS boot files on them"),
-    ("learn", "learn [import <path> | use <package> | pause | resume | save]: training packages the local AI learns in the background"),
+    ("learn", "learn [import <path> | packages | show|on|off|exam|remove <id>]: knowledge packages (knowledge, reasoning recipes, engines) Juku uses at once; training packages: learn use|pause|resume|save|retire"),
     ("open", "open <app | address | search words>: e.g. open err.ee"),
     ("ping", "ping [ip|host]: test the network path (default: the gateway)"),
     ("dev", "remote development from a PC (tools/aios): status, 'dev unpair'"),
@@ -342,7 +342,8 @@ pub fn run(line: &str) -> Outcome {
         "engines" | "engine" => {
             // the Juhans' engines: tests in the kernel's QuickJS
             let mut lines = Vec::new();
-            for (id, _) in aios_engine::jengine::ENGINES {
+            for id in crate::ai::jengines::ids() {
+                let id = id.as_str();
                 let t0 = crate::time::uptime_ms();
                 match crate::ai::jengines::test(id) {
                     Some((ok, n, fails)) => {
@@ -1042,11 +1043,49 @@ fn learn_cmd(rest: &str) -> Outcome {
             }
             let (vol, path) = crate::fs::parse_path(arg);
             let vol = if arg.contains(':') { vol } else { crate::ai::knowledge::data_vol() };
+            // a knowledge package (manifest.json, docs/KNOWLEDGE_PACKAGES.md):
+            // checked and loaded here, in use at once
+            if crate::ai::kpacks::is_knowledge(vol, &path) {
+                return match crate::ai::kpacks::import(vol, &path) {
+                    Ok(lines) => ok(lines),
+                    Err(m) => err(m),
+                };
+            }
             match local::submit(local::Req::Import { vol, path }) {
                 Ok(()) => ok(vec!["importing on the AI cores...".into()]),
                 Err(m) => err(m),
             }
         }
+        // knowledge packages
+        "packages" | "know" | "knowledge" => {
+            crate::ai::kpacks::ensure_loaded();
+            let reg = crate::ai::kpacks::registry();
+            let mut lines: Vec<String> = reg.iter().map(|e| format!("{}  {}  \"{}\"  {}  ·  {}", e.id, e.version, e.title, e.status, e.note)).collect();
+            if lines.is_empty() {
+                lines.push("no knowledge packages yet: copy a ZIP to /aios/know (tools/aios put x.zip /aios/know/) and 'learn import /aios/know/x.zip'".into());
+            }
+            for w in crate::ai::kpacks::waiting() {
+                lines.push(format!("waiting: {} ('learn import {}')", w, w));
+            }
+            lines.push("learn show|on|off|exam|remove <id>".into());
+            Outcome::Entries(vec![e(Kind::Ai, "knowledge packages", lines)])
+        }
+        "show" => Outcome::Entries(vec![e(Kind::Ai, "knowledge package", crate::ai::kpacks::describe(arg))]),
+        "on" | "off" | "exam" => {
+            let status = match sub { "on" => "on", "off" => "off", _ => "testing" };
+            match crate::ai::kpacks::set_status(arg, status) {
+                Ok(()) => ok(vec![match sub {
+                    "on" => format!("'{}' is in use", arg),
+                    "off" => format!("'{}' is not used ('learn on {}' brings it back)", arg, arg),
+                    _ => format!("'{}' takes its exam again when the AI is idle (in use meanwhile)", arg),
+                }]),
+                Err(m) => err(m),
+            }
+        }
+        "remove" | "delete" => match crate::ai::kpacks::remove(arg) {
+            Ok(()) => ok(vec![format!("knowledge package '{}' removed", arg)]),
+            Err(m) => err(m),
+        },
         "use" | "start" => match local::submit(local::Req::UsePackage { id: arg.to_string() }) {
             Ok(()) => ok(vec![format!("switching to package '{}'...", arg)]),
             Err(m) => err(m),

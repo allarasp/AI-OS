@@ -33,7 +33,77 @@ impl Learning {
         w
     }
 
+    /// Knowledge packages: what Juku has learned without training, each
+    /// with its exam (without -> with the package) and its switches.
+    fn knowledge(&mut self, cv: &mut Canvas, x: i32, w: i32, y: &mut i32) {
+        use crate::ai::kpacks;
+        let now = crate::time::uptime_ms();
+        if now >= self.listed_ms {
+            self.listed_ms = now + 3000;
+            self.new_files = kpacks::waiting();
+        }
+        let reg = kpacks::registry();
+        cv.text(x + 4, *y, &format!("KNOWLEDGE PACKAGES  ·  {} in use", reg.iter().filter(|e| e.active()).count()), DIM, Size::S16, true);
+        *y += 22;
+        let rows = reg.len().max(1) as i32;
+        let h = 16 + rows * 70 + self.new_files.len() as i32 * 32 + 22;
+        let top = *y;
+        cv.round_rect(x, top, w, h, 10, PANEL);
+        let mut yy = top + 8;
+        if reg.is_empty() {
+            cv.text(x + 12, yy, &fit("none yet: copy a package ZIP into /aios/know (tools/aios put x.zip /aios/know/) and import it here", w - 24), DIM, Size::S16, false);
+            yy += 22;
+            cv.text(x + 12, yy, &fit("a package adds knowledge, reasoning recipes and engines at once, without training (docs/KNOWLEDGE_PACKAGES.md)", w - 24), DIM, Size::S16, false);
+            yy += 48;
+        }
+        for e in reg.iter() {
+            let col = match e.status.as_str() {
+                "on" => GOOD,
+                "testing" => AI,
+                "rejected" => WARN,
+                _ => DIM,
+            };
+            cv.text(x + 12, yy, &fit(&format!("{}  {}  ·  {}", e.title, e.version, e.status), w - 330), col, Size::S16, true);
+            // switches, right-aligned
+            let mut bx = x + w - 12;
+            let mut buttons: Vec<(&str, String)> = Vec::new();
+            buttons.push(("Exam again", format!("learn exam {}", e.id)));
+            buttons.push(if e.active() { ("Turn off", format!("learn off {}", e.id)) } else { ("Turn on", format!("learn on {}", e.id)) });
+            for (label, cmd) in buttons.iter() {
+                bx -= label.len() as i32 * Size::S16.width() + 24;
+                self.button(cv, bx, yy - 4, label, cmd);
+                bx -= 8;
+            }
+            yy += 24;
+            cv.text(x + 12, yy, &fit(&e.note, w - 24), DIM, Size::S16, false);
+            yy += 20;
+            // the exam: without (grey) and with (green) the package
+            let bw = (w - 24 - 180) / 2;
+            let bar = |cv: &mut Canvas, bx: i32, s: Option<(u32, u32)>, c: crate::gfx::Color, label: &str| {
+                cv.round_rect(bx, yy + 4, bw, 8, 4, BORDER);
+                if let Some((ok, n)) = s.filter(|s| s.1 > 0) {
+                    cv.round_rect(bx, yy + 4, (bw as u32 * ok / n) as i32, 8, 4, c);
+                    cv.text(bx + bw + 8, yy, &format!("{} {}/{}", label, ok, n), c, Size::S16, false);
+                } else {
+                    cv.text(bx + bw + 8, yy, &format!("{} -", label), DIM, Size::S16, false);
+                }
+            };
+            bar(cv, x + 12, e.without, DIM, "without");
+            bar(cv, x + 12 + bw + 90, e.with, GOOD, "with");
+            yy += 26;
+        }
+        let files = self.new_files.clone();
+        for f in files.iter() {
+            let bw = self.button(cv, x + 12, yy, "Import", &format!("learn import {}", f));
+            cv.text(x + 24 + bw, yy + 4, &fit(f, w - bw - 40), TEXT, Size::S16, false);
+            yy += 32;
+        }
+        cv.text(x + 12, yy, &fit("training packages (model training) are in the console: learn use | pause | resume | retire", w - 24), DIM, Size::S16, false);
+        *y = top + h + 12;
+    }
+
     /// The training package being learned.
+    #[allow(dead_code)]
     fn package(&mut self, cv: &mut Canvas, x: i32, w: i32, y: &mut i32) {
         use crate::ai::school;
         let now = crate::time::uptime_ms();
@@ -215,8 +285,8 @@ impl Surface for Learning {
         }
         y += 82;
 
-        // ---- training package
-        self.package(cv, x, w, &mut y);
+        // ---- knowledge packages (training packages: console only)
+        self.knowledge(cv, x, w, &mut y);
 
         // ---- learning run
         section(cv, &mut y, "LEARNING FACTS");

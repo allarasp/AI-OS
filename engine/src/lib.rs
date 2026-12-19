@@ -32,3 +32,4 @@ pub mod spec;
 pub mod skill;
 pub mod practice;
 pub mod jengine;
+pub mod kpack;

@@ -17,6 +17,7 @@ pub mod skills;
 pub mod compute;
 pub mod practice;
 pub mod jengines;
+pub mod kpacks;
 pub mod knowledge;
 pub mod local;
 pub mod packages;
@@ -35,6 +36,9 @@ static LIVE: crate::sys::sync::IrqLock<(u64, Option<crate::ui::Entry>)> = crate:
 
 /// The card currently being streamed (None when idle).
 pub fn set_live(e: Option<crate::ui::Entry>) {
+    if local::QUIET.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let mut g = LIVE.lock();
     g.0 += 1;
     g.1 = e;

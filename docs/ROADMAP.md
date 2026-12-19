@@ -84,7 +84,12 @@ EliteDesk where the hardware matters.
    tables, bounded live probes, a check of the model's answer). Done
    2026-12-13 for seven Juhans; the V2.0 training package retired. See
    [JUHAN_ENGINES.md](JUHAN_ENGINES.md).
-4. A teacher model and model migration (phase G, decisions 8 and 9).
+4. Knowledge packages (phase G without retraining): ZIPs of knowledge,
+   reasoning recipes and engines that Juku uses at once; each takes an
+   exam with and without it and stays only if it helps. Done 2026-12-19,
+   first package "reasoning". Other AIs can write packages from the prompt
+   in [KNOWLEDGE_PACKAGES.md](KNOWLEDGE_PACKAGES.md).
+5. A teacher model and model migration (phase G, decisions 8 and 9).
 
 **Later:** NVMe driver; file snapshots; a native coding agent on Juku;
 the browser's missing parts (workers, WebSocket, canvas, GitHub's folder

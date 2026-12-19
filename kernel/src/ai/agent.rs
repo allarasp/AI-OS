@@ -49,6 +49,7 @@ pub fn activity(name: &str) -> &'static str {
         "practice_test" => "testing practice code",
         "juhan_pre" => "checking with the specialist's tools",
         "juhan_check" => "checking the answer",
+        "run_js" => "running its program",
         _ => "using a tool",
     }
 }
@@ -97,6 +98,9 @@ fn post(e: Entry) {
 
 /// Append to the local chat log (persisted by the UI core).
 pub fn log_chat(line: String) {
+    if super::local::QUIET.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     LOG.lock().push(line);
 }
 
@@ -170,6 +174,12 @@ pub fn poll() {
         }
         "juhan_check" => {
             let r = super::jengines::check(&s("juhan"), &s("q"), &s("answer"), &s("lang")).unwrap_or_default();
+            reply(c.id, r)
+        }
+        // a knowledge package recipe of method "program": the model's
+        // program, in a fresh sandbox with no natives (1 s, 16 MB)
+        "run_js" => {
+            let r = super::jengines::run_js(&s("code"));
             reply(c.id, r)
         }
         // phase F: a practice solution against its task's hidden tests

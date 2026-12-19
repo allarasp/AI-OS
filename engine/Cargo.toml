@@ -24,3 +24,8 @@ opt-level = 3
 lto = true
 codegen-units = 1
 debug = false
+
+[[bin]]
+name = "kpack"
+path = "src/bin/kpack.rs"
+required-features = ["std"]

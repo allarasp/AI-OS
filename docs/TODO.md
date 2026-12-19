@@ -140,6 +140,21 @@ How it is kept (see CLAUDE.md):
 - The model sometimes asks a needless follow-up ("Kas soovite, et ma
   avaksin ...?") after doing the task.
 
+## Knowledge packages (2026-12-19, docs/KNOWLEDGE_PACKAGES.md)
+
+- **Program recipes cost a second generation** (the program, then the
+  answer): measure the time per question on the machine; maybe skip the
+  answer pass when the program's output is a single number and the recipe
+  says so. (2026-12-19)
+- **Package exam answers are graded on the final text only**: also record
+  which recipe was used per question, so `learn show` can tell which
+  recipes help and which hurt. (2026-12-19)
+- **Packages from other AIs**: try the prompt in KNOWLEDGE_PACKAGES.md on
+  one topic (Estonian grammar or home electrics) and see what needs
+  fixing in the format or the prompt. (2026-12-19)
+- **Library passages compete for the prompt** with the manual and memory
+  facts: no budget across them yet. (2026-12-19)
+
 ## Speculative decoding (phase D, 2026-12-12)
 
 - A draft model that predicts Juku well: Qwen3-0.6B kept 44% of guesses

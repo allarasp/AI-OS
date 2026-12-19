@@ -7,11 +7,14 @@ import fs from "fs";
 import vm from "vm";
 import path from "path";
 const root = path.join(path.dirname(new URL(import.meta.url).pathname), "..");
-const dir = path.join(root, "engine/data/juhans/engines");
+// --pkg DIR: a knowledge package's engines (DIR/engines, tables from DIR/tables first)
+const pkgAt = process.argv.indexOf("--pkg");
+const pkg = pkgAt > 0 ? process.argv[pkgAt + 1] : null;
+const dir = pkg ? path.join(pkg, "engines") : path.join(root, "engine/data/juhans/engines");
 const prelude = fs.readFileSync(path.join(root, "engine/data/skills/_prelude.js"), "utf8");
 const mathjs = fs.readFileSync(path.join(root, "third_party/mathjs/math.js"), "utf8");
 const bench = process.argv.includes("--bench");
-const only = process.argv.slice(2).filter(a => !a.startsWith("--"));
+const only = process.argv.slice(2).filter(a => !a.startsWith("--") && a !== pkg);
 const jsprobe = fs.readFileSync(path.join(root, "engine/data/juhans/js_probe.js"), "utf8");
 // engine/src/jengine.rs TEST_HELPERS
 const testHelpers = `function run(q, lang) {
@@ -32,7 +35,10 @@ for (const f of fs.readdirSync(dir).filter(f => f.endsWith(".js")).sort()) {
   vm.runInContext(prelude, ctx);
   vm.runInContext("var eq = function (a, b) { return JSON.stringify(a) === JSON.stringify(b); };", ctx);
   if (/^\/\/ uses: mathjs/m.test(src)) vm.runInContext(mathjs, ctx);
-  for (const m of src.matchAll(/^\/\/ data: (\w+)$/gm)) ctx["TABLE_" + m[1]] = fs.readFileSync(path.join(root, "engine/data/juhans/tables", m[1] + ".txt"), "utf8");
+  for (const m of src.matchAll(/^\/\/ data: (\w+)$/gm)) {
+    const own = pkg && [".txt", ".tsv"].map(x => path.join(pkg, "tables", m[1] + x)).find(fs.existsSync);
+    ctx["TABLE_" + m[1]] = fs.readFileSync(own || path.join(root, "engine/data/juhans/tables", m[1] + ".txt"), "utf8");
+  }
   vm.runInContext(src, ctx, { filename: f });
   vm.runInContext(jsprobe + "\n" + testHelpers, ctx);
   const load = performance.now() - t0;

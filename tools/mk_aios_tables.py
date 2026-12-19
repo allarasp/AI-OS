@@ -10,6 +10,8 @@ OUT = os.path.join(ROOT, "engine/data/juhans/tables/aios_commands.txt")
 # what each setting does ("set KEY=VALUE"); defaults in brackets
 DESC = {
     "ai_cache": "answer a repeated question from memory when its answer cannot have changed (on/off) [on]",
+    "ai_knowledge": "use the knowledge packages (library, recipes, engines) when answering (on/off) [on]",
+    "ai_knowledge_exam": "examine newly imported knowledge packages when the AI is idle (on/off) [on]",
     "ai_cores": "how many CPU cores the local AI may claim [all it can]",
     "ai_engines": "the Juhans' engines: exact answers and checks without the language model (on/off) [on]",
     "ai_exam": "the automatic exam of new learned versions (on/off) [on]",
