@@ -205,7 +205,11 @@ the EliteDesk:
 - **Tools**: the package engines run with the Juhans' engines (same
   sandbox and bounds); a `program` recipe's code runs in `run_js` (empty
   QuickJS context, 1 s, 16 MB, no natives): **allowed**, it can touch
-  nothing.
+  nothing. After a program ran, the answer gets no further tool round
+  (an extra calculate/run_skill round garbled answers).
+- **Measured** (2026-12-19, reasoning 1.0.0, exam on the machine): 63 ->
+  79 of 94 with the package, held-out final split 35 -> 48 of 56; dates
+  4 -> 8, letters 2 -> 6, traps 2 -> 5, plans 2 -> 4, critical 3 -> 5.
 - **Ask the user** before importing, turning off or removing a package;
   **never** as a tool call: the user decides what Juku knows.
 

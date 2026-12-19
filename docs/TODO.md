@@ -143,12 +143,16 @@ How it is kept (see CLAUDE.md):
 ## Knowledge packages (2026-12-19, docs/KNOWLEDGE_PACKAGES.md)
 
 - **Program recipes cost a second generation** (the program, then the
-  answer): measure the time per question on the machine; maybe skip the
-  answer pass when the program's output is a single number and the recipe
-  says so. (2026-12-19)
-- **Package exam answers are graded on the final text only**: also record
-  which recipe was used per question, so `learn show` can tell which
-  recipes help and which hurt. (2026-12-19)
+  answer): measured median 57 s per exam question with the reasoning
+  package vs 28 s without. Maybe skip the answer pass when the program's
+  output is a single number and the recipe says so. (2026-12-19)
+- **Per-recipe stats in `learn show`**: the exam TSV already records the
+  tools (recipe id) per question; show which recipes win and which lose.
+  (2026-12-19)
+- **Re-measure the reasoning package** after the "no tool round after a
+  program" fix: the first exam was 63 -> 79 of 94 (final 35 -> 48 of 56),
+  and all 7 lost questions were a program followed by a garbled tool
+  round. (2026-12-19)
 - **Packages from other AIs**: try the prompt in KNOWLEDGE_PACKAGES.md on
   one topic (Estonian grammar or home electrics) and see what needs
   fixing in the format or the prompt. (2026-12-19)

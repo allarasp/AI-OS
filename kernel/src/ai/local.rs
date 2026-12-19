@@ -1333,6 +1333,9 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
     // (a method with worked examples) for its kind of question
     let mut pkg_facts: Vec<String> = Vec::new();
     let mut pkg_tools: Vec<String> = Vec::new();
+    // a package program already computed the answer exactly: a further tool
+    // round on top of it garbled answers on the exam (7 of 7 losses)
+    let mut program_ran = false;
     if !think {
         let lang = question_lang(&question).unwrap_or("en");
         let h = super::kpacks::help(&question, lang);
@@ -1348,6 +1351,7 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
                 match program(pool, l, &question, &r, lang, &stop) {
                     Some((code, out)) => {
                         pkg_tools.push("program".into());
+                        program_ran = true;
                         text = format!("{}\n\nAI-OS ran this program for the question:\n```js\n{}\n```\nIts output: {}\nThe output is exact if the program models the question correctly: check that it does. {}", text, code.trim(), out.trim(), super::kpacks::steps_instruction(lang));
                     }
                     None => text = format!("{}\n{}", text, super::kpacks::steps_instruction(lang)),
@@ -1522,7 +1526,7 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
     let t_start = ms();
     let mut stopped = "";
     let mut answer = String::new();
-    let mut no_tools = false;
+    let mut no_tools = program_ran;
     let mut checked = false;
     for round in 0..4 {
         let allow = chat::tools_allowed(round, &prev) && !no_tools;
