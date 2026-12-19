@@ -94,13 +94,16 @@ fn net_json() -> String {
     let st = crate::net::status();
     let (ip, prefix, gw, dns, link) = crate::net::summary();
     format!(
-        "{{\"up\":{},\"link\":{},\"ip\":{},\"prefix\":{},\"gateway\":{},\"dns\":{}}}",
+        "{{\"up\":{},\"link\":{},\"ip\":{},\"prefix\":{},\"gateway\":{},\"dns\":{},\"wifi\":{},\"cable\":{}}}",
         up && ip.is_some(),
         esc(if up { &link } else { &st }),
         esc(&ip.unwrap_or_default()),
         prefix,
         esc(&gw.unwrap_or_default()),
-        esc(&dns.unwrap_or_default())
+        esc(&dns.unwrap_or_default()),
+        // the Wi-Fi card can be associated while the traffic goes over the cable
+        crate::drivers::iwl::link_mac().is_some(),
+        crate::net::ethernet_link()
     )
 }
 

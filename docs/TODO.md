@@ -129,6 +129,17 @@ How it is kept (see CLAUDE.md):
 - Engines as tools the model can call (`ask_engine`) for parts of a larger
   question, not only whole questions.
 
+## From the user's tests (2026-12-19)
+
+- Juku answers Estonian requests in English after reading an English or
+  mixed page (the pancake recipe); the answer language should follow the
+  question, also after tools.
+- A recipe saved from a page listed kitchen tools as ingredients: the
+  model's reading of pages is weak; a page-to-recipe/structured extract
+  (like the engines) would be more reliable than the model's summary.
+- The model sometimes asks a needless follow-up ("Kas soovite, et ma
+  avaksin ...?") after doing the task.
+
 ## Speculative decoding (phase D, 2026-12-12)
 
 - A draft model that predicts Juku well: Qwen3-0.6B kept 44% of guesses

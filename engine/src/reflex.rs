@@ -4,6 +4,7 @@
 //! else returns None and goes to the model. A false "no" costs some seconds,
 //! a false "yes" does the wrong thing, so the patterns are strict.
 
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -19,6 +20,11 @@ pub enum Act {
     Ram,
     Temp,
     Ip,
+    /// open a web address in the browser ("ava err.ee")
+    OpenUrl(String),
+    /// a short verdict on the last answer ("very good, this is correct!"):
+    /// rate it like 'llm good' / 'llm bad'
+    Rate(bool),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -30,9 +36,11 @@ pub struct Reflex {
 /// Does the text look Estonian? Common Estonian words, or the letters
 /// õäöü in a word that is not a name ("Pärnu" in English text is not).
 pub fn is_estonian(q: &str) -> bool {
-    const WORDS: [&str; 52] = [
+    const WORDS: &[&str] = &[
         "mis", "kui", "ava", "tee", "ilm", "ilma", "kell", "palju", "täna", "homme", "kus", "kes", "miks", "palun", "arvuta", "märge", "märkus", "ja", "ei", "mul", "minu", "sina", "mina", "kas", "kuidas", "milline", "praegu", "aitäh", "tere", "hea", "seda", "teha",
         "mu", "ma", "muide", "nimi", "olen", "oled", "aga", "siis", "veel", "sul", "tal", "meil", "teil", "pole", "oma", "kirjuta", "selgita", "lühidalt", "mitu", "sajab",
+        // commands and everyday words without õ/ä/ö/ü ("Lisa sinna faili ...")
+        "lisa", "sinna", "siia", "seal", "siin", "faili", "failist", "kausta", "otsi", "leia", "salvesta", "vaata", "kustuta", "sulge", "loe", "ütle", "jah", "nad", "sinu", "tema", "oli", "olid", "ole", "olla", "kogu", "ning", "ehk", "nii", "ka", "et", "mida", "mille", "millal", "sest", "kuna", "selle", "sellest", "internetist", "retsept", "tubli", "suurepärane",
     ];
     let words: Vec<&str> = q.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
     words.iter().any(|w| {
@@ -71,6 +79,49 @@ const APPS: [(&str, &[&str]); 9] = [
     ("sheets", &["sheets", "spreadsheet", "tabel", "tabelid", "tabelarvutus"]),
     ("learning", &["learning center", "learning", "õppekeskus"]),
 ];
+
+/// "err.ee", "www.example.com/x", "https://..." as an https address; not
+/// file names ("test1.txt") or words.
+fn web_address(u: &str) -> Option<String> {
+    if u.contains(char::is_whitespace) || u.is_empty() {
+        return None;
+    }
+    if u.starts_with("http://") || u.starts_with("https://") {
+        return Some(u.to_string());
+    }
+    let host = u.split('/').next().unwrap_or("");
+    let tld = host.rsplit('.').next().unwrap_or("");
+    let ok = host.contains('.')
+        && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        && (2..=6).contains(&tld.len())
+        && tld.chars().all(|c| c.is_ascii_alphabetic())
+        && !["txt", "md", "json", "csv", "rs", "js", "html", "htm", "png", "jpg", "gif", "bmp", "wav", "zip", "gguf", "py", "sh", "efi", "pdf", "toml", "log"].contains(&tld);
+    if ok { Some(format!("https://{}", u)) } else { None }
+}
+
+/// A short message that only praises or faults the last answer: Some(true)
+/// for praise, Some(false) for "wrong"; None for anything else (questions,
+/// longer messages, greetings).
+fn verdict(s: &str) -> Option<bool> {
+    let t: String = s.chars().map(|c| if c.is_alphanumeric() || c == '\'' || c == ' ' { c } else { ' ' }).collect();
+    let t = format!(" {} ", t.split_whitespace().collect::<Vec<_>>().join(" "));
+    if s.contains('?') || t.split_whitespace().count() > 9 {
+        return None;
+    }
+    const BAD: &[&str] = &[" wrong ", " incorrect ", " not correct ", " not right ", " bad answer ", " that's not it ", " vale ", " pole õige ", " ei ole õige ", " halb vastus ", " valesti "];
+    const GOOD: &[&str] = &[" good job ", " well done ", " very good ", " correct ", " that's right ", " this is right ", " right answer ", " great answer ", " excellent ", " perfect ", " smarter ", " good answer ", " tubli ", " väga hea ", " õige ", " hästi tehtud ", " suurepärane ", " hea vastus ", " täpselt nii ", " super "];
+    if BAD.iter().any(|w| t.contains(w)) {
+        return Some(false);
+    }
+    // "correct the spelling ..." is a request, not a verdict
+    if t.starts_with(" correct ") && t.split_whitespace().count() > 2 {
+        return None;
+    }
+    if GOOD.iter().any(|w| t.contains(w)) {
+        return Some(true);
+    }
+    None
+}
 
 fn app(rest: &str) -> Option<&'static str> {
     let mut r = rest.trim();
@@ -131,6 +182,24 @@ pub fn reflex(q: &str) -> Option<Reflex> {
                 return r(Act::OpenApp(a));
             }
         }
+    }
+
+    // open a web address: "ava err.ee", "open https://example.com/x"
+    for v in ["open ", "go to ", "ava ", "mine "] {
+        if let Some(rest) = s.strip_prefix(v) {
+            let mut u = rest.trim();
+            for p in ["the website ", "the page ", "website ", "page ", "veebileht ", "lehekülg ", "leht "] {
+                u = u.strip_prefix(p).unwrap_or(u);
+            }
+            if let Some(url) = web_address(u) {
+                return r(Act::OpenUrl(url));
+            }
+        }
+    }
+
+    // a verdict on the last answer
+    if let Some(good) = verdict(&s).filter(|_| !q.contains('?')) {
+        return r(Act::Rate(good));
     }
 
     // a note: the text keeps its original spelling and case

@@ -993,6 +993,29 @@ fn reflex(l: &mut Loaded, title: &str, question: &str, rx: aios_engine::reflex::
             };
             (Some(c), pick(format!("Opened {}.", name), format!("Avasin rakenduse {}.", name)))
         }
+        Act::OpenUrl(u) => {
+            crate::ui::desk::request(crate::ui::desk::DeskReq::OpenUrl(u.clone()));
+            let host = u.trim_start_matches("https://").trim_start_matches("http://").to_string();
+            (None, pick(format!("Opened {} in the Browser.", host), format!("Avasin brauseris {}.", host)))
+        }
+        Act::Rate(good) => {
+            // a verdict on the previous answer, like 'llm good' / 'llm bad'
+            if LAST_QA.lock().is_none() {
+                return false;
+            }
+            super::episodes::rate_last(*good);
+            if *good {
+                (None, pick("Thank you! I noted that answer as good: good answers become training examples.".into(), "Aitäh! Märkisin selle vastuse heaks: head vastused lähevad õppimisse.".into()))
+            } else {
+                if let Some((q, a)) = LAST_QA.lock().clone() {
+                    super::agent::log_chat(format!("rated bad\t{}\t{}", q.replace('\n', " "), a.replace('\n', " ")));
+                }
+                for id in core::mem::take(&mut *LAST_LOOKUP.lock()) {
+                    let _ = super::knowledge::forget(id);
+                }
+                (None, pick("Noted as a bad answer: it is kept out of training. Tell me the right answer and I will learn that instead.".into(), "Märkisin selle vastuse halvaks: seda õppimiseks ei kasutata. Ütle mulle õige vastus, siis õpin seda.".into()))
+            }
+        }
         Act::Calc(e) => {
             let c = call("calculate", format!("{{\"expression\": {}}}", crate::sys::model::esc(e)));
             if c.2.starts_with("error") {
@@ -1060,6 +1083,21 @@ fn reflex(l: &mut Loaded, title: &str, question: &str, rx: aios_engine::reflex::
     super::set_live(None);
     post(Entry::new(Kind::Ai, title, lines_of(&reply, Some(format!("instant (no model)  ·  {} ms", ms() - t0)))));
     true
+}
+
+/// The file a request asks the answer to be saved in: "... ja lisa see
+/// faili test2.txt", "save it to notes/x.md". Only a named .txt/.md file
+/// with a save verb; a bare name goes to /aios/notes.
+fn save_target(q: &str) -> Option<String> {
+    let l = q.to_lowercase();
+    let verb = ["lisa", "salvesta", "kirjuta", "pane", "add", "save", "write", "append", "put"].iter().any(|v| l.split(|c: char| !c.is_alphanumeric()).any(|w| w == *v));
+    if !verb {
+        return None;
+    }
+    let name = q.split(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '„' || c == '”' || c == '(' || c == ')' || c == ',')
+        .map(|w| w.trim_end_matches(['.', '!', '?', ':', ';']))
+        .find(|w| (w.ends_with(".txt") || w.ends_with(".md")) && w.len() > 4 && !w.contains(".."))?;
+    Some(if name.contains('/') || name.contains(':') { name.to_string() } else { format!("/aios/notes/{}", name) })
 }
 
 /// Facts saved from the last answer's lookup ('llm bad' removes them).
@@ -1499,9 +1537,14 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
                 }
             }
         }
-        // after a search, the only follow-up is reading one of the results
+        // after a search, the only follow-up is reading one of the results,
+        // or saving what was found when the user asked for that ("search
+        // a recipe and add it to test1.txt"; on the machine the save was
+        // refused and the answer claimed it was done)
         if round > 0 {
-            calls.retain(|c| c.name == "read_web_page");
+            let lq = question.to_lowercase();
+            let save = ["file", "save", "write", "note", "fail", "salvesta", "kirjuta", "lisa", "märge", "märkme", ".txt", ".md"].iter().any(|w| lq.contains(w));
+            calls.retain(|c| c.name == "read_web_page" || (save && (c.name == "write_file" || c.name == "make_note")));
         }
         let shown = visible(match text.find("</think>") {
             Some(i) => &text[i + 8..],
@@ -1578,10 +1621,37 @@ fn chat(pool: &CorePool, l: &mut Loaded, _msgs: &[Msg], think: bool, max_tokens:
             }
         }
     }
+    // "search a recipe and add it to test2.txt": the model often answers
+    // without the last step (seen on the machine). The request names the
+    // file and asks for it, so AI-OS saves the answer itself and says so.
+    if let Some(path) = save_target(&question).filter(|_| !answer.trim().is_empty() && !tools_used.iter().any(|t| t == "write_file" || t == "make_note")) {
+        let (vol, p) = crate::fs::parse_path(&path);
+        let old = crate::fs::read(vol, &p).ok().map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        let text = if old.trim().is_empty() { format!("{}\n", answer.trim()) } else { format!("{}\n\n{}\n", old.trim_end(), answer.trim()) };
+        match crate::fs::write_versioned(vol, &p, text.as_bytes(), false) {
+            Ok(_) => {
+                crate::ui::desk::request(crate::ui::desk::DeskReq::FilesChanged);
+                crate::info!("llm: saved the answer to {} (the request asked for it)", p);
+                tools_used.push("write_file".into());
+                answer.push_str(&if question_lang(&question) == Some("et") { format!("\n\n(AI-OS salvestas selle vastuse faili {}.)", p) } else { format!("\n\n(AI-OS saved this answer to {}.)", p) });
+            }
+            Err(e) => crate::info!("llm: could not save the answer to {}: {}", p, e),
+        }
+    }
     // a small model sometimes says it did something it did not do
     let claims = ["has been saved", "have saved", "i saved", "is saved", "has been created", "is open", "has been opened", "i opened", "salvestatud", "avatud"];
     if tools_used.is_empty() && claims.iter().any(|c| answer.to_lowercase().contains(c)) {
         answer.push_str("\n\n(Note from AI-OS: no tool was used, so nothing was actually saved or opened.)");
+    } else {
+        // a search was made, but no file written: "I will now update
+        // test1.txt" / "on lisatud" is not true either
+        let saves = ["has been saved", "have saved", "i saved", "is saved", "has been added", "i added", "i have added", "updated", "will now update", "will now add", "salvestatud", "lisatud", "lisasin", "uuendatud"];
+        let wrote = tools_used.iter().any(|t| t == "write_file" || t == "make_note");
+        let lq = question.to_lowercase();
+        let asked = ["file", "save", "write", "note", "fail", "salvesta", "kirjuta", "lisa", "märge", "märkme", ".txt", ".md"].iter().any(|w| lq.contains(w));
+        if asked && !wrote && saves.iter().any(|c| answer.to_lowercase().contains(c)) {
+            answer.push_str(if question_lang(&question) == Some("et") { "\n\n(AI-OS-i märkus: faili ei kirjutatud, seega midagi ei salvestatud.)" } else { "\n\n(Note from AI-OS: no file was written, so nothing was saved.)" });
+        }
     }
     let total = (ms() - t_start).max(1);
     let t_gen = total.saturating_sub(t_prompt).max(1);

@@ -617,7 +617,11 @@ fn run_loop(mut app: ui::App) -> ! {
         ai::cores::set_ui_help(help);
         if help {
             if !ai::cores::ui_step() {
+                // asleep (mwait) until AI work or an interrupt: idle time
+                // for the load figure, like idle() below
+                let t0 = arch::rdtsc();
                 ai::cores::ui_wait();
+                sys::telemetry::IDLE_CYCLES.fetch_add(arch::rdtsc() - t0, Ordering::Relaxed);
             }
             continue;
         }

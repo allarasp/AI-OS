@@ -19,10 +19,10 @@ The mouse pointer speed is set in Settings > Mouse; right-click windows, files a
 The time is set from the internet automatically (NTP); the time zone is chosen in Settings > Date & time or with 'set timezone=...' (kell, ajavöönd).
 Restart and shut down are in Settings > System, or 'reboot' and 'shutdown' in the console (taaskäivita, lülita välja).
 Files opens folders on the disk; Notes edits text files; Sheets is a spreadsheet; Paint draws pictures; Calculator calculates; Monitor shows CPU load, temperature and power (failid, märkmed, tabelid, joonistamine).
-The Browser opens web pages: 'open err.ee' or 'open <search words>' in the console (veebilehitseja, brauser).
+The Browser opens web pages: 'open err.ee' or 'open <search words>' in the console, or ask Juku 'ava err.ee' (veebilehitseja, brauser).
 The Learning Center shows what Juku learns: training packages, progress, learned versions and Juku's exam (õppekeskus, õppimine).
 To teach Juku a fact, type 'remember <fact>'; 'facts' lists what it knows and 'forget <number>' removes one; facts are used at once and trained into the model when the machine is idle (õpeta, mäleta, unusta).
-Rate Juku's last answer with 'llm good' or 'llm bad': good answers become training examples, bad ones are never reused (hinda vastust).
+Rate Juku's last answer with 'llm good' or 'llm bad', or just tell it ('very good, this is correct!', 'see on vale'): good answers become training examples, bad ones are never reused (hinda vastust, tubli, vale).
 Juku's exam tests every learned version on 48 tool-use tasks and keeps the best one active; 'llm exam' shows the scores and 'llm use vN' picks a version by hand (eksam, versioonid, tulemused).
 'llm rollback' undoes the last learned version and goes back to the one before it; 'llm versions' lists every version (võta tagasi, eelmine versioon).
 Training packages are imported with 'learn import <path>' and learned in the background; 'learn pause' and 'learn resume' control it (treeningpakett).
@@ -40,3 +40,5 @@ The 'math' command and Juku's calculate tool use math.js: units (math 5 inch to 
 Juku practises when the machine is idle: JavaScript tasks with hidden tests; it keeps only solutions that pass every test, learns from them, and a new version is kept only if it solves more of the held-out tasks it never trains on. 'practice' shows the progress and scores, 'practice now' starts at once, 'set ai_practice=off' stops it (harjutamine, harjutab).
 Each Juhan (specialist) has an engine: code and tables that answer exactly what can be computed, looked up or measured (maths, subnets and ports, live network checks, circuits and parts, Estonian word forms, running JavaScript, Rust types and errors, AI-OS commands and settings) without the language model, and check Juku's answers; 'engines' runs their tests, 'set ai_engines=off' turns them off (spetsialistide tööriistad, mootorid).
 'learn retire [reason]' stops learning the active training package for good, keeping its progress and versions; 'learn use <id>' brings it back; 'learn' shows the packages, retired ones marked (paketi õppimise lõpetamine).
+Ask Juku to save what it finds in a file ('find a pancake recipe and add it to recipes.txt'): the answer is added to that file in /aios/notes, and Juku says so (salvesta faili).
+Ask Juku how much disk space is free, or whether the computer uses Wi-Fi or the cable: it measures and answers without the language model (kettaruum, kaabel).

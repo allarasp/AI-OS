@@ -67,6 +67,12 @@ impl Fat {
         Ok(Fat { part, spc, fat_start: reserved, fat_secs, nfats, data_start, root: le32(&b, 44), fat, dirty: vec![false; fat_secs as usize], next_free: 2, fsinfo: le16(&b, 48) as u64, fsinfo_stale: false })
     }
 
+    /// Free space in MB, counted from the FAT held in memory.
+    pub fn free_mb(&self) -> u64 {
+        let free = self.fat.iter().skip(2).filter(|&&c| c == 0).count() as u64;
+        free * self.cbytes() as u64 >> 20
+    }
+
     pub fn label(&self, d: &mut Disk) -> Option<String> {
         let data = self.read_chain(d, self.root).ok()?;
         for e in data.chunks(32) {

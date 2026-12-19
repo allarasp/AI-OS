@@ -723,8 +723,8 @@ pub fn system_info() -> String {
     if let Some(w) = tl.pkg_watts_x10 {
         v.push(format!("CPU power: {}.{} W", w / 10, w % 10));
     }
-    for (vol, label, mb) in crate::fs::volumes().iter().take(4) {
-        v.push(format!("disk volume {}: {} ({} MB)", vol, label, mb));
+    for (vol, label, mb, free) in crate::fs::usage().iter().take(4) {
+        v.push(format!("disk volume {}: {} ({} MB, {} MB free)", vol, label, mb, free));
     }
     v.push(format!("network: {}", crate::net::status()));
     let st = super::local::status();

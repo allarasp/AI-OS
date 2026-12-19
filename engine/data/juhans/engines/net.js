@@ -36,6 +36,9 @@
 // test: answer("Is 172.20.1.1 a private IP address?", "en", {}).startsWith("Yes")
 // test: answer("Is 8.8.8.8 a private IP address?", "en", {}).startsWith("No")
 // test: needs("Is 192.168.50.1 a private address?", "en").length === 0
+// test: answer("is this computer connected with wifi or cable?", "en", {probes: {net: {up: true, link: "Ethernet 100 Mbit/s", ip: "10.0.0.23", prefix: 24, gateway: "10.0.0.1", dns: "10.0.0.1", wifi: true, cable: true}}}).startsWith("Over the cable: Ethernet 100 Mbit/s carries the traffic (10.0.0.23); Wi-Fi is connected as well")
+// test: eq(needs("Kas arvuti on ühendatud Wi-Fi või kaabliga?", "et"), ["net"])
+// test: answer("Kas arvuti on ühendatud Wi-Fi või kaabliga?", "et", {probes: {net: {up: true, link: "Wi-Fi", ip: "10.0.0.23", prefix: 24, gateway: "10.0.0.1", dns: "10.0.0.1", wifi: true, cable: false}}}).startsWith("Wi-Fi kaudu")
 // test: answer("Which protocol does ping use?", "en", {}).includes("ICMP")
 // test: answer("What is the maximum data rate of 802.11n with one spatial stream at 40 MHz and short guard interval?", "en", {}).includes("150")
 // test: answer("What does DHCP do?", "en", {}) === null
@@ -113,6 +116,7 @@ function needs(q, lang) {
   // an address literal needs no lookup, and "is X private?" is a range question
   if (h && /\bip\b|address|aadress|resolve|lahenda/.test(l) && !/subnet|\/\d|private|public|privaat|avalik|internal|sisevõrgu/.test(l) && !/^\d+(\.\d+){3}$/.test(h)) return ["net", "dns:" + h];
   if (mine && /\bip\b|address|aadress|gateway|lüüs|dns|network|võrk|connected|ühendatud/.test(l)) return ["net"];
+  if (/wi-?fi|wlan|wireless|traadita/.test(l) && /cable|kaab|ethernet|juhtme/.test(l) && /computer|machine|arvuti|connected|ühendatud|using|kasuta/.test(l)) return ["net"];
   return [];
 }
 
@@ -157,6 +161,14 @@ function answer(q, lang, ctx) {
       return d.ok ? say(lang, hh + " resolves to " + d.ip + " (DNS answered in " + d.ms + " ms).", hh + " aadress on " + d.ip + " (DNS vastas " + d.ms + " ms-ga).")
                   : say(lang, hh + " does not resolve: " + d.error + ".", hh + " nime ei õnnestunud lahendada: " + d.error + ".");
     }
+  }
+  if (n && n.up && /wi-?fi|wlan|wireless|traadita|cable|kaab|ethernet|juhtme/.test(l) && /connect|ühend|using|kasuta|via|or\b|või\b/.test(l)) {
+    const wifiMain = /wi-?fi/i.test(n.link);
+    const en = wifiMain ? "Over Wi-Fi: the traffic goes through the wireless card (" + n.ip + ")" + (n.cable ? "; the cable has a link too." : "; no cable is connected.")
+                        : "Over the cable: " + n.link + " carries the traffic (" + n.ip + ")" + (n.wifi ? "; Wi-Fi is connected as well, as a standby." : "; Wi-Fi is not connected.");
+    const ee = wifiMain ? "Wi-Fi kaudu: liiklus käib traadita kaardi kaudu (" + n.ip + ")" + (n.cable ? "; ka kaablil on ühendus." : "; kaablit pole ühendatud.")
+                        : "Kaabli kaudu: liiklus käib " + n.link + " kaudu (" + n.ip + ")" + (n.wifi ? "; Wi-Fi on samuti ühendatud, varuks." : "; Wi-Fi pole ühendatud.");
+    return say(lang, en, ee);
   }
   if (n && n.up) {
     if (/gateway|lüüs/.test(l)) return say(lang, "The default gateway is " + n.gateway + " (" + n.link + ").", "Vaikelüüs on " + n.gateway + " (" + n.link + ").");

@@ -174,6 +174,21 @@ the EliteDesk:
 - **Never**: probes beyond the hosts the question names; no port scans
   (one port per host, 6 probes per question, enforced in native code).
 
+### From the user's tests (2026-12-19)
+- **Verdicts rate answers**: a short message that only praises or faults
+  the last answer ("very good, this is correct!", "see on vale") rates it
+  like `llm good`/`llm bad`, without the model (it used to type "llm good"
+  as its answer, after up to 2 minutes, and rate nothing).
+- **Web addresses**: "ava err.ee" / "open example.com" opens the page.
+- **Saving what it finds**: a request that names a .txt/.md file and says
+  add/save gets the answer saved there by AI-OS when the model did not
+  write it (append, the old version kept); a save claim without a write is
+  flagged. After a search, write_file/make_note are allowed when the
+  request asks to save.
+- **Measured answers**: free disk space (counted from the FAT), Wi-Fi or
+  cable (both links reported), Estonian "mis CPU".
+- **Estonian without õ/ä/ö/ü** ("Lisa sinna faili ...") is detected.
+
 ### Retiring a training package (2026-12-13)
 - **Teach**: `learn retire [reason]` stops learning the active package for
   good (its progress and versions stay); `learn use <id>` brings it back.

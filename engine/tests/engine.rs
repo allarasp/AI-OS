@@ -164,6 +164,20 @@ fn reflexes() {
     assert_eq!(a("How to make pancakes?"), None);
     assert!(reflex("Mis ilm on täna Tartus?").unwrap().estonian);
     assert!(!reflex("Open Paint please.").unwrap().estonian);
+    // seen on the machine: the model answered these with the text "llm good"
+    // and "Ava err.ee" with a question instead of the page
+    assert_eq!(a("Ava err.ee"), Some(Act::OpenUrl("https://err.ee".into())));
+    assert_eq!(a("open https://example.com/a?b=1"), Some(Act::OpenUrl("https://example.com/a?b=1".into())));
+    assert_eq!(a("open test1.txt"), None);
+    assert_eq!(a("Good job. You are so much smarter now!"), Some(Act::Rate(true)));
+    assert_eq!(a("very good! this is correct!"), Some(Act::Rate(true)));
+    assert_eq!(a("Tubli, õige vastus!"), Some(Act::Rate(true)));
+    assert_eq!(a("That's wrong."), Some(Act::Rate(false)));
+    assert_eq!(a("See on vale."), Some(Act::Rate(false)));
+    assert_eq!(a("Is this correct?"), None);
+    assert_eq!(a("Correct the spelling in my note"), None);
+    assert_eq!(a("Good morning"), None);
+    assert_eq!(a("What is the correct way to declare a constant in Rust and why does it matter so much"), None);
 }
 
 #[test]
@@ -175,6 +189,11 @@ fn estonian_detection() {
     assert!(is_estonian("Muide, mu koera nimi on Muki."));
     assert!(is_estonian("Selgita lühidalt, mis on protsessor."));
     assert!(!is_estonian("What is the capital of Japan?"));
+    // seen on the machine: Estonian without õ/ä/ö/ü was taken for English
+    assert!(is_estonian("Lisa sinna test1.txt faili pannkoogi retsept."));
+    assert!(is_estonian("Lisa sinna pannkoogi valmistamise retsept (otsi retsept internetist)."));
+    assert!(!is_estonian("Do you need to see the recipe?"));
+    assert!(!is_estonian("Can you make me arduino uno Blink test code?"));
 }
 
 #[test]

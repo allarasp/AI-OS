@@ -74,6 +74,12 @@ pub fn volumes() -> Vec<(usize, String, u64)> {
     VOLUMES.lock().iter().enumerate().map(|(i, v)| (i, if v.label.is_empty() { format!("disk{}", v.disk) } else { v.label.clone() }, v.size_mb)).collect()
 }
 
+/// (volume, label, size MB, free MB) of every volume.
+pub fn usage() -> Vec<(usize, String, u64, u64)> {
+    ensure();
+    VOLUMES.lock().iter().enumerate().map(|(i, v)| (i, if v.label.is_empty() { format!("disk{}", v.disk) } else { v.label.clone() }, v.size_mb, v.fat.free_mb())).collect()
+}
+
 fn with<R>(vol: usize, f: impl FnOnce(&mut Fat, &mut crate::drivers::ahci::Disk) -> Result<R, String>) -> Result<R, String> {
     ensure();
     let mut vols = VOLUMES.lock();

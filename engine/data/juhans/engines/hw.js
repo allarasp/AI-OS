@@ -25,6 +25,12 @@
 // test: answer("Which CPU does this computer have?", "en", {probes: {sys: SYS}}).includes("i5-6500T")
 // test: answer("How much RAM does this computer have?", "en", {probes: {sys: SYS}}).includes("12 GB")
 // test: answer("What is the CPU temperature now?", "en", {probes: {sys: SYS}}).includes("41 °C")
+// test: eq(needs("Mis CPU on selles arvutis?", "et"), ["sys"])
+// test: eq(needs("Kui palju on SSD-l ruumi?", "et"), ["sys"])
+// test: eq(needs("How much free disk space is there?", "en"), ["sys"])
+// test: answer("Kui palju on SSD-l ruumi?", "et", {probes: {sys: SYS}}).includes("95,7 GB vaba")
+// test: answer("How much free disk space is there?", "en", {probes: {sys: SYS}}).includes("95.7 GB free of 111.8 GB")
+// test: eq(needs("How do I free disk space on Linux?", "en"), [])
 // test: eq(needs("Which CPU does this computer have?", "en"), ["sys"])
 // test: eq(needs("What is a resistor?", "en"), [])
 // test: answer("Mis on 74HC595?", "et", {}).includes("nihkeregist")
@@ -37,7 +43,7 @@
 // test: answer("How does a transistor work?", "en", {}) === null
 // test: facts("How do I use a 74HC595 with an Arduino?", "en", {}).some(f => f.includes("shift register"))
 
-var SYS = "CPU: Intel(R) Core(TM) i5-6500T CPU @ 2.50GHz (4 cores, 2500-3100 MHz), load 3%, 2500 MHz now\nmemory: 12207 MB total, 9000 MB free\nCPU temperature: 41 °C\nCPU power: 6.1 W\ncomputer: HP EliteDesk 800 G2 DM 35W";
+var SYS = "CPU: Intel(R) Core(TM) i5-6500T CPU @ 2.50GHz (4 cores, 2500-3100 MHz), load 3%, 2500 MHz now\nmemory: 12207 MB total, 9000 MB free\nCPU temperature: 41 °C\nCPU power: 6.1 W\ncomputer: HP EliteDesk 800 G2 DM 35W\ndisk volume 0: AIOS (114472 MB, 98000 MB free)";
 
 function et(lang) { return lang === "et"; }
 function say(lang, en, ee) { return et(lang) ? ee : en; }
@@ -130,7 +136,8 @@ var AWG = [[24, 0.205, 3.5], [22, 0.326, 7], [20, 0.518, 11], [18, 0.823, 16], [
 // ---------------------------------------------------------------- probes
 function needs(q, lang) {
   const l = String(q).toLowerCase();
-  if (/(this|my|selle|minu|mu)\s+(computer|machine|pc|arvuti)|\bcpu temp|protsessori temp|\b(how much|kui palju|mitu)\b.*\b(ram|memory|mälu)\b.*\b(have|on)\b|^(which|what) cpu|temperature now|temperatuur praegu/.test(l)) return ["sys"];
+  if (!/linux|windows|mac\b|how do i|kuidas/.test(l) && /\b(ssd|disk|drive|ketas|ketta|kettal|kõvaketas|ssd-l)\b.*\b(space|free|full|ruumi|vaba|täis)|\b(space|ruumi|vaba ruum)\b.*\b(ssd|disk|drive|ketta|kettal|ssd-l)\b|disk space|kettaruum/.test(l)) return ["sys"];
+  if (/(this|my|selle|minu|mu)\s+(computer|machine|pc|arvuti)|\bcpu temp|protsessori temp|\b(how much|kui palju|mitu)\b.*\b(ram|memory|mälu)\b.*\b(have|on)\b|^(which|what|mis|milline) (cpu|protsessor)|temperature now|temperatuur praegu/.test(l)) return ["sys"];
   return [];
 }
 function sysField(sys, re) { const m = String(sys).match(re); return m ? m[1] : null; }
@@ -142,6 +149,15 @@ function answer(q, lang, ctx) {
   // ---- this computer
   if (P.sys) {
     const sys = P.sys;
+    if (/\b(ssd|disk|drive|ketas|ketta|kettal|kõvaketas|ssd-l)\b|space|ruum/.test(l)) {
+      const vs = [...String(sys).matchAll(/disk volume (\d+): ([^(\n]*) \((\d+) MB, (\d+) MB free\)/g)];
+      if (vs.length) {
+        const g = x => (Number(x) / 1024).toFixed(1);
+        const en = vs.map(v => g(v[4]) + " GB free of " + g(v[3]) + " GB on volume " + v[1] + " (" + v[2].trim() + ")").join("; ");
+        const ee = vs.map(v => g(v[4]).replace(".", ",") + " GB vaba " + g(v[3]).replace(".", ",") + " GB-st, köide " + v[1] + " (" + v[2].trim() + ")").join("; ");
+        return say(lang, "Disk space: " + en + ".", "Kettaruum: " + ee + ".");
+      }
+    }
     if (/temp/.test(l)) { const t = sysField(sys, /CPU temperature: ([^\n]+)/); if (t) return say(lang, "The CPU temperature is " + t + " now.", "Protsessori temperatuur on praegu " + t + "."); }
     if (/\bcpu\b|processor|protsessor/.test(l)) { const c = sysField(sys, /CPU: (.+?) \(\d+ cores/), d = sysField(sys, /CPU: .+? \((\d+ cores[^)]*)\)/); if (c) { const n = c.replace(/\(R\)|\(TM\)/g, "").replace(/\s+/g, " ").trim(); return say(lang, "This computer has an " + n + " (" + d + ").", "Selles arvutis on " + n + " (" + d + ")."); } }
     if (/\bram\b|memory|mälu/.test(l)) { const t = Number(sysField(sys, /memory: (\d+) MB total/)); if (t) { const gb = Math.round(t / 1024); return say(lang, "This computer has " + gb + " GB of RAM (" + t + " MB usable by AI-OS, " + sysField(sys, /(\d+) MB free/) + " MB free now).", "Selles arvutis on " + gb + " GB mälu (" + sysField(sys, /(\d+) MB free/) + " MB praegu vaba)."); } }
