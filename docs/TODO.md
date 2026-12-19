@@ -149,10 +149,20 @@ How it is kept (see CLAUDE.md):
 - **Per-recipe stats in `learn show`**: the exam TSV already records the
   tools (recipe id) per question; show which recipes win and which lose.
   (2026-12-19)
-- **Re-measure the reasoning package** after the "no tool round after a
-  program" fix: the first exam was 63 -> 79 of 94 (final 35 -> 48 of 56),
-  and all 7 lost questions were a program followed by a garbled tool
-  round. (2026-12-19)
+- **Re-measure the reasoning package** after the empty-answer fix: exam
+  1 was 63 -> 79 of 94 (7 losses, all a program then a garbled tool
+  round); with tools barred after a program, exam 2 was 63 -> 81 (final
+  36 -> 47 of 56), but 4 answers came out empty (the model ended at once
+  when its wanted tool call was banned). Now the first token cannot end
+  the answer and an empty answer falls back to the program's output.
+  (2026-12-19)
+- **Subscript digits in answers**: "Answer: 10,00₀" and "1000₀" seen twice
+  in exam 2 (the last 0 as U+2080). Find where it comes from (sampler,
+  foreign-script mask, prompt lookup) rather than patching the text.
+  (2026-12-19)
+- **work-together recipe**: the printer question (24 and 16 pages per
+  minute) got a program that mixed rates and times; add an example with
+  rates in units per minute, not jobs per hour. (2026-12-19)
 - **Packages from other AIs**: try the prompt in KNOWLEDGE_PACKAGES.md on
   one topic (Estonian grammar or home electrics) and see what needs
   fixing in the format or the prompt. (2026-12-19)
