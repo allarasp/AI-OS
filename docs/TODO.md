@@ -255,18 +255,19 @@ How it is kept (see CLAUDE.md):
 - **More levels**: the maps are ASCII in `ui/apps/breach.rs`; a level file
   format (/aios/games/breach/*.txt) would let users and Juku make levels.
   (2026-12-19)
-- **Alexi talu: render on more cores** (2026-12-20): the view is one ray
-  per pixel on the UI core (~27 ms a frame at 1000x700 on the EliteDesk);
-  splitting rows over cores would allow full resolution, but the other
-  cores belong to the AI pool (`ai::cores`): it needs a way to borrow idle
-  claimed cores for short UI jobs first. (The wheat field, the disguised
-  skinwalker, the blood-moon boss night and the smithy were done the same
-  day.)
+- **Alexi talu and Core Breach on more cores** (2026-12-20): core lending
+  (`sys::lend`: AI workers and free cores take strips of a frame while a
+  game is in front) is used by Alexi kalapüük only; the farm's ray loop
+  and the shooter could split their columns with `lend::par` the same way
+  and call `lend::want` from `set_focus`.
 - **Alexi kalapüük: more** (2026-12-20): the game shipped with 11 fish, a
   boat, shop, tasks and the boss. Ideas the son may ask for next: weather
   (rain rings, wind waves, fog mornings), ice fishing in winter, a
   fishing contest with Ants, a trophy wall in the cabin, net fishing for
-  bait. Rendering shares the one-core limit of Alexi talu (above).
+  bait. The picture size adapts (34-100% of the window, aim ~30 fps); at
+  full screen on the EliteDesk it runs at about 75%: the land march
+  (`render::terrain`) is most of the frame and is the next thing to speed
+  up.
 - **Remote keys**: `tools/aios keys` sends F1-F12 as '\ue011'..'\ue01c'
   (2026-12-20); the arrow codes were garbled before that day (the shell
   passed real characters, which were re-read as Latin-1): fixed in the tool.

@@ -270,6 +270,14 @@ the EliteDesk:
   to play. The save file: Juku may read it on request, **never** writes it.
   Juku does not play the game.
 
+### Core lending to games (2026-12-20)
+- **Teach**: while a game window is in front, the AI cores help draw it
+  (the picture is sharper and smoother), background learning pauses and
+  starts again later, questions are still answered (a bit slower); `cpus`
+  shows the lending state. `game_cores=off` keeps games on one core.
+- **Settings**: `game_cores`: **allowed** on request (it only moves work
+  between the game and the AI).
+
 ### Learning Center, episodes and the exam
 - **Teach**: what the Learning Center shows, `llm episodes`, how learning
   is gated, Juku's exam (`llm exam`: every learned version is tested on

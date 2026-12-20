@@ -133,6 +133,8 @@ pub struct Lake {
     sin: Vec<f32>,
     fr: Frame,
     scale: i32,
+    qual_t: u32,
+    prof: [u64; 6],
     frame_ms: f32,
     cw: i32,
     ch: i32,
@@ -250,6 +252,8 @@ impl Lake {
             sin,
             fr: Frame::new(1, 1),
             scale: 2,
+            qual_t: 0,
+            prof: [0; 6],
             frame_ms: 20.0,
             cw: 0,
             ch: 0,
@@ -1471,6 +1475,7 @@ impl Surface for Lake {
     }
 
     fn set_focus(&mut self, front: bool) {
+        crate::sys::lend::want(front);
         if !front && self.st == St::Play {
             self.st = St::Paused;
         }
@@ -1506,8 +1511,9 @@ impl Surface for Lake {
         };
         match self.st {
             St::Title => match (ev.key, ch) {
+                // Enter continues a saved game: a new one only on purpose (N)
+                (Key::Enter, _) | (_, ' ') | (_, 'j') if self.save_info.is_some() => self.start(true),
                 (Key::Enter, _) | (_, ' ') | (_, 'n') => self.start(false),
-                (_, 'j') if self.save_info.is_some() => self.start(true),
                 _ => {}
             },
             St::Intro => {
@@ -1683,6 +1689,12 @@ impl Surface for Lake {
     fn release(&mut self, _x: i32, _y: i32) -> Option<Outcome> {
         self.mouse_l = false;
         None
+    }
+}
+
+impl core::ops::Drop for Lake {
+    fn drop(&mut self) {
+        crate::sys::lend::want(false);
     }
 }
 

@@ -641,6 +641,7 @@ pub fn run(line: &str) -> Outcome {
                 })
                 .collect();
             v.push(format!("{} of {} CPUs online, TSC {} MHz", crate::arch::smp::online(), machine().cores(), hz / 1_000_000));
+            v.push(crate::sys::lend::status());
             Outcome::Entries(vec![e(Kind::System, "processors", v)])
         }
         "usb" => Outcome::Entries(vec![e(Kind::System, "USB", crate::drivers::xhci::describe())]),

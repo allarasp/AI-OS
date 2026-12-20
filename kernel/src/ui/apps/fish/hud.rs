@@ -2,11 +2,10 @@
 //! line in Alex's hands, the panels, the bars of the fight, the echo
 //! sounder, the map, the shop, the fish book, the title and other screens.
 
-use super::render::{self, Cam, Env, Sky, Xf};
+use super::render::{self, Cam, Env, Item, Sky, Xf};
 use super::*;
 use crate::gfx::{mix, Canvas, Size};
 
-const MIN_SCALE_W: i32 = 520;
 
 impl Lake {
     fn view(&self) -> ([f32; 3], f32, f32) {
@@ -62,22 +61,72 @@ impl Lake {
         }
     }
 
-    fn render_view(&mut self) {
+    /// Bring the sun's shadows up to date: a pass over the shadow grid
+    /// takes a few frames (all at once after a jump in time).
+    fn update_shadows(&mut self, sun: [f32; 3]) {
+        if sun[1] < -0.02 {
+            return;
+        }
+        let w = &mut self.w;
+        let d = |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs();
+        let moved = d(sun, w.sh_sun);
+        let jump = !w.sh_valid || moved > 0.2;
+        if w.sh_row == 0 || jump {
+            if w.sh_valid && moved < 0.015 {
+                return;
+            }
+            w.sh_sun = sun;
+            w.sh_row = 0;
+        }
+        let rows = if jump { SH_N } else { 24 };
+        let (j0, j1) = (w.sh_row, (w.sh_row + rows).min(SH_N));
+        let out = w.sh_next.as_mut_ptr() as usize;
+        let s_sun = w.sh_sun;
+        let wr: &World = w;
+        let strip = 4;
+        crate::sys::lend::par((j1 - j0).div_ceil(strip), &|i| {
+            let a = j0 + i * strip;
+            wr.shadow_rows(s_sun, out as *mut u8, a, (a + strip).min(j1));
+        });
+        if j1 >= SH_N {
+            core::mem::swap(&mut w.sh, &mut w.sh_next);
+            w.sh_row = 0;
+            w.sh_valid = true;
+        } else {
+            w.sh_row = j1;
+        }
+    }
+
+    fn render_view(&mut self) -> Option<(f32, f32, f32)> {
         let (e, yaw, pitch) = self.view();
         let cam = Cam::new(e, yaw, pitch, self.fr.w, self.fr.h);
         let env = self.env();
+        let t0 = crate::arch::rdtsc();
+        self.update_shadows(env.sun);
+        let t1 = crate::arch::rdtsc();
         let sky = Sky { clouds: &self.clouds };
         let bob = self.boat_bob();
-        let fr = &mut self.fr;
-        render::terrain(fr, &self.w, &cam, &env, &sky);
-        for o in self.w.objs.iter() {
-            render::mesh(fr, &cam, &env, &self.meshes[o.m], &Xf::new([o.x, o.y, o.z], o.yaw, 0.0, 0.0, 1.0), false);
+        let fp = self.fr.ptr();
+        let (fw, fh) = (fp.w, fp.h);
+        let lend = crate::sys::lend::par;
+        // the land and the sky, strips of columns
+        let cs = 8;
+        {
+            let (w, cam, env, sky) = (&self.w, &cam, &env, &sky);
+            lend(((fw + cs - 1) / cs) as usize, &|i| {
+                let c0 = i as i32 * cs;
+                render::terrain(fp, w, cam, env, sky, c0, c0 + cs);
+            });
         }
-        // the boat, its motor and oars
+        let t2 = crate::arch::rdtsc();
+        // things made of triangles
+        let mut items: Vec<Item> = Vec::new();
+        for o in self.w.objs.iter() {
+            items.push(Item { m: &self.meshes[o.m], xf: Xf::new([o.x, o.y, o.z], o.yaw, 0.0, 0.0, 1.0), hide_under: false });
+        }
         let bxf = Xf::new([self.bx, bob - 0.06, self.bz], self.byaw, 0.02 * sinf(self.clock * 1.3), 0.03 * sinf(self.clock * 1.1), 1.0);
-        render::mesh(fr, &cam, &env, &self.meshes[M_BOAT], &bxf, true);
         if self.motor {
-            render::mesh(fr, &cam, &env, &self.meshes[M_MOTOR], &bxf, true);
+            items.push(Item { m: &self.meshes[M_MOTOR], xf: Xf::new(bxf.p, self.byaw, 0.02 * sinf(self.clock * 1.3), 0.03 * sinf(self.clock * 1.1), 1.0), hide_under: true });
         }
         let rowing = self.in_boat && !self.motor;
         for side in [-1.0f32, 1.0] {
@@ -89,38 +138,64 @@ impl Lake {
             } else {
                 Xf::new(bxf.apply([-1.0, 0.4, side * 0.3]), self.byaw + side * 0.05, 0.05, 0.0, 1.0)
             };
-            render::mesh(fr, &cam, &env, &self.meshes[M_OAR], &xf, true);
+            items.push(Item { m: &self.meshes[M_OAR], xf, hide_under: true });
         }
+        items.push(Item { m: &self.meshes[M_BOAT], xf: bxf, hide_under: true });
         let duck2 = self.meshes.len() - 1;
         for d in self.ducks.iter() {
             let y = 0.015 * sinf(self.clock * 2.0 + d.x);
-            render::mesh(fr, &cam, &env, &self.meshes[if d.male { M_DUCK } else { duck2 }], &Xf::new([d.x, y, d.z], d.yaw, 0.0, 0.0, 1.0), true);
+            items.push(Item { m: &self.meshes[if d.male { M_DUCK } else { duck2 }], xf: Xf::new([d.x, y, d.z], d.yaw, 0.0, 0.0, 1.0), hide_under: true });
         }
         for j in self.jumps.iter() {
             let u = (j.t / 0.8).min(1.0);
             let p = [j.x + cosf(j.yaw) * u * 0.9, 0.75 * sinf(core::f32::consts::PI * u) - 0.05, j.z + sinf(j.yaw) * u * 0.9];
-            render::mesh(fr, &cam, &env, &self.fishm[j.sp], &Xf::new(p, j.yaw, (1.0 - 2.0 * u) * 1.1, 0.0, 0.32), true);
+            items.push(Item { m: &self.fishm[j.sp], xf: Xf::new(p, j.yaw, (1.0 - 2.0 * u) * 1.1, 0.0, 0.32), hide_under: true });
         }
+        let rs = 16;
+        {
+            let (w, cam, env, items) = (&self.w, &cam, &env, &items);
+            lend(((fh + rs - 1) / rs) as usize, &|i| {
+                let y0 = i as i32 * rs;
+                for it in items.iter() {
+                    render::mesh(fp, cam, env, Some(w), it, y0, y0 + rs);
+                }
+            });
+        }
+        drop(items);
+        let t3 = crate::arch::rdtsc();
         self.bob_scr = None;
         if !matches!(self.fs, Fs::Idle | Fs::Charge) && self.st != St::Title {
             let float = !matches!(self.fs, Fs::Fly | Fs::Back);
             let fight = self.fs == Fs::Fight;
             let (top, bot) = if fight { (0x2a2a2a, 0x2a2a2a) } else { (0xe02020, 0xf4f4f4) };
-            self.bob_scr = render::ball(fr, &cam, [self.bp[0], self.bp[1] + 0.03, self.bp[2]], 0.05, top, bot, float);
+            let rad = 0.05 * (fw as f32 / 520.0).max(1.0).min(1.6);
+            self.bob_scr = render::ball(fp, &cam, [self.bp[0], self.bp[1] + 0.03, self.bp[2]], rad, top, bot, float);
             if fight {
                 // the line goes into the water there
                 self.bob_scr = cam.proj([self.bp[0], 0.0, self.bp[2]]).map(|p| (p.0, p.1));
             }
         }
         for d in self.drops.iter() {
-            render::ball(fr, &cam, d.p, 0.025, 0xe8f0f4, 0xd0e0e8, false);
+            render::ball(fp, &cam, d.p, 0.025, 0xe8f0f4, 0xd0e0e8, false);
         }
-        render::water(fr, &self.w, &cam, &env, &sky, &self.rings, &self.sin);
+        // the water, strips of columns (after all the land: it mirrors it)
+        {
+            let (w, cam, env, sky, rings, sin) = (&self.w, &cam, &env, &sky, &self.rings, &self.sin);
+            lend(((fw + cs - 1) / cs) as usize, &|i| {
+                let c0 = i as i32 * cs;
+                render::water(fp, w, cam, env, sky, rings, sin, c0, c0 + cs);
+            });
+        }
+        let t4 = crate::arch::rdtsc();
+        let us = crate::time::tsc_hz() / 1_000_000;
+        for (i, d) in [t1 - t0, t2 - t1, t3 - t2, t4 - t3].iter().enumerate() {
+            self.prof[i] = (self.prof[i] * 7 + d / us) / 8;
+        }
         if self.st == St::Catch {
             if let Some((sp, w, _, _)) = self.catch {
                 let mut env2 = env.clone();
                 env2.fixed_light = true;
-                for z in fr.zb.iter_mut() {
+                for z in self.fr.zb.iter_mut() {
                     *z = 1e9;
                 }
                 let len = length(sp, w);
@@ -130,35 +205,79 @@ impl Lake {
                 let p = [e[0] + fx * dist, e[1] - 0.05 - len * 0.08 + 0.02 * sinf(t * 2.0), e[2] + fz * dist];
                 let fyaw = yaw + core::f32::consts::FRAC_PI_2 + 0.35 * sinf(t * 1.1);
                 let wig = 0.12 * sinf(t * 7.0) * (1.0 - (t * 0.3).min(0.8));
-                render::mesh(fr, &cam, &env2, &self.fishm[sp], &Xf::new(p, fyaw, wig + pitch * 0.5, 0.0, len), false);
+                let it = Item { m: &self.fishm[sp], xf: Xf::new(p, fyaw, wig + pitch * 0.5, 0.0, len), hide_under: false };
+                render::mesh(fp, &cam, &env2, None, &it, 0, fh);
             }
         }
+        // where the sun is on the frame, and how much of it shows
+        if env.sun[1] > -0.03 && env.sun_k > 0.02 && env.night < 0.5 {
+            let sp = [e[0] + env.sun[0] * 1000.0, e[1] + env.sun[1] * 1000.0, e[2] + env.sun[2] * 1000.0];
+            if let Some((sx, sy, _)) = cam.proj(sp) {
+                let mut vis = 0.0;
+                let mut n = 0.0;
+                for (ox, oy) in [(0, 0), (-3, 0), (3, 0), (0, -3), (0, 3)] {
+                    let (x, y) = (sx as i32 + ox, sy as i32 + oy);
+                    n += 1.0;
+                    if x < 0 || y < 0 || x >= fw || y >= fh {
+                        vis += 0.5;
+                    } else if self.fr.kind[(y * fw + x) as usize] == render::KS {
+                        vis += 1.0;
+                    }
+                }
+                let off = ((sx - fw as f32 * 0.5).abs() / (fw as f32 * 0.9)).max((sy - fh as f32 * 0.5).abs() / (fh as f32 * 0.9));
+                let k = vis / n * (1.0 - off).max(0.0) * env.sun_k * (0.45 + 0.6 * env.glow_k);
+                if k > 0.01 {
+                    return Some((sx, sy, k.min(0.8)));
+                }
+            }
+        }
+        None
     }
 
     pub(super) fn draw(&mut self, cv: &mut Canvas) {
         let (w, h) = (cv.w, cv.h);
         self.cw = w;
         self.ch = h;
-        let base = ((w + MIN_SCALE_W - 1) / MIN_SCALE_W).max(1);
-        if self.scale < base {
-            self.scale = base;
+        // the picture's size: full, or smaller (scaled up smoothly) when
+        // frames take too long; about 30 frames a second is the aim
+        const QUAL: [f32; 8] = [1.0, 0.86, 0.74, 0.64, 0.55, 0.47, 0.4, 0.34];
+        self.qual_t = self.qual_t.saturating_sub(1);
+        if self.qual_t == 0 {
+            if self.frame_ms > 36.0 && (self.scale as usize) < QUAL.len() - 1 {
+                self.scale += 1;
+                self.frame_ms = 28.0;
+                self.qual_t = 12;
+            } else if self.scale > 0 && {
+                let (a, b) = (QUAL[self.scale as usize], QUAL[self.scale as usize - 1]);
+                self.frame_ms * (b * b) / (a * a) < 31.0
+            } {
+                self.scale -= 1;
+                self.frame_ms = 28.0;
+                self.qual_t = 40;
+            }
         }
-        if self.frame_ms > 40.0 && self.scale < base + 3 {
-            self.scale += 1;
-            self.frame_ms = 25.0;
-        } else if self.frame_ms < 15.0 && self.scale > base {
-            self.scale -= 1;
-            self.frame_ms = 25.0;
-        }
-        let s = self.scale;
-        let (vw, vh) = ((w + s - 1) / s, (h + s - 1) / s);
+        let q = QUAL[(self.scale as usize).min(QUAL.len() - 1)];
+        let (vw, vh) = (((w as f32 * q) as i32).max(64), ((h as f32 * q) as i32).max(48));
         if vw != self.fr.w || vh != self.fr.h {
             self.fr = Frame::new(vw, vh);
         }
-        self.render_view();
-        self.blit(cv, s);
+        let sun = self.render_view();
+        let post = render::Post { sun, sun_c: mixc(self.env().sun_c, 0xfff0d0, 0.3), sat: 1.1, vignette: 0.32 };
+        let tc = crate::arch::rdtsc();
+        {
+            let out = cv.px.as_mut_ptr() as usize;
+            let (fr, post) = (&self.fr, &post);
+            let rs = 16;
+            crate::sys::lend::par(((h + rs - 1) / rs) as usize, &|i| {
+                let y0 = i as i32 * rs;
+                render::compose(fr, out as *mut u32, w, h, post, y0, y0 + rs);
+            });
+        }
+        let us = crate::time::tsc_hz() / 1_000_000;
+        self.prof[4] = (self.prof[4] * 7 + (crate::arch::rdtsc() - tc) / us) / 8;
         if Self::test_keys() {
-            let t = format!("pilt {}x{}, {} ms", vw, vh, self.frame_ms as i32);
+            let p = self.prof;
+            let t = format!("pilt {}x{}, {} ms (vari {} maa {} asjad {} vesi {} kokku {} us)", vw, vh, self.frame_ms as i32, p[0], p[1], p[2], p[3], p[4]);
             cv.text(10, h - 22, &t, 0xc0c4ce, Size::S16, false);
         }
         match self.st {
@@ -203,65 +322,6 @@ impl Lake {
         }
     }
 
-    fn blit(&self, cv: &mut Canvas, s: i32) {
-        let (cw, ch) = (cv.w, cv.h);
-        let (vw, vh) = (self.fr.w, self.fr.h);
-        let src = &self.fr.buf;
-        if s == 2 {
-            #[inline]
-            fn avg(a: u32, b: u32) -> u32 {
-                (((a ^ b) & 0xfefefe) >> 1) + (a & b)
-            }
-            for y in 0..vh {
-                let y2 = (y + 1).min(vh - 1);
-                let (r0, r1) = ((y * vw) as usize, (y2 * vw) as usize);
-                let (dy0, dy1) = (y * 2, y * 2 + 1);
-                for x in 0..vw {
-                    let x2 = (x + 1).min(vw - 1) as usize;
-                    let a = src[r0 + x as usize];
-                    let b = src[r0 + x2];
-                    let c = src[r1 + x as usize];
-                    let d = src[r1 + x2];
-                    let dx = x * 2;
-                    if dy0 < ch {
-                        let o = (dy0 * cw) as usize;
-                        if dx < cw {
-                            cv.px[o + dx as usize] = a;
-                        }
-                        if dx + 1 < cw {
-                            cv.px[o + dx as usize + 1] = avg(a, b);
-                        }
-                    }
-                    if dy1 < ch {
-                        let o = (dy1 * cw) as usize;
-                        let ac = avg(a, c);
-                        if dx < cw {
-                            cv.px[o + dx as usize] = ac;
-                        }
-                        if dx + 1 < cw {
-                            cv.px[o + dx as usize + 1] = avg(ac, avg(b, d));
-                        }
-                    }
-                }
-            }
-            return;
-        }
-        let mut row = vec![0u32; cw as usize];
-        for y in 0..vh {
-            let line = &src[(y * vw) as usize..((y + 1) * vw) as usize];
-            for (x, v) in row.iter_mut().enumerate() {
-                *v = line[(x as i32 / s).min(vw - 1) as usize];
-            }
-            for k in 0..s {
-                let dy = y * s + k;
-                if dy >= ch {
-                    break;
-                }
-                cv.px[(dy * cw) as usize..((dy + 1) * cw) as usize].copy_from_slice(&row);
-            }
-        }
-    }
-
     fn hint(&self) -> Option<String> {
         let dist = |a: (f32, f32)| sqrtf((a.0 - self.x).sq() + (a.1 - self.z).sq());
         if self.in_boat {
@@ -298,7 +358,7 @@ impl Lake {
             Fs::Fight => {
                 if let Some(hk) = self.hook.as_ref() {
                     tr = (hk.tension / line).min(1.3);
-                    let dir = self.bob_scr.map(|p| ((p.0 * self.scale as f32 - tip.0) / w).clamp(-0.5, 0.5)).unwrap_or(0.0);
+                    let dir = self.bob_scr.map(|p| ((p.0 * self.cw as f32 / self.fr.w.max(1) as f32 - tip.0) / w).clamp(-0.5, 0.5)).unwrap_or(0.0);
                     tip = (tip.0 + dir * 120.0 * tr, tip.1 + 70.0 * tr);
                     bend = 14.0 + 80.0 * tr;
                 }
@@ -347,7 +407,7 @@ impl Lake {
         cv.round_rect(hx - 26, hy - 2, 52, 30, 10, 0x2a6a3a);
         // the line
         if let Some((bx, by)) = self.bob_scr {
-            let s = self.scale as f32;
+            let s = self.cw as f32 / self.fr.w.max(1) as f32;
             let end = (bx * s, by * s);
             let sag = if self.fs == Fs::Fight { 30.0 * (1.0 - tr.min(1.0)) } else { 50.0 };
             let mid = ((tip.0 + end.0) * 0.5, (tip.1 + end.1) * 0.5 + sag);
@@ -759,11 +819,14 @@ impl Lake {
             Self::center(cv, y + 46 + i as i32 * 22, l, 0xe0e4f0, Size::S16, false);
         }
         let y2 = y + 46 + Self::CONTROLS.len() as i32 * 22 + 24;
-        if (self.clock * 2.0) as i32 % 2 == 0 {
-            Self::center(cv, y2, "Enter: uus mäng", 0xffd060, Size::S24, true);
-        }
+        let blink = (self.clock * 2.0) as i32 % 2 == 0;
         if let Some(d) = self.save_info {
-            Self::center(cv, y2 + 40, &format!("J: jätka salvestatud mängu (päev {})", d), 0x90e0ff, Size::S20, true);
+            if blink {
+                Self::center(cv, y2, &format!("Enter: jätka mängu (päev {})", d), 0xffd060, Size::S24, true);
+            }
+            Self::center(cv, y2 + 40, "N: uus mäng (salvestatud mäng kaob hommikul)", 0x90e0ff, Size::S20, true);
+        } else if blink {
+            Self::center(cv, y2, "Enter: uus mäng", 0xffd060, Size::S24, true);
         }
     }
 

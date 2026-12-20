@@ -16,7 +16,20 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
-static GEN: AtomicU64 = AtomicU64::new(0);
+/// The job counter, and on the same cache line a counter that only wakes
+/// sleepers (MONITOR watches the whole line): `poke` wakes the workers
+/// when a game starts lending without handing them an AI job.
+#[repr(C, align(64))]
+struct Line {
+    gen: AtomicU64,
+    poke: AtomicU64,
+}
+static LINE: Line = Line { gen: AtomicU64::new(0), poke: AtomicU64::new(0) };
+
+/// Wake the AI's sleeping cores (they look for UI strips, see `sys::lend`).
+pub fn poke() {
+    LINE.poke.fetch_add(1, Ordering::AcqRel);
+}
 static DONE: AtomicUsize = AtomicUsize::new(0);
 static JOB_DATA: AtomicUsize = AtomicUsize::new(0);
 static JOB_META: AtomicUsize = AtomicUsize::new(0);
@@ -76,6 +89,10 @@ impl Pool for CorePool {
         1 + WORKERS.load(Ordering::Relaxed) + bg as usize + UI_ON.load(Ordering::Relaxed) as usize
     }
     fn leave(&self, w: usize) -> bool {
+        // a game in front: its picture strips go first (see sys::lend)
+        if w != UI_WORKER {
+            crate::sys::lend::help();
+        }
         w == UI_WORKER && ui_should_leave()
     }
     // Every parallel job is a `par_for` that hands out chunks from a shared
@@ -96,7 +113,7 @@ impl Pool for CorePool {
         // job the service core claims, it reads that job's data
         BG_STATE.store(if bg { BG_OPEN } else { BG_CLOSED }, Ordering::Release);
         UI_STATE.store(if ui { BG_OPEN } else { BG_CLOSED }, Ordering::Release);
-        GEN.fetch_add(1, Ordering::AcqRel);
+        LINE.gen.fetch_add(1, Ordering::AcqRel);
         f(0);
         let check = || {
             if FAULTED.load(Ordering::Relaxed) {
@@ -139,6 +156,15 @@ fn park() -> ! {
 /// Sleep until `a` changes from `old` (MONITOR/MWAIT when available; a
 /// write by another core wakes us without an interrupt).
 pub fn wait_change(a: &AtomicU64, old: u64) {
+    if crate::sys::lend::wanted() && !ui_in_job() {
+        // a game in front: help it draw, poll instead of sleeping
+        if !crate::sys::lend::help() {
+            for _ in 0..64 {
+                core::hint::spin_loop();
+            }
+        }
+        return;
+    }
     if HOT.load(Ordering::Relaxed) || !HAS_MWAIT.load(Ordering::Relaxed) {
         for _ in 0..64 {
             core::hint::spin_loop();
@@ -156,9 +182,9 @@ pub fn wait_change(a: &AtomicU64, old: u64) {
 }
 
 fn worker(_cpu: usize, wid: u64) {
-    let mut seen = GEN.load(Ordering::Acquire);
+    let mut seen = LINE.gen.load(Ordering::Acquire);
     while RUN.load(Ordering::Acquire) && !FAULTED.load(Ordering::Relaxed) {
-        let g = GEN.load(Ordering::Acquire);
+        let g = LINE.gen.load(Ordering::Acquire);
         if g != seen {
             seen = g;
             if !RUN.load(Ordering::Acquire) {
@@ -170,7 +196,7 @@ fn worker(_cpu: usize, wid: u64) {
             DONE.fetch_add(1, Ordering::AcqRel);
             continue;
         }
-        wait_change(&GEN, g);
+        wait_change(&LINE.gen, g);
     }
 }
 
@@ -181,7 +207,7 @@ pub fn bg_step() -> bool {
     if wid == 0 {
         return false;
     }
-    let g = GEN.load(Ordering::Acquire);
+    let g = LINE.gen.load(Ordering::Acquire);
     if g == BG_SEEN.load(Ordering::Acquire) {
         return false;
     }
@@ -284,7 +310,7 @@ pub fn set_ui_help(on: bool) {
     let on = on && RUN.load(Ordering::Acquire) && !FAULTED.load(Ordering::Relaxed) && HAS_MWAIT.load(Ordering::Relaxed);
     if UI_ON.swap(on, Ordering::AcqRel) != on && on {
         UI_APIC.store(crate::arch::cpuid::apic_id(), Ordering::Release);
-        UI_SEEN.store(GEN.load(Ordering::Acquire), Ordering::Release);
+        UI_SEEN.store(LINE.gen.load(Ordering::Acquire), Ordering::Release);
     }
 }
 
@@ -303,7 +329,7 @@ pub fn ui_step() -> bool {
     if !UI_ON.load(Ordering::Acquire) {
         return false;
     }
-    let g = GEN.load(Ordering::Acquire);
+    let g = LINE.gen.load(Ordering::Acquire);
     if g == UI_SEEN.load(Ordering::Acquire) {
         return false;
     }
@@ -332,8 +358,8 @@ pub fn ui_step() -> bool {
 pub fn ui_wait() {
     unsafe {
         crate::arch::interrupts_disable();
-        core::arch::asm!("monitor", in("rax") &GEN as *const _ as u64, in("ecx") 0, in("edx") 0, options(nostack));
-        if GEN.load(Ordering::Acquire) == UI_SEEN.load(Ordering::Acquire) && UI_ON.load(Ordering::Acquire) {
+        core::arch::asm!("monitor", in("rax") &LINE.gen as *const _ as u64, in("ecx") 0, in("edx") 0, options(nostack));
+        if LINE.gen.load(Ordering::Acquire) == UI_SEEN.load(Ordering::Acquire) && UI_ON.load(Ordering::Acquire) {
             core::arch::asm!("sti; mwait", in("eax") 0x20u32, in("ecx") 0u32, options(nostack));
         } else {
             crate::arch::interrupts_enable();
@@ -361,7 +387,7 @@ pub fn ui_job_crashed(msg: &str) {
             FAULT_LEN.store(n, Ordering::Release);
         }
         RUN.store(false, Ordering::Release);
-        GEN.fetch_add(1, Ordering::AcqRel);
+        LINE.gen.fetch_add(1, Ordering::AcqRel);
     }
     UI_ON.store(false, Ordering::Release);
     unsafe { aios_ui_unwind(&raw const UI_JMP) }
@@ -370,7 +396,7 @@ pub fn ui_job_crashed(msg: &str) {
 /// The service core helps the AI: sleep watching for its next job.
 pub fn bg_helping() -> Option<&'static AtomicU64> {
     if BG_WID.load(Ordering::Acquire) != 0 && HAS_MWAIT.load(Ordering::Relaxed) && !BG_YIELD.load(Ordering::Relaxed) {
-        Some(&GEN)
+        Some(&LINE.gen)
     } else {
         None
     }
@@ -410,7 +436,7 @@ pub fn start(want: usize, leader: fn(usize, u64)) -> usize {
     // the service core helps with the parallel kernels between its own
     // jobs (memory is fast enough that a third core pays off)
     let bg = HAS_MWAIT.load(Ordering::Relaxed) && crate::sys::bg::available() && crate::sys::config::get("bg_ai").map(|v| v != "off").unwrap_or(true);
-    BG_SEEN.store(GEN.load(Ordering::Acquire), Ordering::Release);
+    BG_SEEN.store(LINE.gen.load(Ordering::Acquire), Ordering::Release);
     BG_WID.store(if bg { got.len() } else { 0 }, Ordering::Release);
     BG_STATE.store(BG_CLOSED, Ordering::Release);
     WORKERS.store(got.len() - 1, Ordering::Relaxed);
@@ -432,7 +458,7 @@ pub fn start(want: usize, leader: fn(usize, u64)) -> usize {
 pub fn stop() {
     RUN.store(false, Ordering::Release);
     BG_WID.store(0, Ordering::Release);
-    GEN.fetch_add(1, Ordering::AcqRel);
+    LINE.gen.fetch_add(1, Ordering::AcqRel);
 }
 
 /// Called from the main loop: release cores whose jobs have returned.
@@ -477,7 +503,7 @@ pub fn fault(msg: &str) -> ! {
             FAULT_LEN.store(n, Ordering::Release);
         }
         RUN.store(false, Ordering::Release);
-        GEN.fetch_add(1, Ordering::AcqRel);
+        LINE.gen.fetch_add(1, Ordering::AcqRel);
     }
     park()
 }

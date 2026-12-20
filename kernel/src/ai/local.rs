@@ -193,12 +193,21 @@ fn ms() -> u64 {
     crate::time::uptime_ms()
 }
 
+/// Wake the leader without a request (it then sees a game asking for
+/// help with its picture, see sys::lend).
+pub fn poke() {
+    QSEQ.fetch_add(1, Ordering::AcqRel);
+}
+
 /// Queue a request, starting the AI cores if needed.
 pub fn submit(r: Req) -> Result<(), String> {
     if cores::FAULTED.load(Ordering::Relaxed) {
         return Err("the AI cores faulted earlier; restart AI-OS to use local AI again".into());
     }
     if !cores::running() {
+        // cores lent to a game go back first (the game then borrows from
+        // the AI's cores instead)
+        crate::sys::lend::give_back();
         cores::reap();
         let want = crate::sys::config::get("ai_cores").and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
         let n = cores::start(want, leader);
@@ -382,6 +391,16 @@ fn leader(_cpu: usize, _arg: u64) {
     while cores::RUN.load(Ordering::Acquire) {
         let req = QUEUE.lock().pop_front();
         let Some(req) = req else {
+            // a game in front: no learning in the background, the cores
+            // help draw the game (questions are still answered)
+            if crate::sys::lend::wanted() {
+                let q = QSEQ.load(Ordering::Acquire);
+                if q == seen {
+                    cores::wait_change(&QSEQ, q);
+                }
+                seen = QSEQ.load(Ordering::Acquire);
+                continue;
+            }
             // nothing asked: a knowledge package's exam, one question at a
             // time, without and with the package (quietly: not shown, not
             // the user's statistics)
@@ -1870,7 +1889,8 @@ fn learn_set(f: impl FnOnce(&mut super::knowledge::LearnState)) {
 }
 
 fn stop_wanted() -> bool {
-    PREEMPT.load(Ordering::Acquire) || !cores::RUN.load(Ordering::Acquire)
+    // a game in front stops a learning run too (it starts again later)
+    PREEMPT.load(Ordering::Acquire) || !cores::RUN.load(Ordering::Acquire) || crate::sys::lend::wanted()
 }
 
 /// One learning run: self-generated practice questions for every verified

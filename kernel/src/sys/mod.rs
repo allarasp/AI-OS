@@ -14,3 +14,4 @@ pub mod task;
 pub mod kexec;
 pub mod persist;
 pub mod bg;
+pub mod lend;

@@ -175,7 +175,20 @@ pub struct Place {
     pub z: f32,
 }
 
+/// What the renderer needs of a cell, packed together: one cache line
+/// fetch per step of a ray instead of five.
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct Cell {
+    pub top: f32,
+    pub col: u32,
+    pub nrm: u16,
+    pub flag: u8,
+    pub ao: u8,
+}
+
 pub struct World {
+    pub cells: Vec<Cell>,
     pub top: Vec<f32>,
     pub gnd: Vec<f32>,
     pub col: Vec<u32>,
@@ -192,7 +205,21 @@ pub struct World {
     pub boat0: (f32, f32, f32),
     pub start: (f32, f32, f32),
     pub light: [f32; 3],
+    /// how open each cell is to the sky (0 under a dense crown, 255 open)
+    pub ao: Vec<u8>,
+    /// the sun's shadows on a coarser grid (SH_N x SH_N, 1 m cells):
+    /// 255 in the sun, 0 in the shade; built over several frames into
+    /// `sh_next` for the sun direction `sh_sun`, then swapped in
+    pub sh: Vec<u8>,
+    pub sh_next: Vec<u8>,
+    pub sh_row: usize,
+    pub sh_sun: [f32; 3],
+    pub sh_valid: bool,
 }
+
+/// The shadow grid: 1 m cells.
+pub const SH_N: usize = 512;
+const SH_CELL: f32 = SIZE / SH_N as f32;
 
 // mesh ids (see mesh.rs)
 pub const M_CABIN: usize = 0;
@@ -320,6 +347,13 @@ impl World {
             boat0: (0.0, 0.0, 0.0),
             start: (0.0, 0.0, 0.0),
             light: [0.0; 3],
+            ao: vec![255; nn],
+            cells: Vec::new(),
+            sh: vec![255; SH_N * SH_N],
+            sh_next: vec![255; SH_N * SH_N],
+            sh_row: 0,
+            sh_sun: [0.0, 1.0, 0.0],
+            sh_valid: false,
         };
         let mut lk = vec![0.0f32; nn];
         // the ground
@@ -545,6 +579,8 @@ impl World {
             w.stamp_rock(x, z, 0.5 + rnd(k, 2, 73) * 1.4, k);
         }
         w.normals();
+        w.occlusion();
+        w.pack();
         // the buildings and docks
         let cabin = w.cabin;
         let shop = w.shop;
@@ -595,6 +631,114 @@ impl World {
     #[inline]
     pub fn unpack(v: u16) -> (f32, f32) {
         ((v as u8 as i8) as f32 * (1.0 / 127.0), ((v >> 8) as u8 as i8) as f32 * (1.0 / 127.0))
+    }
+
+    /// Ambient occlusion: how much higher land and crowns stand around a
+    /// cell (the ground under trees, the inside of a crown, the foot of
+    /// a hill get less of the sky's light).
+    fn occlusion(&mut self) {
+        const DIRS: [(f32, f32); 8] = [(1.0, 0.0), (0.707, 0.707), (0.0, 1.0), (-0.707, 0.707), (-1.0, 0.0), (-0.707, -0.707), (0.0, -1.0), (0.707, -0.707)];
+        let mut ao = vec![255u8; N * N];
+        for j in 0..N {
+            for i in 0..N {
+                let k = j * N + i;
+                let h0 = self.top[k].max(0.0);
+                let mut occ = 0.0;
+                for (dx, dz) in DIRS.iter() {
+                    for (r, wgt) in [(2.0f32, 0.6f32), (5.0, 0.4)] {
+                        let (si, sj) = (i as i32 + (dx * r) as i32, j as i32 + (dz * r) as i32);
+                        if si < 0 || sj < 0 || si >= N as i32 || sj >= N as i32 {
+                            continue;
+                        }
+                        let h = self.top[sj as usize * N + si as usize].max(0.0);
+                        let rise = (h - h0) / (r * CELL);
+                        occ += wgt * (rise * 0.7).clamp(0.0, 1.0);
+                    }
+                }
+                ao[k] = (255.0 * (1.0 - occ / 8.0 * 0.85)) as u8;
+            }
+        }
+        self.ao = ao;
+    }
+
+    fn pack(&mut self) {
+        self.cells = (0..N * N).map(|k| Cell { top: self.top[k], col: self.col[k], nrm: self.nrm[k], flag: self.flag[k], ao: self.ao[k] }).collect();
+    }
+
+    /// The drawn height from the packed cells, smoothly between centres.
+    #[inline]
+    pub fn ctop_at(&self, x: f32, z: f32) -> f32 {
+        let gx = (x / CELL - 0.5).clamp(0.0, N as f32 - 1.001);
+        let gz = (z / CELL - 0.5).clamp(0.0, N as f32 - 1.001);
+        let (i, j) = (gx as usize, gz as usize);
+        let (fx, fz) = (gx - i as f32, gz - j as f32);
+        let k = j * N + i;
+        let c = &self.cells;
+        let a = c[k].top;
+        let b = c[k + 1].top;
+        let cc = c[k + N].top;
+        let d = c[k + N + 1].top;
+        let ab = a + (b - a) * fx;
+        let cd = cc + (d - cc) * fx;
+        ab + (cd - ab) * fz
+    }
+
+    /// Sun visibility (0..1) at a point, smoothly between shadow cells.
+    #[inline]
+    pub fn sh_at(&self, x: f32, z: f32) -> f32 {
+        let gx = (x / SH_CELL - 0.5).clamp(0.0, SH_N as f32 - 1.001);
+        let gz = (z / SH_CELL - 0.5).clamp(0.0, SH_N as f32 - 1.001);
+        let (i, j) = (gx as usize, gz as usize);
+        let (fx, fz) = (gx - i as f32, gz - j as f32);
+        let k = j * SH_N + i;
+        let v = &self.sh;
+        let a = v[k] as f32;
+        let b = v[k + 1] as f32;
+        let c = v[k + SH_N] as f32;
+        let d = v[k + SH_N + 1] as f32;
+        let ab = a + (b - a) * fx;
+        let cd = c + (d - c) * fx;
+        (ab + (cd - ab) * fz) * (1.0 / 255.0)
+    }
+
+    /// Ambient occlusion (0..1) at a cell.
+    #[inline]
+    pub fn ao_k(&self, k: usize) -> f32 {
+        self.ao[k] as f32 * (1.0 / 255.0)
+    }
+
+    /// The sun's shadows for shadow rows j0..j1, into `out` (the
+    /// `sh_next` grid; rows are disjoint, so strips may run on several
+    /// cores at once).
+    pub fn shadow_rows(&self, sun: [f32; 3], out: *mut u8, j0: usize, j1: usize) {
+        let hl = sqrtf(sun[0] * sun[0] + sun[2] * sun[2]).max(1e-4);
+        let (sx, sz) = (sun[0] / hl, sun[2] / hl);
+        let slope = (sun[1] / hl).max(0.04);
+        for j in j0..j1.min(SH_N) {
+            for i in 0..SH_N {
+                let (x, z) = ((i as f32 + 0.5) * SH_CELL, (j as f32 + 0.5) * SH_CELL);
+                let k0 = Self::idx(x, z);
+                // the ground under a crown is shaded by its own crown
+                let h0 = if self.flag[k0] & F_TREE != 0 { self.top[k0] - 0.3 } else { self.top[k0].max(0.0) + 0.05 };
+                let mut vis = 1.0f32;
+                let mut d = 0.7f32;
+                while d < 34.0 {
+                    let need = h0 + slope * d;
+                    if need > 26.0 {
+                        break;
+                    }
+                    let h = self.top[Self::idx(x + sx * d, z + sz * d)];
+                    if h > need {
+                        vis = vis.min(1.0 - ((h - need) / 1.2).min(1.0));
+                        if vis <= 0.0 {
+                            break;
+                        }
+                    }
+                    d += 0.45 + d * 0.04;
+                }
+                unsafe { *out.add(j * SH_N + i) = (vis.max(0.0) * 255.0) as u8 };
+            }
+        }
     }
 
     fn normals(&mut self) {

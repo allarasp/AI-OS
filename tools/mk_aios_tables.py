@@ -31,6 +31,7 @@ DESC = {
     "dev": "the remote development service on port 7700 (on/off) [on]",
     "dev_token": "the pairing token of the development service (secret: never show it)",
     "game_mouse": "how fast the mouse turns in the games (Core Breach, Alexi talu, Alexi kalapüük), 1-10, or off for no mouse look [5]",
+    "game_cores": "while a game window is in front the AI cores help draw it and background learning pauses (questions are still answered); off keeps the game on one core (on/off) [on]",
     "fish_test": "test keys in Alexi kalapüük: F7 jumps to the next place (Shift: +3 hours), F8 +3 hours, F9 a bite now, F10 the shop, F11 +100 kr, F12 finishes the task (on/off) [off]",
     "farm_test": "test keys in Alexi talu: F7 jumps to the next place (Shift: next day), F8 skips to evening/night/morning, F9 puts a monster in front, F10 opens the shops, F11 the giant zombie (Shift: a disguised skinwalker), F12 finishes the task (on/off) [off]",
     "home_city": "the home city for weather and local time [Tallinn]",
