@@ -198,7 +198,21 @@ pub fn terrain(fr: &mut Frame, w: &World, cam: &Cam, env: &Env, sky: &Sky) {
                 break;
             }
             let k = World::idx(wx, wz);
-            let ht = if z < 70.0 { w.top_at(wx, wz) } else { w.top[k] };
+            // near reeds are single stalks with water between them
+            let mut stalk = 0u32;
+            let ht = if w.flag[k] & F_REED != 0 && z < 45.0 {
+                let h = hash((wx * 7.0) as i32, (wz * 7.0) as i32, 23);
+                if h % 3 == 0 {
+                    stalk = h | 1;
+                    w.top[k] * (0.55 + ((h >> 8) & 255) as f32 * (0.6 / 255.0))
+                } else {
+                    w.gnd[k]
+                }
+            } else if z < 70.0 {
+                w.top_at(wx, wz)
+            } else {
+                w.top[k]
+            };
             let top = if ht < 0.0 { 0.0 } else { ht };
             let rowf = hor - (top - ey) * f / z;
             if rowf < ybuf as f32 {
@@ -223,6 +237,9 @@ pub fn terrain(fr: &mut Frame, w: &World, cam: &Cam, env: &Env, sky: &Sky) {
                         warm = q * q * lantern;
                     }
                     let mut col = w.col[k];
+                    if stalk != 0 {
+                        col = mixc(0x5a8a30, 0xb8ac60, ((stalk >> 16) & 255) as f32 / 255.0);
+                    }
                     if z < 16.0 {
                         let h = hash((wx * 5.0) as i32, (wz * 5.0) as i32, 17);
                         col = mulc(col, 0.9 + (h & 255) as f32 * (0.2 / 255.0));
@@ -241,7 +258,8 @@ pub fn terrain(fr: &mut Frame, w: &World, cam: &Cam, env: &Env, sky: &Sky) {
                                 k2 *= 0.8;
                             }
                             let ll = l * k2;
-                            let mut p = lit(col, ll * env.tint[0] + warm, ll * env.tint[1] + warm * 0.75, ll * env.tint[2] + warm * 0.45);
+                            let cc = if stalk & 6 == 0 && hr > ht - 0.2 { 0x4a2e1a } else { col };
+                            let mut p = lit(cc, ll * env.tint[0] + warm, ll * env.tint[1] + warm * 0.75, ll * env.tint[2] + warm * 0.45);
                             p = mixc(p, env.fogc, fg);
                             let i = (r * fw + c) as usize;
                             fr.buf[i] = p;

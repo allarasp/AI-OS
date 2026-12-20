@@ -680,10 +680,7 @@ impl Lake {
             }
             let (c, s) = (cosf(self.byaw), sinf(self.byaw));
             let (nx, nz) = (self.bx + c * self.bv * dt, self.bz + s * self.bv * dt);
-            let sg = if self.bv < 0.0 { -1.0 } else { 1.0 };
-        let bow = (nx + c * 1.8 * sg, nz + s * 1.8 * sg);
-            let free = |w: &World, x: f32, z: f32| w.gnd_at(x, z) < -0.3 && w.top_at(x, z) < 0.05 && !w.decks.iter().any(|d| d.has(x, z, 0.4));
-            if free(&self.w, nx, nz) && free(&self.w, bow.0, bow.1) {
+            if self.boat_ok(self.bx, self.bz, nx, nz) {
                 self.bx = nx;
                 self.bz = nz;
             } else {
@@ -746,6 +743,34 @@ impl Lake {
             self.y = gh;
             self.vy = 0.0;
         }
+    }
+
+    /// How badly the hull at (x, z) touches land: the blocked points of
+    /// the bow, the middle and the stern, and how shallow they are.
+    fn hull(&self, x: f32, z: f32) -> (u32, f32) {
+        let (c, s) = (cosf(self.byaw), sinf(self.byaw));
+        let mut n = 0;
+        let mut g = 0.0;
+        for o in [-1.7f32, 0.0, 1.8] {
+            let (px, pz) = (x + c * o, z + s * o);
+            if !self.w.boat_free(px, pz) {
+                n += 1;
+            }
+            g += self.w.gnd_at(px, pz);
+        }
+        (n, g)
+    }
+
+    /// May the boat move from (x0, z0) to (x1, z1)? Always into open
+    /// water, and when it is stuck already, in any way that does not make
+    /// it worse (so it can back off, turn away or slide along the shore).
+    fn boat_ok(&self, x0: f32, z0: f32, x1: f32, z1: f32) -> bool {
+        let (n1, g1) = self.hull(x1, z1);
+        if n1 == 0 {
+            return true;
+        }
+        let (n0, g0) = self.hull(x0, z0);
+        n1 < n0 || n1 == n0 && g1 < g0 - 1e-4
     }
 
     fn on_deck(&self) -> bool {

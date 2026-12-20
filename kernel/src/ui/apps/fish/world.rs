@@ -267,6 +267,17 @@ impl World {
         Some(if self.flag[k] & F_ROCK != 0 { self.top[k].max(g) } else { g.max(-0.3) })
     }
 
+    /// Can the boat's hull be here? Deep enough water, no rock or island
+    /// above the water, no dock; reeds bend aside.
+    pub fn boat_free(&self, x: f32, z: f32) -> bool {
+        if x < 3.0 || z < 3.0 || x > SIZE - 3.0 || z > SIZE - 3.0 {
+            return false;
+        }
+        let k = Self::idx(x, z);
+        let reed = self.flag[k] & F_REED != 0;
+        self.gnd_at(x, z) < -0.3 && (reed || self.top[k] < 0.05) && !self.decks.iter().any(|d| d.has(x, z, 0.4))
+    }
+
     pub fn place(&self, k: usize) -> (f32, f32) {
         (self.places[k].x, self.places[k].z)
     }
@@ -489,7 +500,10 @@ impl World {
                 }
             }
         }
-        // reeds and water lilies
+        // reeds and water lilies (none by the docks: the boat and the
+        // casts need open water there)
+        let (iix, iiz) = w.shore_along(ISL1.0, ISL1.1 + 40.0, 0.0, -1.0);
+        let open = [(282.0 - 9.0, zs_shop - 28.0, 282.0 + 9.0, zs_shop + 4.0), (214.0 - 7.0, zs_sauna - 14.0, 214.0 + 7.0, zs_sauna + 3.0), (iix - 7.0, iiz - 3.0, iix + 7.0, iiz + 16.0)];
         for j in 0..N {
             for i in 0..N {
                 let k = j * N + i;
@@ -498,6 +512,9 @@ impl World {
                     continue;
                 }
                 let (x, z) = ((i as f32 + 0.5) * CELL, (j as f32 + 0.5) * CELL);
+                if open.iter().any(|o| x > o.0 && x < o.2 && z > o.1 && z < o.3) {
+                    continue;
+                }
                 let bay = w.flag[k] & F_BAY != 0;
                 let reedy = bay || fbm(x / 25.0, z / 25.0, 2, 61) > 0.63;
                 if g > -1.2 && reedy && fbm(x / 8.0, z / 8.0, 2, 62) > 0.47 {
