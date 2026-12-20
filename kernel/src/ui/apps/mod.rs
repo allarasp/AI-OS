@@ -6,6 +6,7 @@ pub mod calc;
 pub mod circuits;
 pub mod editor;
 pub mod farm;
+pub mod fish;
 pub mod files;
 pub mod learning;
 pub mod monitor;

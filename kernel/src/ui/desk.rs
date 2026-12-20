@@ -13,7 +13,7 @@
 //! straight onto the framebuffer, so moving it costs two small rectangle
 //! copies instead of a frame.
 
-use super::apps::{breach::Breach, farm::Farm, browser::Browser, calc::Calc, circuits::Circuits, editor::Editor, files::Files, learning::Learning, monitor::Monitor, paint::Paint, settings::Settings, sheet::Sheet};
+use super::apps::{breach::Breach, farm::Farm, fish::Lake, browser::Browser, calc::Calc, circuits::Circuits, editor::Editor, files::Files, learning::Learning, monitor::Monitor, paint::Paint, settings::Settings, sheet::Sheet};
 use super::theme::*;
 use super::{shell, Console, Entry, FileDrag, Surface};
 use crate::gfx::{mix, rgb, Canvas, Color, Screen, Size};
@@ -48,9 +48,10 @@ pub enum AppId {
     Learning,
     Breach,
     Farm,
+    Fish,
 }
 
-const DOCK: [(AppId, &str); 13] = [(AppId::Console, "Juku"), (AppId::Browser, "Browser"), (AppId::Files, "Files"), (AppId::Notes, "Notes"), (AppId::Sheets, "Sheets"), (AppId::Paint, "Paint"), (AppId::Calc, "Calculator"), (AppId::Circuits, "Circuits (game)"), (AppId::Monitor, "Monitor"), (AppId::Learning, "Learning Center"), (AppId::Settings, "Settings"), (AppId::Breach, "Core Breach (game)"), (AppId::Farm, "Alexi talu (game)")];
+const DOCK: [(AppId, &str); 14] = [(AppId::Console, "Juku"), (AppId::Browser, "Browser"), (AppId::Files, "Files"), (AppId::Notes, "Notes"), (AppId::Sheets, "Sheets"), (AppId::Paint, "Paint"), (AppId::Calc, "Calculator"), (AppId::Circuits, "Circuits (game)"), (AppId::Monitor, "Monitor"), (AppId::Learning, "Learning Center"), (AppId::Settings, "Settings"), (AppId::Breach, "Core Breach (game)"), (AppId::Farm, "Alexi talu (game)"), (AppId::Fish, "Alexi kalapüük (game)")];
 
 /// Requests from apps to the desktop (open another app, ...).
 pub enum DeskReq {
@@ -276,6 +277,7 @@ impl App {
             AppId::Learning => ((aw - 900.min(aw - 24)) / 2, ay + 8, 900.min(aw - 24), ah - 16),
             AppId::Breach => ((aw - 960.min(aw - 24)) / 2, ay + 8, 960.min(aw - 24), (ah - 16).min(680)),
             AppId::Farm => ((aw - 1000.min(aw - 24)) / 2, ay + 8, 1000.min(aw - 24), (ah - 16).min(700)),
+            AppId::Fish => ((aw - 1040.min(aw - 24)) / 2, ay + 8, 1040.min(aw - 24), (ah - 16).min(720)),
         }
     }
 
@@ -301,6 +303,7 @@ impl App {
             AppId::Learning => Content::App(Box::new(Learning::new())),
             AppId::Breach => Content::App(Box::new(Breach::new())),
             AppId::Farm => Content::App(Box::new(Farm::new())),
+            AppId::Fish => Content::App(Box::new(Lake::new())),
             AppId::Paint => {
                 let (_, _, w, h) = self.default_rect(AppId::Paint);
                 Content::App(Box::new(Paint::new(w - 2 - 76 - 20, h - TITLE_H - 1 - 26 - 18)))
@@ -1154,6 +1157,23 @@ impl App {
                     cv.fill(cx + 5, cy - 1, 11, 2, c);
                     cv.fill(cx - 1, cy - 15, 2, 11, c);
                     cv.fill(cx - 1, cy + 5, 2, 11, c);
+                }
+                AppId::Fish => {
+                    // a fish jumping out of a lake at sunset, a rod above
+                    cv.round_rect(x + 8, y + 8, w - 16, h - 16, 6, rgb(0xf0, 0x9a, 0x58));
+                    cv.fill(x + 10, y + h / 2 + 4, w - 20, h / 2 - 14, rgb(0x1e, 0x5a, 0x8a));
+                    cv.circle(x + w / 2, y + h / 2 + 2, 7, rgb(0xff, 0xe0, 0x90));
+                    cv.fill(x + 10, y + h / 2 + 4, w - 20, 2, rgb(0x6a, 0xa8, 0xd8));
+                    let (fx, fy) = (x + w / 2 - 2, y + h / 2 + 10);
+                    for k in 0..7 {
+                        cv.fill(fx - 8 + k, fy - k / 2, 14 - k, 2 + k / 2, rgb(0xd0, 0xd8, 0xe0));
+                    }
+                    cv.fill(fx - 12, fy - 3, 4, 6, rgb(0xd0, 0xd8, 0xe0));
+                    cv.fill(fx + 3, fy - 2, 2, 2, rgb(0x10, 0x10, 0x10));
+                    cv.line(x + 12, y + h - 14, x + w - 14, y + 12, rgb(0x5a, 0x3a, 0x20));
+                    cv.line(x + 13, y + h - 14, x + w - 13, y + 12, rgb(0x5a, 0x3a, 0x20));
+                    cv.line(x + w - 14, y + 12, x + w - 12, y + h / 2 + 6, rgb(0xf0, 0xf0, 0xf0));
+                    cv.circle(x + w - 12, y + h / 2 + 6, 2, rgb(0xe0, 0x20, 0x20));
                 }
                 AppId::Farm => {
                     // a red barn on a green field under the night sky

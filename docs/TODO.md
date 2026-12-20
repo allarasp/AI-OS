@@ -262,6 +262,11 @@ How it is kept (see CLAUDE.md):
   claimed cores for short UI jobs first. (The wheat field, the disguised
   skinwalker, the blood-moon boss night and the smithy were done the same
   day.)
+- **Alexi kalapüük: more** (2026-12-20): the game shipped with 11 fish, a
+  boat, shop, tasks and the boss. Ideas the son may ask for next: weather
+  (rain rings, wind waves, fog mornings), ice fishing in winter, a
+  fishing contest with Ants, a trophy wall in the cabin, net fishing for
+  bait. Rendering shares the one-core limit of Alexi talu (above).
 - **Remote keys**: `tools/aios keys` sends F1-F12 as '\ue011'..'\ue01c'
   (2026-12-20); the arrow codes were garbled before that day (the shell
   passed real characters, which were re-read as Latin-1): fixed in the tool.

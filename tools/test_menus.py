@@ -67,7 +67,7 @@ time.sleep(0.4)
 print("shot:", vm.shot("02-power-menu"))
 keys("esc")
 # Files via the dock (index 1 of 9)
-n, tile, gap = 13, 48, 12
+n, tile, gap = 14, 48, 12
 x0 = (W - (n * tile + (n - 1) * gap + 28)) // 2 + 14
 click(x0 + 2 * (tile + gap) + 24, H - 64 + 8 + 24)
 time.sleep(0.8)

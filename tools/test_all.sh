@@ -15,6 +15,7 @@ run python3 tools/test_sheet.py
 run python3 tools/test_menus.py
 run python3 tools/test_game.py
 run python3 tools/test_farm.py
+run python3 tools/test_fish.py
 run python3 tools/test_browser.py
 run python3 tools/test_sound.py
 run python3 tools/test_llm.py

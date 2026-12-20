@@ -251,6 +251,25 @@ the EliteDesk:
   to play. The save file: Juku may read it on request, **never** writes it.
   Juku does not play the game.
 
+### Alexi kalapüük, the fishing game (2026-12-20)
+- **Teach**: what it is (a first-person fishing game in Estonian at a
+  forest lake: fish from the shore, the docks or the rowing boat, sell
+  the catch to fisherman Ants, buy baits, lures, rods, reels, line, fish
+  boxes, a motor, an echo sounder and a lantern), how to open it (dock,
+  `open kala`, also "kalapüük"/"fishing"), the controls (hold and let go
+  to cast, click on the bite, hold to reel, let go when the tension is
+  red), where and when each fish bites (the fish book K has a tip for
+  each), Ants's 12 tasks ending with the giant catfish Vana Säga in the
+  deep hole at night, and that sleeping in the cabin and every morning
+  save the game (/aios/games/kala.sav). In the manual.
+- **Settings**: `game_mouse` as for Core Breach: **allowed** on request.
+  `fish_test` (test keys F7 places, F8 +3 hours, F9 a bite now, F10 the
+  shop, F11 +100 kr, F12 finishes the task): **ask the user** first (it
+  gives free money and fish); it is for testing.
+- **Tools**: `open` with the app name only: **allowed** when the user asks
+  to play. The save file: Juku may read it on request, **never** writes it.
+  Juku does not play the game.
+
 ### Learning Center, episodes and the exam
 - **Teach**: what the Learning Center shows, `llm episodes`, how learning
   is gated, Juku's exam (`llm exam`: every learned version is tested on

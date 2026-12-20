@@ -502,6 +502,7 @@ pub fn run(line: &str) -> Outcome {
                 "circuits" => Some(AppId::Circuits),
                 "core breach" | "breach" | "game" | "shooter" | "doom" => Some(AppId::Breach),
                 "alexi talu" | "talu" | "farm" | "farm game" | "alex" => Some(AppId::Farm),
+                "alexi kalapüük" | "kalapüük" | "kala" | "kalad" | "fishing" | "fish" | "fishing game" | "kalapuuk" => Some(AppId::Fish),
                 "learning" | "learning center" | "learn" => Some(AppId::Learning),
                 "juku" | "console" => Some(AppId::Console),
                 _ => None,
