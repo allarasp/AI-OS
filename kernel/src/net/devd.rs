@@ -456,6 +456,8 @@ async fn keys(t: &str) {
             '\u{e001}' => Key::Down,
             '\u{e002}' => Key::Left,
             '\u{e003}' => Key::Right,
+            // and F1-F12 ('\ue011'..'\ue01c')
+            '\u{e011}'..='\u{e01c}' => Key::F((c as u32 - 0xe010) as u8),
             c => Key::Char(c),
         };
         // other control characters are Ctrl+letter (\x13 = Ctrl+S)

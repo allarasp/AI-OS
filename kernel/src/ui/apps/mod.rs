@@ -5,6 +5,7 @@ pub mod browser;
 pub mod calc;
 pub mod circuits;
 pub mod editor;
+pub mod farm;
 pub mod files;
 pub mod learning;
 pub mod monitor;

@@ -292,7 +292,10 @@ def main(argv):
         print(k.req("MODEL").decode())
     elif cmd == "keys":
         k = connect(args)
-        k.req("KEYS", " ".join(args).encode().decode("unicode_escape"))
+        # escapes like \n and \ue000 are decoded; characters beyond Latin-1
+        # (also ones the shell already turned into real characters) become
+        # escapes first, so UTF-8 bytes are never read as Latin-1
+        k.req("KEYS", " ".join(args).encode("latin-1", "backslashreplace").decode("unicode_escape"))
     elif cmd == "put":
         # put <local file> <remote path or folder/>
         src, dst = args[0], args[1]

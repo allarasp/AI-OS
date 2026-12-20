@@ -50,7 +50,8 @@ AI-OS switches the plane to 1600x900 at boot (`drivers/igfx.rs`, `gpu`). Usually
   and passed the regression suite: a broken disk image needs a USB reflash.
 - UI testing: `tools/aios run "tap X Y"` clicks at screen coordinates (take
   a `shot` first to find them); `tools/aios keys` types into the focused
-  window, with `\ue000`-`\ue003` for the arrow keys up/down/left/right.
+  window, with `\ue000`-`\ue003` for the arrow keys up/down/left/right and
+  `\ue011`-`\ue01c` for F1-F12.
 - Wi-Fi: AI-OS joins the saved network by itself 3 s after boot (also after
   each `make deploy`; the old kernel stops the card first). `wifi uplink
   test N` moves the main stack to Wi-Fi for N s (the Ethernet address goes

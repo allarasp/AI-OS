@@ -225,6 +225,22 @@ the EliteDesk:
 - **Tools**: `open` with the app name only: **allowed** when the user asks
   to play. Juku does not play it and reads nothing from it.
 
+### Alexi talu, the farm game (2026-12-20)
+- **Teach**: what it is (a first-person block-world farm game in Estonian:
+  feed and water cows, sheep and chickens, build fences and sheds, sell
+  milk, eggs and wool; at night zombies and skinwalkers come from the old
+  house and Alex defends the animals; dynamite on the dark stone in the
+  old house's cellar wins), how to open it (dock, `open talu`, also
+  "farm"/"alex"), the controls and that the bed and every morning save
+  the game (/aios/games/talu.sav). In the manual.
+- **Settings**: `game_mouse` as for Core Breach: **allowed** on request.
+  `farm_test` (test keys F8 time, F9 a monster, F10 the shop): **ask the
+  user** first (it lets a player skip the night and spawn monsters for
+  coins); it is for testing.
+- **Tools**: `open` with the app name only: **allowed** when the user asks
+  to play. The save file: Juku may read it on request, **never** writes it.
+  Juku does not play the game.
+
 ### Learning Center, episodes and the exam
 - **Teach**: what the Learning Center shows, `llm episodes`, how learning
   is gated, Juku's exam (`llm exam`: every learned version is tested on
