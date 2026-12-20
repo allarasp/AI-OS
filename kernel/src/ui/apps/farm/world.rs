@@ -48,9 +48,21 @@ pub const MOSSY: u8 = 32;
 pub const DLEAVES: u8 = 33;
 pub const ROOF2: u8 = 34;
 pub const CHEST_O: u8 = 35;
-pub const NB: usize = 36;
+pub const WHEAT0: u8 = 36;
+pub const WHEAT1: u8 = 37;
+pub const WHEAT2: u8 = 38;
+pub const WHEAT3: u8 = 39;
+pub const FARMLAND: u8 = 40;
+pub const FARMW: u8 = 41;
+pub const LADDER: u8 = 42;
+pub const GRAVE: u8 = 43;
+pub const IRONFENCE: u8 = 44;
+pub const TRAP: u8 = 45;
+pub const ANVIL: u8 = 46;
+pub const FORGE: u8 = 47;
+pub const NB: usize = 48;
 
-// extra textures (top faces)
+// extra textures (top faces, parts of shaped blocks)
 const T_GRASS_TOP: usize = NB;
 const T_LOG_TOP: usize = NB + 1;
 const T_HAY_TOP: usize = NB + 2;
@@ -64,7 +76,20 @@ const T_TABLE_TOP: usize = NB + 9;
 const T_FENCE_TOP: usize = NB + 10;
 const T_LAMP_TOP: usize = NB + 11;
 const T_CHEST_O_TOP: usize = NB + 12;
-pub const NT: usize = NB + 13;
+const T_POST: usize = NB + 13;
+const T_DOOR_UP: usize = NB + 14;
+const T_IRON: usize = NB + 15;
+const T_BARS: usize = NB + 16;
+const T_PILLOW: usize = NB + 17;
+const T_FARM_TOP: usize = NB + 18;
+const T_FARMW_TOP: usize = NB + 19;
+const T_TRAP_TOP: usize = NB + 20;
+const T_FORGE_TOP: usize = NB + 21;
+const T_WATER_IN: usize = NB + 22;
+const T_HAY_IN: usize = NB + 23;
+const T_BED_SIDE: usize = NB + 24;
+const T_GRAVE_TOP: usize = NB + 25;
+pub const NT: usize = NB + 26;
 
 /// A transparent texel (rays pass through it).
 pub const TR: u32 = 0x0100_0000;
@@ -73,20 +98,32 @@ pub const TR: u32 = 0x0100_0000;
 /// 1.5 high: nobody jumps over them except skinwalkers.
 pub fn coll_h(b: u8) -> f32 {
     match b {
-        AIR | WATER | GATE_O | DOOR_O => 0.0,
-        FENCE | GATE => 1.5,
+        AIR | WATER | GATE_O | DOOR_O | WHEAT0 | WHEAT1 | WHEAT2 | WHEAT3 | LADDER | TRAP => 0.0,
+        FENCE | GATE | IRONFENCE => 1.5,
+        TROUGH | TROUGH_W | MANGER | MANGER_F => 0.75,
+        BED => 0.5625,
+        CHEST | CHEST_O | ANVIL => 0.875,
         _ => 1.0,
     }
 }
 
+/// Drawn from parts (boxes smaller than the block), not as a cube.
+pub fn shaped(b: u8) -> bool {
+    matches!(
+        b,
+        FENCE | GATE | GATE_O | DOOR | DOOR_O | LAMP | TROUGH | TROUGH_W | MANGER | MANGER_F | CHEST | CHEST_O | BED | TABLE | WHEAT0 | WHEAT1 | WHEAT2 | WHEAT3 | LADDER | GRAVE | IRONFENCE | TRAP | ANVIL
+    )
+}
+
 /// Blocks light.
 pub fn opaque(b: u8) -> bool {
-    !matches!(b, AIR | WATER | GLASS | FENCE | GATE | GATE_O | DOOR_O | LEAVES | DLEAVES | LAMP | TABLE)
+    !shaped(b) && !matches!(b, AIR | WATER | GLASS | LEAVES | DLEAVES)
 }
 
 pub fn emit(b: u8) -> u8 {
     match b {
         LAMP => 15,
+        FORGE => 13,
         DARK => 10,
         _ => 0,
     }
@@ -94,18 +131,19 @@ pub fn emit(b: u8) -> u8 {
 
 /// Drawn at full brightness.
 pub fn emissive(b: u8) -> bool {
-    matches!(b, LAMP | DARK)
+    matches!(b, LAMP | DARK | FORGE)
 }
 
 /// How much a monster must hit a block to break it (0: never).
 pub fn monster_hp(b: u8) -> f32 {
     match b {
         FENCE | GATE | GATE_O => 25.0,
+        IRONFENCE => 110.0,
         PLANKS => 45.0,
         OLDWOOD => 30.0,
         COBBLE => 140.0,
         DOOR | DOOR_O => 50.0,
-        LAMP => 15.0,
+        LAMP | LADDER => 15.0,
         TROUGH | TROUGH_W | MANGER | MANGER_F => 25.0,
         GLASS => 10.0,
         HAY | TABLE => 20.0,
@@ -136,6 +174,11 @@ pub fn tex_of(b: u8, face: u8) -> usize {
         (FENCE | GATE | GATE_O, 1 | 2) => T_FENCE_TOP,
         (DOOR | DOOR_O, 1 | 2) => PLANKS as usize,
         (LAMP, 1 | 2) => T_LAMP_TOP,
+        (FARMLAND, 1) => T_FARM_TOP,
+        (FARMW, 1) => T_FARMW_TOP,
+        (FARMLAND | FARMW, _) => DIRT as usize,
+        (FORGE, 1) => T_FORGE_TOP,
+        (FORGE, 2) => COBBLE as usize,
         _ => b as usize,
     }
 }
@@ -285,67 +328,157 @@ fn texel(id: usize, x: i32, y: i32) -> u32 {
                 TR
             }
         }
-        x_ if x_ == FENCE as usize => {
-            if (6..10).contains(&x) || (3..6).contains(&y) || (9..12).contains(&y) {
-                var(c3(150, 114, 70), nz(x, y, 33, 10) + if (6..10).contains(&x) { 0 } else { -12 })
-            } else {
-                TR
-            }
+        // rails: horizontal grain
+        x_ if x_ == FENCE as usize || x_ == GATE as usize || x_ == GATE_O as usize => {
+            let base = if id == FENCE as usize { c3(150, 114, 70) } else { c3(170, 130, 80) };
+            var(base, nz(x / 5, y, 33, 8) + if y % 3 == 0 { -10 } else { 0 })
         }
+        // posts and legs: vertical grain
+        T_POST => var(c3(138, 102, 60), nz(x, y / 5, 34, 7) + if x % 4 == 0 { -16 } else { 0 }),
         T_FENCE_TOP => {
-            if (6..10).contains(&x) && (6..10).contains(&y) {
-                c3(170, 134, 86)
-            } else {
-                TR
-            }
+            let (dx, dy) = (x as f32 - 7.5, y as f32 - 7.5);
+            let r = libm::sqrtf(dx * dx + dy * dy) as i32;
+            var(c3(176, 140, 90), if r % 3 == 0 { -14 } else { 0 })
         }
-        x_ if x_ == GATE as usize => {
-            if x < 2 || x > 13 || (3..6).contains(&y) || (9..12).contains(&y) || (x - y).abs() <= 1 {
-                var(c3(176, 134, 82), nz(x, y, 34, 10))
-            } else {
-                TR
-            }
-        }
-        x_ if x_ == GATE_O as usize => {
-            if x < 2 || x > 13 {
-                var(c3(176, 134, 82), nz(x, y, 34, 10))
-            } else {
-                TR
-            }
-        }
-        x_ if x_ == DOOR as usize => {
-            if (11..14).contains(&x) && (7..10).contains(&y) {
+        // the lower half of a door: boards, a brace, the handle
+        x_ if x_ == DOOR as usize || x_ == DOOR_O as usize => {
+            if (12..14).contains(&x) && (1..4).contains(&y) {
                 c3(40, 40, 44)
-            } else if x == 0 || x == 15 || x % 5 == 4 {
-                c3(96, 70, 40)
+            } else if x == 0 || x == 15 || y == 15 {
+                c3(90, 64, 36)
+            } else if (x - (15 - y)).abs() <= 1 && (2..14).contains(&x) {
+                var(c3(116, 84, 48), nz(x, y, 35, 5))
+            } else if x % 4 == 3 {
+                c3(104, 76, 42)
             } else {
-                var(c3(140, 102, 60), nz(x, y / 3, 35, 8))
+                var(c3(146, 108, 64), nz(x, y / 3, 35, 8))
             }
         }
-        x_ if x_ == DOOR_O as usize => {
-            if x < 2 {
-                c3(120, 88, 50)
+        // the upper half: a small window
+        T_DOOR_UP => {
+            if x == 0 || x == 15 || y == 0 {
+                c3(90, 64, 36)
+            } else if (3..13).contains(&x) && (3..10).contains(&y) {
+                if x == 3 || x == 12 || y == 3 || y == 9 || x == 7 || x == 8 || y == 6 {
+                    c3(96, 70, 40)
+                } else {
+                    var(c3(150, 190, 214), if x + y == 9 || x + y == 10 { 40 } else { 0 })
+                }
+            } else if x % 4 == 3 {
+                c3(104, 76, 42)
+            } else {
+                var(c3(146, 108, 64), nz(x, y / 3, 36, 8))
+            }
+        }
+        T_IRON => var(c3(74, 76, 84), nz(x, y, 37, 6) + if (x + y) % 7 == 0 { 18 } else { 0 }),
+        T_BARS => {
+            if x % 4 == 1 || x % 4 == 2 || y == 1 || y == 2 || y == 13 || y == 14 {
+                var(c3(64, 66, 74), if x % 4 == 1 { 16 } else { 0 })
             } else {
                 TR
+            }
+        }
+        T_PILLOW => var(c3(236, 236, 230), nz(x, y, 47, 6)),
+        T_BED_SIDE => {
+            if y < 11 {
+                var(c3(176, 40, 40), nz(x, y, 46, 8) + if y == 10 { -30 } else { 0 })
+            } else {
+                planks(x, y, c3(150, 112, 66), 45)
+            }
+        }
+        T_FARM_TOP | T_FARMW_TOP => {
+            let base = if id == T_FARM_TOP { c3(112, 78, 50) } else { c3(72, 50, 34) };
+            var(base, nz(x, y, 56, 9) + if y % 4 == 0 { -22 } else if y % 4 == 2 { 8 } else { 0 })
+        }
+        T_TRAP_TOP => {
+            let (dx, dy) = (x as f32 - 7.5, y as f32 - 7.5);
+            let r = libm::sqrtf(dx * dx + dy * dy);
+            if r < 2.2 {
+                c3(150, 120, 60)
+            } else if r > 4.2 && r < 5.8 && (x + y) % 2 == 0 {
+                c3(200, 204, 212)
+            } else if r > 5.8 {
+                c3(84, 86, 94)
+            } else {
+                c3(56, 58, 64)
+            }
+        }
+        x_ if x_ == FORGE as usize => {
+            if (4..12).contains(&x) && (7..15).contains(&y) {
+                match hash(x, y, 57) % 4 {
+                    0 => c3(255, 230, 120),
+                    1 => c3(255, 140, 30),
+                    _ => c3(220, 80, 20),
+                }
+            } else {
+                stones(x, y, c3(50, 46, 44), c3(96, 90, 86), 58)
+            }
+        }
+        T_FORGE_TOP => {
+            if (4..12).contains(&x) && (4..12).contains(&y) {
+                if hash(x, y, 59) % 3 == 0 {
+                    c3(255, 200, 80)
+                } else {
+                    c3(200, 60, 16)
+                }
+            } else {
+                stones(x, y, c3(50, 46, 44), c3(96, 90, 86), 60)
+            }
+        }
+        T_WATER_IN => {
+            if (x * 3 + y * 5) % 11 == 0 {
+                c3(110, 160, 240)
+            } else {
+                var(c3(52, 100, 206), nz(x, y, 61, 8))
+            }
+        }
+        T_HAY_IN => var(c3(214, 186, 88), nz(x + y, x - y, 62, 22)),
+        x_ if x_ == GRAVE as usize => {
+            if ((7..9).contains(&x) && (4..12).contains(&y)) || ((5..11).contains(&x) && (6..8).contains(&y)) {
+                c3(70, 70, 76)
+            } else if hash(x / 2, y / 2, 63) % 5 == 0 {
+                var(c3(90, 116, 70), nz(x, y, 64, 10))
+            } else {
+                var(c3(128, 128, 134), nz(x, y, 65, 10))
+            }
+        }
+        T_GRAVE_TOP => var(c3(132, 132, 138), nz(x, y, 66, 10)),
+        x_ if x_ == LADDER as usize => {
+            if (2..4).contains(&x) || (12..14).contains(&x) {
+                var(c3(128, 94, 56), nz(x, y / 4, 67, 6))
+            } else if y % 4 == 1 {
+                var(c3(150, 112, 66), nz(x, y, 68, 6))
+            } else {
+                TR
+            }
+        }
+        x_ if (WHEAT0 as usize..=WHEAT3 as usize).contains(&x_) => {
+            let stage = (id - WHEAT0 as usize) as i32;
+            if hash(x, 0, 69) % 3 == 0 {
+                return TR;
+            }
+            let top = [12, 8, 4, 1][stage as usize] + (hash(x, 1, 70) % 3) as i32;
+            if y < top {
+                TR
+            } else if stage == 3 && y < top + 5 {
+                if (x + y) % 2 == 0 {
+                    c3(196, 150, 50)
+                } else {
+                    c3(232, 196, 90)
+                }
+            } else {
+                let c = [c3(84, 168, 52), c3(96, 160, 48), c3(160, 176, 64), c3(208, 178, 76)][stage as usize];
+                var(c, nz(x, y, 71, 10))
             }
         }
         x_ if x_ == LAMP as usize => {
-            let inside = (3..13).contains(&x) && (2..14).contains(&y);
-            if !inside {
-                TR
-            } else if x == 3 || x == 12 || y == 2 || y == 13 || x == 7 {
+            if x == 4 || x == 11 || y == 6 || y == 15 || x == 8 {
                 c3(52, 50, 54)
             } else {
                 c3(255, 214 + (hash(x, y, 36) % 30) as i32, 120)
             }
         }
-        T_LAMP_TOP => {
-            if (4..12).contains(&x) && (4..12).contains(&y) {
-                c3(52, 50, 54)
-            } else {
-                TR
-            }
-        }
+        T_LAMP_TOP => var(c3(56, 54, 58), nz(x, y, 72, 6)),
         x_ if x_ == TROUGH as usize => planks(x, y, c3(120, 92, 56), 37),
         T_TROUGH_TOP | T_TROUGH_W_TOP | T_MANGER_TOP | T_MANGER_F_TOP => {
             if x < 2 || x > 13 || y < 2 || y > 13 {
@@ -403,13 +536,7 @@ fn texel(id: usize, x: i32, y: i32) -> u32 {
                 var(c3(176, 40, 40), nz(x, y, 46, 8))
             }
         }
-        T_BED_TOP => {
-            if y < 5 {
-                var(c3(236, 236, 236), nz(x, y, 47, 6))
-            } else {
-                var(c3(176, 40, 40), nz(x, y, 48, 8))
-            }
-        }
+        T_BED_TOP => var(c3(176, 40, 40), nz(x, y, 48, 8) + if x == 1 || x == 14 { -26 } else { 0 }),
         x_ if x_ == TABLE as usize => {
             if x < 3 || x > 12 || y < 3 {
                 planks(x, y, c3(140, 104, 62), 49)
@@ -459,6 +586,298 @@ pub fn make_tex() -> Vec<[u32; 256]> {
         v.push(t);
     }
     v
+}
+
+// ---------------------------------------------------------------- shaped blocks
+
+/// One box of a shaped block, in block units (0..1 inside the cell).
+#[derive(Clone, Copy)]
+pub struct Sp {
+    pub lo: [f32; 3],
+    pub hi: [f32; 3],
+    pub side: u16,
+    pub top: u16,
+    pub glow: bool,
+}
+
+pub const MAXP: usize = 12;
+
+pub struct Parts {
+    pub n: usize,
+    pub p: [Sp; MAXP],
+}
+
+impl Parts {
+    pub fn new() -> Parts {
+        Parts { n: 0, p: [Sp { lo: [0.0; 3], hi: [0.0; 3], side: 0, top: 0, glow: false }; MAXP] }
+    }
+
+    /// A box in sixteenths of a block.
+    #[allow(clippy::too_many_arguments)]
+    fn add(&mut self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, side: usize, top: usize, glow: bool) {
+        if self.n < MAXP {
+            let f = |v: i32| v as f32 / 16.0;
+            self.p[self.n] = Sp { lo: [f(x0), f(y0), f(z0)], hi: [f(x1), f(y1), f(z1)], side: side as u16, top: top as u16, glow };
+            self.n += 1;
+        }
+    }
+
+    /// A box given along an axis: a (along), c (across); along x or z.
+    #[allow(clippy::too_many_arguments)]
+    fn ax(&mut self, along_x: bool, a0: i32, a1: i32, y0: i32, y1: i32, c0: i32, c1: i32, side: usize, top: usize) {
+        if along_x {
+            self.add(a0, y0, c0, a1, y1, c1, side, top, false);
+        } else {
+            self.add(c0, y0, a0, c1, y1, a1, side, top, false);
+        }
+    }
+}
+
+fn fence_link(n: u8) -> bool {
+    matches!(n, FENCE | GATE | GATE_O | IRONFENCE) || (opaque(n) && !matches!(n, GRASS | DIRT | STONE | GRAVEL | SAND | FARMLAND | FARMW | BEDROCK))
+}
+
+fn is_door(n: u8) -> bool {
+    matches!(n, DOOR | DOOR_O)
+}
+
+/// The boxes a shaped block is made of; `nb(dx, dy, dz)` gives the
+/// neighbouring blocks (fences join, doors turn with their wall).
+pub fn shape(b: u8, nb: &dyn Fn(i32, i32, i32) -> u8, out: &mut Parts) {
+    out.n = 0;
+    let wood = FENCE as usize;
+    match b {
+        FENCE => {
+            out.add(6, 0, 6, 10, 16, 10, T_POST, T_FENCE_TOP, false);
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                if fence_link(nb(dx, 0, dz)) {
+                    let (a0, a1) = if dx + dz > 0 { (10, 16) } else { (0, 6) };
+                    for (y0, y1) in [(6, 9), (12, 15)] {
+                        out.ax(dx != 0, a0, a1, y0, y1, 7, 9, wood, T_FENCE_TOP);
+                    }
+                }
+            }
+        }
+        IRONFENCE => {
+            out.add(7, 0, 7, 9, 16, 9, T_IRON, T_IRON, false);
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                if fence_link(nb(dx, 0, dz)) {
+                    let (a0, a1) = if dx + dz > 0 { (9, 16) } else { (0, 7) };
+                    out.ax(dx != 0, a0, a1, 0, 16, 7, 9, T_BARS, T_IRON);
+                }
+            }
+        }
+        GATE | GATE_O => {
+            let along_x = fence_link(nb(1, 0, 0)) || fence_link(nb(-1, 0, 0)) || !(fence_link(nb(0, 0, 1)) || fence_link(nb(0, 0, -1)));
+            let g = GATE as usize;
+            if b == GATE {
+                out.ax(along_x, 0, 2, 4, 16, 7, 9, T_POST, T_FENCE_TOP);
+                out.ax(along_x, 14, 16, 4, 16, 7, 9, T_POST, T_FENCE_TOP);
+                out.ax(along_x, 2, 14, 6, 9, 7, 9, g, T_FENCE_TOP);
+                out.ax(along_x, 2, 14, 12, 15, 7, 9, g, T_FENCE_TOP);
+                out.ax(along_x, 7, 9, 9, 12, 7, 9, g, T_FENCE_TOP);
+            } else {
+                // both wings swung open against the posts
+                for (a0, a1) in [(0, 2), (14, 16)] {
+                    out.ax(along_x, a0, a1, 4, 16, 14, 16, T_POST, T_FENCE_TOP);
+                    out.ax(along_x, a0, a1, 6, 9, 7, 14, g, T_FENCE_TOP);
+                    out.ax(along_x, a0, a1, 12, 15, 7, 14, g, T_FENCE_TOP);
+                }
+            }
+        }
+        DOOR | DOOR_O => {
+            let along_x = opaque(nb(1, 0, 0)) || opaque(nb(-1, 0, 0)) || is_door(nb(1, 0, 0)) || is_door(nb(-1, 0, 0));
+            let t = if is_door(nb(0, -1, 0)) { T_DOOR_UP } else { DOOR as usize };
+            if b == DOOR {
+                out.ax(along_x, 0, 16, 0, 16, 0, 3, t, PLANKS as usize);
+            } else {
+                // hinged on the side away from its partner (double doors)
+                let partner_lo = if along_x { is_door(nb(-1, 0, 0)) } else { is_door(nb(0, 0, -1)) };
+                let (a0, a1) = if partner_lo { (13, 16) } else { (0, 3) };
+                out.ax(along_x, a0, a1, 0, 16, 0, 16, t, PLANKS as usize);
+            }
+        }
+        LAMP => {
+            let l = LAMP as usize;
+            if nb(0, -1, 0) == AIR {
+                out.add(7, 12, 7, 9, 16, 9, T_IRON, T_IRON, false);
+                out.add(3, 10, 3, 13, 12, 13, T_LAMP_TOP, T_LAMP_TOP, false);
+                out.add(4, 2, 4, 12, 10, 12, l, T_LAMP_TOP, true);
+                out.add(5, 1, 5, 11, 2, 11, T_IRON, T_IRON, false);
+            } else {
+                out.add(4, 0, 4, 12, 9, 12, l, T_LAMP_TOP, true);
+                out.add(3, 9, 3, 13, 11, 13, T_LAMP_TOP, T_LAMP_TOP, false);
+                out.add(6, 11, 6, 10, 13, 10, T_IRON, T_IRON, false);
+            }
+        }
+        TROUGH | TROUGH_W | MANGER | MANGER_F => {
+            let manger = matches!(b, MANGER | MANGER_F);
+            let (y0, side) = if manger { (5, MANGER as usize) } else { (0, TROUGH as usize) };
+            let top = TROUGH as usize;
+            if manger {
+                for (x, z) in [(2, 2), (12, 2), (2, 12), (12, 12)] {
+                    out.add(x, 0, z, x + 2, 5, z + 2, T_POST, T_POST, false);
+                }
+            }
+            out.add(1, y0, 1, 15, y0 + 2, 15, side, top, false);
+            out.add(1, y0, 1, 3, 12, 15, side, top, false);
+            out.add(13, y0, 1, 15, 12, 15, side, top, false);
+            out.add(3, y0, 1, 13, 12, 3, side, top, false);
+            out.add(3, y0, 13, 13, 12, 15, side, top, false);
+            if b == TROUGH_W {
+                out.add(3, 2, 3, 13, 9, 13, T_WATER_IN, T_WATER_IN, false);
+            }
+            if b == MANGER_F {
+                out.add(3, 7, 3, 13, 11, 13, T_HAY_IN, T_HAY_IN, false);
+            }
+        }
+        CHEST => out.add(1, 0, 1, 15, 14, 15, CHEST as usize, T_CHEST_TOP, false),
+        CHEST_O => {
+            out.add(1, 0, 1, 15, 12, 15, CHEST as usize, T_CHEST_O_TOP, false);
+            out.add(1, 12, 13, 15, 16, 15, T_CHEST_TOP, T_CHEST_TOP, false);
+        }
+        BED => {
+            out.add(0, 2, 0, 16, 9, 16, T_BED_SIDE, T_BED_TOP, false);
+            for (x, z) in [(0, 0), (14, 0), (0, 14), (14, 14)] {
+                out.add(x, 0, z, x + 2, 2, z + 2, T_POST, T_POST, false);
+            }
+            if nb(0, 0, -1) == BED {
+                out.add(2, 9, 10, 14, 11, 15, T_PILLOW, T_PILLOW, false);
+            } else if nb(-1, 0, 0) == BED {
+                out.add(10, 9, 2, 15, 11, 14, T_PILLOW, T_PILLOW, false);
+            }
+        }
+        TABLE => {
+            out.add(0, 13, 0, 16, 16, 16, T_TABLE_TOP, T_TABLE_TOP, false);
+            for (x, z) in [(1, 1), (13, 1), (1, 13), (13, 13)] {
+                out.add(x, 0, z, x + 2, 13, z + 2, T_POST, T_POST, false);
+            }
+        }
+        WHEAT0 | WHEAT1 | WHEAT2 | WHEAT3 => {
+            let t = b as usize;
+            for c in [3, 12] {
+                out.add(c, 0, 0, c + 1, 16, 16, t, t, false);
+                out.add(0, 0, c, 16, 16, c + 1, t, t, false);
+            }
+        }
+        LADDER => {
+            // on the wall it leans on: the one side that is solid, looking
+            // down the ladder if more are (where it goes through a floor)
+            let l = LADDER as usize;
+            let sides = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+            let mut pick: Option<(i32, i32)> = None;
+            let mut first: Option<(i32, i32)> = None;
+            let mut dy = 0;
+            while dy > -8 && (dy == 0 || nb(0, dy, 0) == LADDER) {
+                let mut n = 0;
+                let mut one = (0, 0);
+                for &(dx, dz) in sides.iter() {
+                    if opaque(nb(dx, dy, dz)) {
+                        n += 1;
+                        one = (dx, dz);
+                    }
+                }
+                if n == 1 {
+                    pick = Some(one);
+                    break;
+                }
+                if n > 0 && first.is_none() {
+                    first = Some(one);
+                }
+                dy -= 1;
+            }
+            match pick.or(first).unwrap_or((0, 1)) {
+                (1, _) => out.add(15, 0, 0, 16, 16, 16, l, l, false),
+                (-1, _) => out.add(0, 0, 0, 1, 16, 16, l, l, false),
+                (_, -1) => out.add(0, 0, 0, 16, 16, 1, l, l, false),
+                _ => out.add(0, 0, 15, 16, 16, 16, l, l, false),
+            }
+        }
+        GRAVE => {
+            out.add(2, 0, 4, 14, 2, 12, MOSSY as usize, MOSSY as usize, false);
+            out.add(3, 2, 6, 13, 13, 10, GRAVE as usize, T_GRAVE_TOP, false);
+        }
+        TRAP => out.add(2, 0, 2, 14, 2, 14, T_IRON, T_TRAP_TOP, false),
+        ANVIL => {
+            out.add(3, 0, 4, 13, 4, 12, T_IRON, T_IRON, false);
+            out.add(5, 4, 6, 11, 9, 10, T_IRON, T_IRON, false);
+            out.add(1, 9, 5, 15, 14, 11, T_IRON, T_IRON, false);
+        }
+        _ => out.add(0, 0, 0, 16, 16, 16, b as usize, tex_of(b, 1), false),
+    }
+}
+
+/// The shape of a block standing alone (the hotbar icons): fences and
+/// gates joined left and right, doors in a wall, ladders on a wall.
+pub fn icon_shape(b: u8, out: &mut Parts) {
+    let nb = |dx: i32, dy: i32, dz: i32| -> u8 {
+        match b {
+            FENCE | IRONFENCE | GATE if dz == 0 && dy == 0 && dx != 0 => FENCE,
+            DOOR if dz == 0 && dy == 0 && dx != 0 => COBBLE,
+            LADDER if dz == 1 => COBBLE,
+            LAMP if dy == -1 => LOG,
+            _ => AIR,
+        }
+    };
+    shape(b, &nb, out);
+}
+
+/// The shape of the block at a cell of the world.
+pub fn shape_at(w: &World, x: i32, y: i32, z: i32, b: u8, out: &mut Parts) {
+    let nb = |dx: i32, dy: i32, dz: i32| w.get(x + dx, y + dy, z + dz);
+    shape(b, &nb, out);
+}
+
+/// A ray's first hit on the parts of the block at `cell`: distance, the
+/// face (axis, normal sign), the texel and whether the part glows.
+/// `solid`: see-through texels count as hits too (aiming at a fence).
+pub fn hit_parts(ps: &Parts, tex: &[[u32; 256]], cell: [i32; 3], o: &[f32; 3], d: &[f32; 3], solid: bool) -> Option<(f32, usize, i32, u32, bool)> {
+    let mut best: Option<(f32, usize, i32, u32, bool)> = None;
+    for p in &ps.p[..ps.n] {
+        let (mut t0, mut t1, mut ax) = (0.0f32, f32::MAX, 3usize);
+        let mut ok = true;
+        for a in 0..3 {
+            let lo = cell[a] as f32 + p.lo[a];
+            let hi = cell[a] as f32 + p.hi[a];
+            if d[a].abs() < 1e-9 {
+                if o[a] < lo || o[a] > hi {
+                    ok = false;
+                    break;
+                }
+                continue;
+            }
+            let (mut ta, mut tb) = ((lo - o[a]) / d[a], (hi - o[a]) / d[a]);
+            if ta > tb {
+                core::mem::swap(&mut ta, &mut tb);
+            }
+            if ta > t0 {
+                t0 = ta;
+                ax = a;
+            }
+            t1 = t1.min(tb);
+            if t0 > t1 {
+                ok = false;
+                break;
+            }
+        }
+        if !ok || ax == 3 || best.is_some_and(|b| t0 >= b.0) {
+            continue;
+        }
+        let l = |a: usize| ((o[a] + d[a] * t0) - cell[a] as f32).clamp(0.0, 0.999);
+        let (u, v) = match ax {
+            0 => (l(2), 1.0 - l(1)),
+            1 => (l(0), l(2)),
+            _ => (l(0), 1.0 - l(1)),
+        };
+        let t = if ax == 1 { p.top } else { p.side } as usize;
+        let c = tex[t][((v * 16.0) as usize).min(15) * 16 + ((u * 16.0) as usize).min(15)];
+        if c == TR && !solid {
+            continue;
+        }
+        let sign = if d[ax] > 0.0 { -1 } else { 1 };
+        best = Some((t0, ax, sign, c, p.glow));
+    }
+    best
 }
 
 pub struct World {
@@ -606,7 +1025,7 @@ pub struct Zone {
     pub z1: i32,
 }
 
-pub const ZONES: [Zone; 9] = [
+pub const ZONES: [Zone; 14] = [
     Zone { name: "Kodu", x0: 14, z0: 76, x1: 22, z1: 84 },
     Zone { name: "Kaev", x0: 18, z0: 69, x1: 22, z1: 73 },
     Zone { name: "Laut", x0: 30, z0: 88, x1: 40, z1: 98 },
@@ -616,17 +1035,32 @@ pub const ZONES: [Zone; 9] = [
     Zone { name: "Jahionn", x0: 99, z0: 38, x1: 105, z1: 44 },
     Zone { name: "Vana maja", x0: 104, z0: 92, x1: 116, z1: 104 },
     Zone { name: "Tiik", x0: 2, z0: 47, x1: 14, z1: 58 },
+    Zone { name: "Põld", x0: 6, z0: 88, x1: 18, z1: 100 },
+    Zone { name: "Ait", x0: 7, z0: 103, x1: 13, z1: 108 },
+    Zone { name: "Sepikoda", x0: 58, z0: 38, x1: 66, z1: 45 },
+    Zone { name: "Vahitorn", x0: 55, z0: 68, x1: 59, z1: 72 },
+    Zone { name: "Kalmistu", x0: 14, z0: 18, x1: 28, z1: 30 },
 ];
 
-pub const SHOP: usize = 4;
 pub const BARN: usize = 2;
+pub const SHOP: usize = 4;
+pub const NEIGHBOUR: usize = 5;
+pub const HUNTER: usize = 6;
 pub const OLD_HOUSE: usize = 7;
+pub const FIELD: usize = 9;
+pub const SMITHY: usize = 11;
+pub const TOWER: usize = 12;
+pub const GRAVEYARD: usize = 13;
 
 /// Where Alex wakes up (the bed at home).
 pub const BED_SPOT: (f32, f32) = (18.5, 80.5);
 /// Where monsters come out (in the old house, by the cellar).
 pub const MONSTER_SPOT: (f32, f32) = (108.5, 100.5);
+/// The second door of the night (from night 3): the graveyard.
+pub const GRAVE_SPOT: (f32, f32) = (21.5, 24.5);
 pub const KEEPER_SPOT: (f32, f32) = (76.5, 19.5);
+pub const MALLE_SPOT: (f32, f32) = (51.5, 27.5);
+pub const SMITH_SPOT: (f32, f32) = (63.5, 42.5);
 /// Animals go here for the night.
 pub const BARN_SPOT: (f32, f32) = (35.5, 93.5);
 /// Bought animals appear here.
@@ -635,13 +1069,13 @@ pub const PEN_SPOT: (f32, f32) = (40.5, 79.5);
 pub const DARK_AT: (i32, i32, i32) = (110, 3, 99);
 
 /// Chests: position and what is inside (loot id).
-pub const CHESTS: [(i32, i32, i32, u8); 4] = [(21, G, 77, 0), (47, G, 23, 1), (100, G, 43, 2), (107, 3, 101, 3)];
+pub const CHESTS: [(i32, i32, i32, u8); 6] = [(21, G, 77, 0), (47, G, 23, 1), (100, G, 43, 2), (107, 3, 101, 3), (12, G, 107, 4), (15, G, 29, 5)];
 
 /// Troughs (0) and mangers (1) that are there from the start.
 pub const FEEDERS: [(i32, i32, i32, u8); 6] = [(43, G, 86, 0), (44, G, 86, 0), (46, G, 86, 1), (47, G, 86, 1), (31, G, 95, 0), (31, G, 92, 1)];
 
 /// Gravel trails (from, to), 3 wide.
-const TRAILS: [(i32, i32, i32, i32); 13] = [
+const TRAILS: [(i32, i32, i32, i32); 19] = [
     (40, 63, 40, 34),
     (40, 34, 102, 34),
     (76, 29, 76, 34),
@@ -655,7 +1089,16 @@ const TRAILS: [(i32, i32, i32, i32); 13] = [
     (20, 74, 24, 74),
     (24, 74, 24, 79),
     (40, 63, 40, 63),
+    // added with the field, the smithy, the tower and the graveyard
+    (40, 34, 40, 24),
+    (40, 24, 29, 24),
+    (62, 35, 62, 37),
+    (24, 80, 24, 92),
+    (24, 92, 19, 92),
+    (57, 73, 57, 74),
 ];
+/// The first trail of the second map version.
+const TRAILS_V2: usize = 13;
 
 fn smooth_noise(x: i32, z: i32, cell: i32, s: u32) -> f32 {
     let (gx, gz) = (x.div_euclid(cell), z.div_euclid(cell));
@@ -726,6 +1169,153 @@ impl Gen {
             }
             k += 1;
         }
+    }
+
+    /// Flat grass and nothing above it (old maps: room for new places).
+    fn clear(&mut self, x0: i32, z0: i32, x1: i32, z1: i32) {
+        for z in z0.max(1)..=z1.min(WZ - 2) {
+            for x in x0.max(1)..=x1.min(WX - 2) {
+                for y in G..WY {
+                    self.w.set(x, y, z, AIR);
+                }
+                if !matches!(self.w.get(x, G - 1, z), WATER) {
+                    self.w.set(x, G - 1, z, GRASS);
+                    for y in G - 4..G - 1 {
+                        self.w.set(x, y, z, DIRT);
+                    }
+                }
+            }
+        }
+    }
+
+    fn trail(&mut self, t: (i32, i32, i32, i32)) {
+        let (x0, z0, x1, z1) = t;
+        for z in z0.min(z1) - 1..=z0.max(z1) + 1 {
+            for x in x0.min(x1) - 1..=x0.max(x1) + 1 {
+                if self.w.get(x, G - 1, z) == GRASS && hash(x, z, 60) % 9 != 0 {
+                    self.w.set(x, G - 1, z, GRAVEL);
+                }
+            }
+        }
+    }
+
+    /// The places of the second map version: the wheat field and the
+    /// granary, the smithy, the watchtower and the graveyard.
+    fn add_v2(&mut self) {
+        for z in &ZONES[FIELD..] {
+            self.clear(z.x0 - 1, z.z0 - 1, z.x1 + 1, z.z1 + 1);
+        }
+        for &t in &TRAILS[TRAILS_V2..] {
+            let (x0, z0, x1, z1) = t;
+            self.clear(x0.min(x1) - 1, z0.min(z1) - 1, x0.max(x1) + 1, z0.max(z1) + 1);
+        }
+        for &t in &TRAILS[TRAILS_V2..] {
+            self.trail(t);
+        }
+        // the field: fence around, farmland, a ditch of water, wheat on
+        // the west half
+        for x in 6..=18 {
+            self.w.set(x, G, 88, FENCE);
+            self.w.set(x, G, 100, FENCE);
+        }
+        for z in 88..=100 {
+            self.w.set(6, G, z, FENCE);
+            self.w.set(18, G, z, FENCE);
+        }
+        self.w.set(18, G, 92, GATE);
+        self.w.set(10, G, 100, GATE);
+        for z in 89..=99 {
+            for x in 7..=17 {
+                if x == 12 {
+                    self.w.set(x, G - 1, z, WATER);
+                    self.w.set(x, G - 2, z, WATER);
+                    self.w.set(x, G - 3, z, SAND);
+                } else {
+                    self.w.set(x, G - 1, z, FARMLAND);
+                    if x < 12 {
+                        self.w.set(x, G, z, WHEAT0 + (hash(x, z, 80) % 4) as u8);
+                    }
+                }
+            }
+        }
+        // the granary
+        self.house(7, 103, 13, 108, 3, PLANKS, PLANKS, ROOF, PLANKS, LOG);
+        self.door(10, 103, DOOR);
+        self.w.set(7, G + 1, 105, GLASS);
+        self.w.set(13, G + 1, 105, GLASS);
+        for &(x, y, z) in &[(8, G, 107), (8, G, 106), (8, G + 1, 107), (9, G, 107)] {
+            self.w.set(x, y, z, HAY);
+        }
+        self.w.set(12, G, 107, CHEST);
+        // the smithy: a forge with its chimney, an anvil
+        self.house(58, 38, 66, 45, 4, COBBLE, PLANKS, ROOF2, COBBLE, LOG);
+        self.door(62, 38, DOOR);
+        for &(x, z) in &[(58, 41), (66, 41), (60, 45), (64, 45)] {
+            self.w.set(x, G + 1, z, GLASS);
+        }
+        self.w.set(59, G, 43, FORGE);
+        self.w.set(59, G, 44, FORGE);
+        for y in G + 1..G + 11 {
+            self.w.set(59, y, 43, COBBLE);
+            self.w.set(59, y, 44, COBBLE);
+        }
+        self.w.set(61, G, 43, ANVIL);
+        self.w.set(65, G, 44, TABLE);
+        self.w.set(62, G + 3, 41, LAMP);
+        self.lamp_post(60, 36);
+        // the watchtower: four posts and a ladder up to a platform with a
+        // railing and a roof
+        for &(x, z) in &[(56, 69), (57, 69), (58, 69), (56, 71), (58, 71)] {
+            for y in G..G + 5 {
+                self.w.set(x, y, z, LOG);
+            }
+        }
+        for y in G..G + 5 {
+            self.w.set(57, y, 70, LADDER);
+        }
+        self.w.fill(55, G + 5, 68, 59, G + 5, 72, PLANKS);
+        self.w.set(57, G + 5, 70, AIR);
+        for x in 55..=59 {
+            for z in 68..=72 {
+                let corner = (x == 55 || x == 59) && (z == 68 || z == 72);
+                let edge = x == 55 || x == 59 || z == 68 || z == 72;
+                if corner {
+                    for y in G + 6..G + 9 {
+                        self.w.set(x, y, z, LOG);
+                    }
+                } else if edge {
+                    self.w.set(x, G + 6, z, FENCE);
+                }
+            }
+        }
+        self.w.fill(54, G + 9, 67, 60, G + 9, 73, ROOF);
+        self.w.set(57, G + 8, 70, LAMP);
+        // the graveyard: a low stone wall, graves, a dead tree
+        for x in 14..=28 {
+            for z in [18, 30] {
+                self.w.set(x, G, z, if hash(x, z, 81) % 3 == 0 { MOSSY } else { COBBLE });
+            }
+        }
+        for z in 18..=30 {
+            for x in [14, 28] {
+                self.w.set(x, G, z, if hash(x, z, 82) % 3 == 0 { MOSSY } else { COBBLE });
+            }
+        }
+        self.w.set(28, G, 24, GATE);
+        for x in [17, 20, 23, 26] {
+            for z in [20, 22, 26, 28] {
+                if hash(x, z, 83) % 5 != 0 {
+                    self.w.set(x, G, z, GRAVE);
+                }
+            }
+        }
+        for y in G..G + 5 {
+            self.w.set(16, y, 24, LOG);
+        }
+        self.w.set(15, G + 3, 24, LOG);
+        self.w.set(17, G + 4, 24, LOG);
+        self.w.set(17, G + 4, 25, LOG);
+        self.w.set(15, G, 29, CHEST);
     }
 
     fn door(&mut self, x: i32, z: i32, b: u8) {
@@ -970,6 +1560,7 @@ pub fn generate() -> World {
     g.w.set(DARK_AT.0, DARK_AT.1 + 1, DARK_AT.2, DARK);
     g.w.set(107, 3, 101, CHEST);
     g.w.set(108, G, 94, TABLE);
+    g.add_v2();
     // trees: dark spruce forest around the old house and in the north-east,
     // a ring at the map's edge, oaks here and there
     let mut seed = 0x9e37_79b9u32;
@@ -997,6 +1588,15 @@ pub fn generate() -> World {
         let spruce = (x > 86 && z > 74) || (x > 84 && z < 30) || (forest && rnd() % 3 == 0);
         g.tree(x, z, spruce, rnd());
     }
+    let mut w = g.w;
+    w.relight();
+    w
+}
+
+/// Add the places of the second map version to a map saved by the first.
+pub fn extend(w: World) -> World {
+    let mut g = Gen { w, mask: vec![false; (WX * WZ) as usize], surf: vec![G; (WX * WZ) as usize] };
+    g.add_v2();
     let mut w = g.w;
     w.relight();
     w

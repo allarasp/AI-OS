@@ -232,9 +232,19 @@ the EliteDesk:
   house and Alex defends the animals; dynamite on the dark stone in the
   old house's cellar wins), how to open it (dock, `open talu`, also
   "farm"/"alex"), the controls and that the bed and every morning save
-  the game (/aios/games/talu.sav). In the manual.
+  the game (/aios/games/talu.sav). Since the second version: the
+  neighbour Malle gives 16 tasks one after another (shown top left and
+  blinking on the map), the wheat field (seeds in slot 8, water the
+  farmland, harvest ripe wheat for feed), the smith Priidu (weapon and
+  axe upgrades, an iron helmet, iron fences, bear traps), the watchtower
+  with a ladder, the graveyard (zombies rise there from night 3), every
+  5th night a blood moon with the giant zombie, and from day 2 a
+  skinwalker that hides among the sheep at dusk (red eyes; hit it before
+  night). Old saves load and get the new places. In the manual.
 - **Settings**: `game_mouse` as for Core Breach: **allowed** on request.
-  `farm_test` (test keys F8 time, F9 a monster, F10 the shop): **ask the
+  `farm_test` (test keys F7 places/next day, F8 time, F9 a monster, F10
+  the shops, F11 the giant or a disguised skinwalker, F12 finishes the
+  task): **ask the
   user** first (it lets a player skip the night and spawn monsters for
   coins); it is for testing.
 - **Tools**: `open` with the app name only: **allowed** when the user asks

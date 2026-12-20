@@ -29,6 +29,12 @@ pub const NO: usize = 22;
 pub const HEAL: usize = 23;
 pub const PICK: usize = 24;
 pub const FUSE: usize = 25;
+pub const SNAP: usize = 26;
+pub const ROAR: usize = 27;
+pub const CLANG: usize = 28;
+pub const RUSTLE: usize = 29;
+pub const MAGIC: usize = 30;
+pub const TASK: usize = 31;
 
 pub fn make_sounds() -> Vec<Vec<(i16, i16)>> {
     const R: f32 = 48000.0;
@@ -181,5 +187,36 @@ pub fn make_sounds() -> Vec<Vec<(i16, i16)>> {
     v.push(to(cat(a, b)));
     // FUSE
     v.push(to(synth(0.8, 1.0, 1.0, 3, 0.6, 0.25, 0.8)));
+    // SNAP: a trap shuts
+    let a = synth(0.06, 1.0, 1.0, 3, 0.7, 0.9, 30.0);
+    let b = synth(0.25, 1400.0, 900.0, 1, 0.3, 0.2, 14.0);
+    v.push(to(mixv(a, b)));
+    // ROAR: the giant
+    let a = synth(1.3, 90.0, 55.0, 2, 0.08, 0.8, 1.2);
+    let b = synth(1.3, 1.0, 1.0, 3, 0.05, 0.4, 1.5);
+    let c = synth(1.3, 135.0, 80.0, 1, 0.05, 0.3, 1.2);
+    v.push(to(mixv(mixv(a, b), c)));
+    // CLANG: hammer on the anvil, twice
+    let mut cl = Vec::new();
+    for _ in 0..2 {
+        let a = synth(0.22, 1760.0, 1750.0, 0, 1.0, 0.3, 14.0);
+        let b = synth(0.22, 2637.0, 2630.0, 0, 1.0, 0.18, 18.0);
+        let c = synth(0.05, 1.0, 1.0, 3, 0.6, 0.3, 50.0);
+        cl = cat(cl, mixv(mixv(a, b), c));
+        cl = cat(cl, silence(0.08));
+    }
+    v.push(to(cl));
+    // RUSTLE: wheat cut
+    v.push(to(synth(0.3, 1.0, 1.0, 3, 0.7, 0.3, 9.0)));
+    // MAGIC: a skin falls off
+    let a = synth(0.7, 1200.0, 200.0, 2, 0.3, 0.3, 2.5);
+    let b = synth(0.7, 1.0, 1.0, 3, 0.15, 0.3, 3.0);
+    v.push(to(mixv(a, b)));
+    // TASK: a little tune
+    let mut t = Vec::new();
+    for f in [523.0f32, 659.0, 784.0, 1046.0] {
+        t = cat(t, synth(0.11, f, f, 0, 1.0, 0.3, 4.0));
+    }
+    v.push(to(t));
     v
 }

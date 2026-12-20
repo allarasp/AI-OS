@@ -30,6 +30,7 @@ pub(super) struct Env {
     moon: [f32; 3],
     stars: bool,
     water: u32,
+    moon_c: u32,
     lut: [u16; 64],
     ytop: i32,
 }
@@ -83,6 +84,8 @@ impl Farm {
             *v = (powf(0.84, 15.0 - l).max(0.035) * 256.0) as u16;
         }
         let night = self.st != St::Title && dl < 0.5;
+        let blood = self.blood && self.st != St::Title;
+        let (sky_top, sky_hor) = if blood { (lerp_c(sky_top, 0x3a0608, 0.7), lerp_c(sky_hor, 0x5a1010, 0.7)) } else { (sky_top, sky_hor) };
         Env {
             sky_top,
             sky_hor,
@@ -95,6 +98,7 @@ impl Farm {
             moon,
             stars: night,
             water: lerp_c(0x0c1830, 0x3060c0, dl),
+            moon_c: if blood { 0xe03020 } else { 0xdcdcea },
             lut,
             ytop: G + 14,
         }
@@ -110,6 +114,7 @@ impl Farm {
             let tex = &self.tex;
             let buf = &mut self.buf;
             let zb = &mut self.zb;
+            let mut ps = Parts::new();
             for py in 0..vh {
                 let v = (cam.cy - py as f32 - 0.5) / cam.focal;
                 let base = [cam.f[0] + cam.u[0] * v, cam.f[1] + cam.u[1] * v, cam.f[2] + cam.u[2] * v];
@@ -117,7 +122,7 @@ impl Farm {
                 for px in 0..vw {
                     let u = (px as f32 + 0.5 - cam.cx) / cam.focal;
                     let d = [base[0] + cam.r[0] * u, base[1] + cam.r[1] * u, base[2] + cam.r[2] * u];
-                    let (c, t) = trace(w, tex, &cam.e, &d, &env);
+                    let (c, t) = trace(w, tex, &cam.e, &d, &env, &mut ps);
                     buf[row + px as usize] = c;
                     zb[row + px as usize] = t;
                 }
@@ -195,7 +200,10 @@ fn sky(env: &Env, d: &[f32; 3]) -> u32 {
     if env.stars {
         let dm = n[0] * env.moon[0] + n[1] * env.moon[1] + n[2] * env.moon[2];
         if dm > 0.9985 {
-            return 0xdcdcea;
+            return env.moon_c;
+        }
+        if dm > 0.996 && env.moon_c != 0xdcdcea {
+            c = lerp_c(c, env.moon_c, (dm - 0.996) / 0.0025 * 0.5);
         }
         if n[1] > 0.02 {
             let q = hash((n[0] * 260.0) as i32 + (n[2] * 260.0) as i32 * 1031, (n[1] * 260.0) as i32, 5);
@@ -217,7 +225,25 @@ fn fog(env: &Env, c: u32, t: f32) -> u32 {
 }
 
 /// Cast one ray: (colour, depth).
-fn trace(w: &World, tex: &[[u32; 256]], o: &[f32; 3], d: &[f32; 3], env: &Env) -> (u32, f32) {
+/// The colour of a hit on a part of a shaped block.
+#[allow(clippy::too_many_arguments)]
+fn shade_part(w: &World, env: &Env, cell: [i32; 3], h: (f32, usize, i32, u32, bool), water_t: f32) -> (u32, f32) {
+    let (t, ax, sign, c, glow) = h;
+    let br = if glow { 1.0 } else { bright(env, w.light(cell[0], cell[1], cell[2]), t) };
+    let fs = match (ax, sign) {
+        (1, 1) => 1.0,
+        (1, _) => 0.55,
+        (0, _) => 0.8,
+        _ => 0.66,
+    };
+    let mut c = shade(c, (br * fs * 256.0) as u32);
+    if water_t >= 0.0 && water_t < t {
+        c = mix(c, shade(env.water, (bright(env, w.light(cell[0], cell[1] + 1, cell[2]), t) * 300.0) as u32), 150);
+    }
+    (fog(env, c, t), t)
+}
+
+fn trace(w: &World, tex: &[[u32; 256]], o: &[f32; 3], d: &[f32; 3], env: &Env, ps: &mut Parts) -> (u32, f32) {
     let (ox, oy, oz) = (o[0], o[1], o[2]);
     let (dx, dy, dz) = (d[0], d[1], d[2]);
     let (mut ix, mut iy, mut iz) = (floorf(ox) as i32, floorf(oy) as i32, floorf(oz) as i32);
@@ -232,6 +258,14 @@ fn trace(w: &World, tex: &[[u32; 256]], o: &[f32; 3], d: &[f32; 3], env: &Env) -
     let mut tmz = if dz > 0.0 { (iz as f32 + 1.0 - oz) * tdz } else { (oz - iz as f32) * tdz };
     let mut water_t = -1.0f32;
     let maxd = env.maxd;
+    // the cell the eye is in (an open door, a ladder, wheat)
+    let b0 = w.get(ix, iy, iz);
+    if shaped(b0) {
+        shape_at(w, ix, iy, iz, b0, ps);
+        if let Some(h) = hit_parts(ps, tex, [ix, iy, iz], o, d, false) {
+            return shade_part(w, env, [ix, iy, iz], h, -1.0);
+        }
+    }
     loop {
         let axis;
         let t;
@@ -280,6 +314,13 @@ fn trace(w: &World, tex: &[[u32; 256]], o: &[f32; 3], d: &[f32; 3], env: &Env) -
                 water_t = t;
             }
             continue;
+        }
+        if shaped(b) {
+            shape_at(w, ix, iy, iz, b, ps);
+            match hit_parts(ps, tex, [ix, iy, iz], o, d, false) {
+                Some(h) => return shade_part(w, env, [ix, iy, iz], h, water_t),
+                None => continue,
+            }
         }
         let face = if axis == 1 {
             if sy < 0 {
@@ -351,6 +392,17 @@ fn model(e: &Ent, clock: f32, out: &mut Vec<Bx>) {
                 bx(out, e, [lx, 0.3, lz + sw * 0.25 * ph], [0.1, 0.3, 0.1], w, 1);
             }
         }
+        EK::Skin if e.disg => {
+            // a sheep, nearly: too long legs, too still a face, eyes that
+            // catch the light
+            let wool = 0xdcd6c8;
+            bx(out, e, [0.0, 0.95, 0.0], [0.38, 0.32, 0.52], wool, 2);
+            bx(out, e, [0.0, 1.14, 0.62], [0.17, 0.19, 0.17], 0x4a4440, 16);
+            bx(out, e, [0.0, 1.32, 0.6], [0.19, 0.06, 0.15], wool, 2);
+            for (lx, lz, ph) in [(0.2, 0.34, 1.0), (-0.2, 0.34, -1.0), (0.2, -0.34, -1.0), (-0.2, -0.34, 1.0)] {
+                bx(out, e, [lx, 0.33, lz + sw * 0.22 * ph], [0.07, 0.33, 0.07], 0x3a322c, 12);
+            }
+        }
         EK::Sheep => {
             let wool = 0xe4e0d4;
             bx(out, e, [0.0, 0.85, 0.0], [0.38, 0.32, 0.52], wool, 2);
@@ -398,6 +450,42 @@ fn model(e: &Ent, clock: f32, out: &mut Vec<Bx>) {
                 bx(out, e, [0.22 * s, 2.6, lean + 0.05], [0.08, 0.025, 0.025], 0x5a4a3a, 12);
                 bx(out, e, [0.28 * s, 2.68, lean + 0.05], [0.025, 0.06, 0.025], 0x5a4a3a, 12);
             }
+        }
+        EK::Boss => {
+            // the giant: a zombie twice as big, with a crown of bones
+            let skin = 0x4e7a54;
+            let k = 1.7;
+            let m = |v: [f32; 3]| [v[0] * k, v[1] * k, v[2] * k];
+            bx(out, e, m([0.14, 0.4, sw * 0.2]), m([0.13, 0.4, 0.13]), 0x2c2c5a, 0);
+            bx(out, e, m([-0.14, 0.4, -sw * 0.2]), m([0.13, 0.4, 0.13]), 0x2c2c5a, 0);
+            bx(out, e, m([0.0, 1.15, 0.0]), m([0.3, 0.36, 0.17]), 0x3a2a22, 11);
+            bx(out, e, m([0.4, 1.36, 0.3 + sw * 0.06]), m([0.11, 0.11, 0.36]), skin, 0);
+            bx(out, e, m([-0.4, 1.36, 0.3 - sw * 0.06]), m([0.11, 0.11, 0.36]), skin, 0);
+            bx(out, e, m([0.0, 1.74, 0.0]), m([0.25, 0.25, 0.25]), skin, 17);
+            for (x, h) in [(-0.18, 0.08), (0.0, 0.12), (0.18, 0.08)] {
+                bx(out, e, m([x, 2.06 + h * 0.5, 0.0]), m([0.04, h, 0.04]), 0xe8e0c8, 12);
+            }
+        }
+        EK::Malle => {
+            bx(out, e, [0.0, 0.45, 0.0], [0.27, 0.45, 0.2], 0x6a2a3a, 0);
+            bx(out, e, [0.0, 1.15, 0.0], [0.25, 0.32, 0.15], 0xd8c8a0, 0);
+            bx(out, e, [0.0, 0.85, 0.17], [0.2, 0.3, 0.02], 0xf0f0e8, 12);
+            bx(out, e, [0.35, 1.12, 0.0], [0.09, 0.34, 0.09], 0xd8c8a0, 0);
+            bx(out, e, [-0.35, 1.12, 0.0], [0.09, 0.34, 0.09], 0xd8c8a0, 0);
+            bx(out, e, [0.0, 1.72, 0.0], [0.23, 0.23, 0.23], 0xecc0a0, 18);
+            bx(out, e, [0.0, 1.9, -0.02], [0.26, 0.1, 0.26], 0xb02830, 12);
+        }
+        EK::Smith => {
+            bx(out, e, [0.13, 0.4, 0.0], [0.13, 0.4, 0.13], 0x3a3430, 0);
+            bx(out, e, [-0.13, 0.4, 0.0], [0.13, 0.4, 0.13], 0x3a3430, 0);
+            bx(out, e, [0.0, 1.15, 0.0], [0.3, 0.37, 0.17], 0x8a4a2a, 0);
+            bx(out, e, [0.0, 1.0, 0.18], [0.24, 0.42, 0.02], 0x4a3020, 12);
+            bx(out, e, [0.4, 1.12, 0.0], [0.11, 0.36, 0.11], 0xd8a080, 0);
+            bx(out, e, [-0.4, 1.12, 0.0], [0.11, 0.36, 0.11], 0xd8a080, 0);
+            bx(out, e, [0.0, 1.73, 0.0], [0.24, 0.24, 0.24], 0xe0a888, 19);
+            // the hammer
+            bx(out, e, [0.42, 0.78, 0.12], [0.03, 0.18, 0.03], 0x6a4a2a, 12);
+            bx(out, e, [0.42, 0.62, 0.12], [0.08, 0.05, 0.05], 0x505258, 12);
         }
         EK::Keeper => {
             bx(out, e, [0.12, 0.4, 0.0], [0.12, 0.4, 0.12], 0x5a4030, 0);
@@ -534,6 +622,48 @@ fn bpat(pat: u8, face: usize, u: f32, v: f32, col: u32) -> (u32, bool) {
             }
         }
         13 => (col, true),
+        16 => {
+            if front && eyes(0.3, 0.42) {
+                (0xff3020, true)
+            } else {
+                (var(col, (hash(qx, qy, 46) % 9) as i32 - 4), false)
+            }
+        }
+        17 => {
+            if front && eyes(0.28, 0.46) {
+                (0xffe040, true)
+            } else if front && inr(0.66, 0.84, v) && inr(0.2, 0.8, u) {
+                if qx % 2 == 0 {
+                    (0xe8e0c8, false)
+                } else {
+                    (0x200a08, false)
+                }
+            } else {
+                (var(col, (hash(qx, qy, 47) % 21) as i32 - 10), false)
+            }
+        }
+        18 => {
+            if face == 2 || face == 5 || (v < 0.3 && face != 3) {
+                (0xb02830, false)
+            } else if front && eyes(0.4, 0.52) {
+                (0x30405a, false)
+            } else if front && inr(0.7, 0.76, v) && inr(0.35, 0.65, u) {
+                (0xb05050, false)
+            } else {
+                (col, false)
+            }
+        }
+        19 => {
+            if face == 2 || (v < 0.2 && face != 3) {
+                (0x3a2a1c, false)
+            } else if front && eyes(0.3, 0.42) {
+                (0x202020, false)
+            } else if front && v > 0.55 {
+                (var(0x6a4428, (hash(qx, qy, 48) % 11) as i32 - 5), false)
+            } else {
+                (col, false)
+            }
+        }
         14 => {
             if front && qy % 2 == 0 && inr(0.2, 0.8, u) {
                 (0x5a4a3c, false)

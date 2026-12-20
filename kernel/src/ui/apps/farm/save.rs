@@ -2,6 +2,10 @@
 //! world is stored run-length coded; animals, the dog, troughs and
 //! mangers, Alex and his things as plain numbers. Monsters and coins on
 //! the ground are not kept: the game saves by day (bed, morning).
+//!
+//! Version 2 (the field, the smithy, the tower, the graveyard) adds four
+//! inventory items, the smith's upgrades and the neighbour's tasks. A
+//! version 1 save still loads: its map gets the new places built in.
 
 use super::world::*;
 use super::*;
@@ -10,7 +14,7 @@ use alloc::vec::Vec;
 
 const PATH: &str = "/aios/games/talu.sav";
 const MAGIC: &[u8; 4] = b"TALU";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 struct Wr(Vec<u8>);
 
@@ -121,6 +125,13 @@ pub(super) fn save(f: &Farm) -> Vec<u8> {
         w.f32(e.thirst);
         w.u8(e.product as u8);
     }
+    // version 2
+    w.u32(f.task as u32);
+    w.i32(f.task_n);
+    for u in f.ups.iter() {
+        w.u8(*u as u8);
+    }
+    w.u32(f.disg_day);
     w.0
 }
 
@@ -129,8 +140,9 @@ pub(super) fn load(f: &mut Farm, d: &[u8]) -> Result<(), String> {
     if r.take(4)? != MAGIC {
         return Err(String::from("see ei ole Alexi talu salvestus"));
     }
-    if r.u32()? != VERSION {
-        return Err(String::from("vana salvestuse versioon"));
+    let version = r.u32()?;
+    if version == 0 || version > VERSION {
+        return Err(String::from("tundmatu salvestuse versioon"));
     }
     f.day = r.u32()?;
     f.tod = r.f32()?;
@@ -140,7 +152,8 @@ pub(super) fn load(f: &mut Farm, d: &[u8]) -> Result<(), String> {
     f.p = Body { x: r.f32()?, y: r.f32()?, z: r.f32()?, vy: 0.0, ground: false };
     f.yaw = r.f32()?;
     f.pitch = r.f32()?;
-    for i in 0..NI {
+    f.inv = [0; NI];
+    for i in 0..if version == 1 { NI_V1 } else { NI } {
         f.inv[i] = r.i32()?;
     }
     let mut flags = [false; 9];
@@ -192,7 +205,27 @@ pub(super) fn load(f: &mut Farm, d: &[u8]) -> Result<(), String> {
         e.product = r.u8()? != 0;
         f.ents.push(e);
     }
+    if version >= 2 {
+        f.task = (r.u32()? as usize).min(tasks::TASKS.len());
+        f.task_n = r.i32()?;
+        for u in f.ups.iter_mut() {
+            *u = r.u8()? != 0;
+        }
+        f.disg_day = r.u32()?;
+    } else {
+        // the first version's map: build the new places in, hand out
+        // the new start things
+        let wd = core::mem::replace(&mut f.w, World::new());
+        f.w = extend(wd);
+        f.inv[I_SEEDS] = 6;
+        f.task = 0;
+        f.task_n = 0;
+        f.ups = [false; NUP];
+        f.disg_day = 0;
+    }
     f.add_keeper();
+    f.scan_crops();
+    f.blood = false;
     f.parts.clear();
     f.dmg.clear();
     f.spawn_z = 0;

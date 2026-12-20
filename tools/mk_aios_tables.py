@@ -31,7 +31,7 @@ DESC = {
     "dev": "the remote development service on port 7700 (on/off) [on]",
     "dev_token": "the pairing token of the development service (secret: never show it)",
     "game_mouse": "how fast the mouse turns in the games (Core Breach, Alexi talu), 1-10, or off for no mouse look [5]",
-    "farm_test": "test keys in Alexi talu: F8 skips to evening/night/morning, F9 puts a monster in front, F10 opens the shop (on/off) [off]",
+    "farm_test": "test keys in Alexi talu: F7 jumps to the next place (Shift: next day), F8 skips to evening/night/morning, F9 puts a monster in front, F10 opens the shops, F11 the giant zombie (Shift: a disguised skinwalker), F12 finishes the task (on/off) [off]",
     "home_city": "the home city for weather and local time [Tallinn]",
     "home_country": "the home country",
     "js_debug": "browser JavaScript debugging output (on/off) [off]",

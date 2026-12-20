@@ -21,6 +21,7 @@ mod hud;
 mod render;
 mod save;
 mod sound;
+mod tasks;
 mod world;
 
 use crate::gfx::{mix, Canvas};
@@ -59,7 +60,13 @@ const I_SHELLS: usize = 12;
 const I_MILK: usize = 13;
 const I_EGGS: usize = 14;
 const I_WOOL: usize = 15;
-const NI: usize = 16;
+const I_SEEDS: usize = 16;
+const I_IRONF: usize = 17;
+const I_TRAP: usize = 18;
+const I_LADDER: usize = 19;
+const NI: usize = 20;
+/// The inventory of the first save version.
+const NI_V1: usize = 16;
 
 // hotbar slots
 const S_AXE: usize = 0;
@@ -69,10 +76,11 @@ const S_FEED: usize = 3;
 const S_BUILD: usize = 4;
 const S_MED: usize = 5;
 const S_DYN: usize = 6;
-const NSLOT: usize = 7;
+const S_SEEDS: usize = 7;
+const NSLOT: usize = 8;
 
 /// Building blocks: (inventory item, block, name).
-const BUILD: [(usize, u8, &str); 8] = [
+const BUILD: [(usize, u8, &str); 11] = [
     (I_FENCE, FENCE, "Aed"),
     (I_GATE, GATE, "Värav"),
     (I_PLANKS, PLANKS, "Lauad"),
@@ -81,7 +89,18 @@ const BUILD: [(usize, u8, &str); 8] = [
     (I_LAMP, LAMP, "Lamp"),
     (I_TROUGH, TROUGH, "Küna"),
     (I_MANGER, MANGER, "Sõim"),
+    (I_IRONF, IRONFENCE, "Raudaed"),
+    (I_TRAP, TRAP, "Karupüünis"),
+    (I_LADDER, LADDER, "Redel"),
 ];
+
+// the smith's upgrades
+const UP_AXE: usize = 0;
+const UP_PISTOL: usize = 1;
+const UP_SHOTGUN: usize = 2;
+const UP_RIFLE: usize = 3;
+const UP_HELMET: usize = 4;
+const NUP: usize = 5;
 
 /// Guns: name, damage, cooldown (s), pellets, spread, ammo item.
 const GUNS: [(&str, f32, f32, u32, f32, usize); 3] = [
@@ -100,6 +119,9 @@ enum EK {
     Coin,
     Keeper,
     Dog,
+    Boss,
+    Malle,
+    Smith,
 }
 
 impl EK {
@@ -107,7 +129,11 @@ impl EK {
         matches!(self, EK::Cow | EK::Sheep | EK::Chicken)
     }
     fn monster(self) -> bool {
-        matches!(self, EK::Zombie | EK::Skin)
+        matches!(self, EK::Zombie | EK::Skin | EK::Boss)
+    }
+    /// People who stand in their houses and talk.
+    fn npc(self) -> bool {
+        matches!(self, EK::Keeper | EK::Malle | EK::Smith)
     }
     /// half width, height
     fn size(self) -> (f32, f32) {
@@ -118,8 +144,9 @@ impl EK {
             EK::Zombie => (0.3, 1.9),
             EK::Skin => (0.3, 2.45),
             EK::Coin => (0.15, 0.3),
-            EK::Keeper => (0.3, 1.85),
+            EK::Keeper | EK::Malle | EK::Smith => (0.3, 1.85),
             EK::Dog => (0.25, 0.8),
+            EK::Boss => (0.55, 3.3),
         }
     }
     fn speed(self) -> f32 {
@@ -130,6 +157,7 @@ impl EK {
             EK::Zombie => 1.6,
             EK::Skin => 4.6,
             EK::Dog => 5.0,
+            EK::Boss => 1.35,
             _ => 0.0,
         }
     }
@@ -141,6 +169,7 @@ impl EK {
             EK::Zombie => 40.0,
             EK::Skin => 70.0,
             EK::Dog => 80.0,
+            EK::Boss => 700.0,
             _ => 1.0,
         }
     }
@@ -154,6 +183,9 @@ impl EK {
             EK::Coin => "Münt",
             EK::Keeper => "Poodnik Mart",
             EK::Dog => "Koer Muri",
+            EK::Boss => "Hiidzombi",
+            EK::Malle => "Naabrinaine Malle",
+            EK::Smith => "Sepp Priidu",
         }
     }
 }
@@ -192,6 +224,10 @@ struct Ent {
     dead: bool,
     /// time without moving (monsters: unstick)
     stuck: f32,
+    /// a skinwalker that looks like a sheep (until the night)
+    disg: bool,
+    /// held by a trap (seconds left)
+    trap: f32,
 }
 
 impl Ent {
@@ -216,6 +252,8 @@ impl Ent {
             val: 0,
             dead: false,
             stuck: 0.0,
+            disg: false,
+            trap: 0.0,
         }
     }
 }
@@ -277,6 +315,7 @@ enum Buy {
     Lantern,
     Pump,
     Feeder,
+    Up(usize),
 }
 
 struct Ware {
@@ -285,14 +324,16 @@ struct Ware {
     buy: Buy,
 }
 
-const WARES: [Ware; 23] = [
+const WARES: [Ware; 25] = [
     Ware { name: "Sööt (5 kotti)", price: 10, buy: Buy::Item(I_FEED, 5) },
+    Ware { name: "Seemned (10 tk)", price: 8, buy: Buy::Item(I_SEEDS, 10) },
     Ware { name: "Aed (8 tk)", price: 12, buy: Buy::Item(I_FENCE, 8) },
     Ware { name: "Värav", price: 6, buy: Buy::Item(I_GATE, 1) },
     Ware { name: "Lauad (10 tk)", price: 15, buy: Buy::Item(I_PLANKS, 10) },
     Ware { name: "Kivid (10 tk)", price: 25, buy: Buy::Item(I_STONE, 10) },
     Ware { name: "Uks", price: 8, buy: Buy::Item(I_DOOR, 1) },
     Ware { name: "Lamp", price: 10, buy: Buy::Item(I_LAMP, 1) },
+    Ware { name: "Redel (4 tk)", price: 10, buy: Buy::Item(I_LADDER, 4) },
     Ware { name: "Küna (vesi)", price: 12, buy: Buy::Item(I_TROUGH, 1) },
     Ware { name: "Sõim (sööt)", price: 12, buy: Buy::Item(I_MANGER, 1) },
     Ware { name: "Kana", price: 15, buy: Buy::Animal(EK::Chicken) },
@@ -309,6 +350,17 @@ const WARES: [Ware; 23] = [
     Ware { name: "Automaatpump", price: 180, buy: Buy::Pump },
     Ware { name: "Söödaautomaat", price: 180, buy: Buy::Feeder },
     Ware { name: "Dünamiit", price: 400, buy: Buy::Item(I_DYN, 1) },
+];
+
+/// The smith sells upgrades, iron fences and traps.
+const SMITH_WARES: [Ware; 7] = [
+    Ware { name: "Teritatud kirves (2x tugevam)", price: 60, buy: Buy::Up(UP_AXE) },
+    Ware { name: "Püstoli täiendus (kiirem, tugevam)", price: 90, buy: Buy::Up(UP_PISTOL) },
+    Ware { name: "Haavlipüssi täiendus (12 haavlit)", price: 140, buy: Buy::Up(UP_SHOTGUN) },
+    Ware { name: "Vintpüssi sihik (+50% kahju)", price: 160, buy: Buy::Up(UP_RIFLE) },
+    Ware { name: "Raudkiiver (-25% haiget)", price: 100, buy: Buy::Up(UP_HELMET) },
+    Ware { name: "Raudaed (6 tk, väga tugev)", price: 30, buy: Buy::Item(I_IRONF, 6) },
+    Ware { name: "Karupüünis (3 tk)", price: 30, buy: Buy::Item(I_TRAP, 3) },
 ];
 
 const PRICE_MILK: i32 = 6;
@@ -357,11 +409,15 @@ pub struct Farm {
     lantern: bool,
     pump: bool,
     feeder: bool,
+    ups: [bool; NUP],
     money: i32,
     // the world's life
     ents: Vec<Ent>,
     parts: Vec<Part>,
     feeders: Vec<Feeder>,
+    /// growing wheat: position and time in its stage
+    crops: Vec<(i32, i32, i32, f32)>,
+    crop_t: f32,
     dmg: Vec<(usize, f32)>,
     chop: (usize, i32),
     walk: Vec<i8>,
@@ -376,6 +432,15 @@ pub struct Farm {
     spawn_s: u32,
     spawn_t: f32,
     dark_alive: bool,
+    /// tonight is a blood moon (every fifth night): the giant comes
+    blood: bool,
+    /// the evening a skinwalker hid among the sheep
+    disg_day: u32,
+    // the neighbour's tasks: which one, how far
+    task: usize,
+    task_n: i32,
+    /// which shop is open (0 Mart, 1 the smith)
+    shop: usize,
     dyn_t: f32,
     won_shown: bool,
     kills: u32,
@@ -413,6 +478,8 @@ pub struct Farm {
     automap: bool,
     clock: f32,
     shop_sel: usize,
+    /// the last place F7 went to (test keys)
+    tp: usize,
     sound_t: f32,
     save_info: Option<u32>,
 }
@@ -438,10 +505,13 @@ impl Farm {
             lantern: false,
             pump: false,
             feeder: false,
+            ups: [false; NUP],
             money: 0,
             ents: Vec::new(),
             parts: Vec::new(),
             feeders: Vec::new(),
+            crops: Vec::new(),
+            crop_t: 0.0,
             dmg: Vec::new(),
             chop: (usize::MAX, 0),
             walk: vec![-1; (WX * WZ) as usize],
@@ -456,6 +526,11 @@ impl Farm {
             spawn_s: 0,
             spawn_t: 0.0,
             dark_alive: true,
+            blood: false,
+            disg_day: 0,
+            task: 0,
+            task_n: 0,
+            shop: 0,
             dyn_t: 0.0,
             won_shown: false,
             kills: 0,
@@ -490,6 +565,7 @@ impl Farm {
             automap: false,
             clock: 0.0,
             shop_sel: 0,
+            tp: usize::MAX,
             sound_t: 0.0,
             save_info: save::exists(),
         };
@@ -517,10 +593,12 @@ impl Farm {
         self.inv[I_LAMP] = 2;
         self.inv[I_BULLETS] = 40;
         self.inv[I_MED] = 1;
+        self.inv[I_SEEDS] = 6;
         self.bucket = false;
         self.lantern = false;
         self.pump = false;
         self.feeder = false;
+        self.ups = [false; NUP];
         self.money = 30;
         self.ents.clear();
         self.parts.clear();
@@ -545,9 +623,14 @@ impl Farm {
         self.spawn_z = 0;
         self.spawn_s = 0;
         self.dark_alive = true;
+        self.blood = false;
+        self.disg_day = 0;
+        self.task = 0;
+        self.task_n = 0;
         self.dyn_t = 0.0;
         self.won_shown = false;
         self.kills = 0;
+        self.scan_crops();
         self.walk_dirty = true;
         self.topc_dirty = true;
         self.flow_t = 0.0;
@@ -555,10 +638,35 @@ impl Farm {
         self.zone = usize::MAX;
     }
 
+    /// The people: Mart in the shop, Malle at home, Priidu at his forge.
     fn add_keeper(&mut self) {
-        let mut k = Ent::new(EK::Keeper, KEEPER_SPOT.0, G as f32, KEEPER_SPOT.1);
-        k.a = core::f32::consts::FRAC_PI_2;
-        self.ents.push(k);
+        use core::f32::consts::{FRAC_PI_2, PI};
+        for (k, (x, z), a) in [(EK::Keeper, KEEPER_SPOT, FRAC_PI_2), (EK::Malle, MALLE_SPOT, PI), (EK::Smith, SMITH_SPOT, -FRAC_PI_2)] {
+            let mut e = Ent::new(k, x, G as f32, z);
+            e.a = a;
+            self.ents.push(e);
+        }
+    }
+
+    /// Find the growing wheat in the world (a new game, a loaded one).
+    fn scan_crops(&mut self) {
+        self.crops.clear();
+        for y in G - 1..G + 6 {
+            for z in 0..WZ {
+                for x in 0..WX {
+                    if (WHEAT0..WHEAT3).contains(&self.w.get(x, y, z)) {
+                        let t = (hash(x, z, 90) % 40) as f32;
+                        self.crops.push((x, y, z, t));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The next building block Alex has some of.
+    fn next_block(&mut self) {
+        let n = BUILD.len();
+        self.blk = (1..=n).map(|k| (self.blk + k) % n).find(|&b| self.inv[BUILD[b].0] > 0).unwrap_or((self.blk + 1) % n);
     }
 
     fn rnd(&mut self) -> f32 {
@@ -577,7 +685,7 @@ impl Farm {
 
     fn say(&mut self, m: &str) {
         self.msg = String::from(m);
-        self.msg_t = 3.5;
+        self.msg_t = (3.0 + m.chars().count() as f32 / 22.0).min(9.0);
     }
 
     fn mouse_turn() -> Option<f32> {
@@ -672,11 +780,20 @@ impl Farm {
         self.w.get(floorf(b.x) as i32, floorf(b.y + 0.4) as i32, floorf(b.z) as i32) == WATER
     }
 
+    /// Standing in a ladder (feet or body, or just above its top).
+    fn on_ladder(&self, b: &Body) -> bool {
+        let (x, z) = (floorf(b.x) as i32, floorf(b.z) as i32);
+        [b.y + 0.1, b.y + 1.0, b.y - 0.4].iter().any(|&y| self.w.get(x, floorf(y) as i32, z) == LADDER)
+    }
+
     /// Move a body: gravity, then dx and dz with stepping up to `step`.
     /// Returns true if the horizontal move was blocked.
     fn phys(&self, b: &mut Body, hw: f32, h: f32, dx: f32, dz: f32, step: f32, dt: f32) -> bool {
-        let water = self.in_water(b);
-        b.vy -= if water { 6.0 } else { 24.0 } * dt;
+        let ladder = self.on_ladder(b);
+        let water = self.in_water(b) || ladder;
+        if !ladder {
+            b.vy -= if water { 6.0 } else { 24.0 } * dt;
+        }
         if water {
             b.vy = b.vy.max(-2.5);
         }
@@ -747,6 +864,14 @@ impl Farm {
         let (mut tmx, mut tmy, mut tmz) = (tm(o[0], ix, sx, tdx), tm(o[1], iy, sy, tdy), tm(o[2], iz, sz, tdz));
         let mut t;
         let mut n;
+        let mut ps = Parts::new();
+        let b0 = self.w.get(ix, iy, iz);
+        if shaped(b0) {
+            shape_at(&self.w, ix, iy, iz, b0, &mut ps);
+            if let Some(h) = hit_parts(&ps, &self.tex, [ix, iy, iz], &o, &d, !bullet) {
+                return Some((h.0, [ix, iy, iz], Self::normal(h.1, h.2)));
+            }
+        }
         loop {
             if tmx < tmy && tmx < tmz {
                 ix += sx;
@@ -771,6 +896,13 @@ impl Farm {
             if b == AIR {
                 continue;
             }
+            if shaped(b) {
+                shape_at(&self.w, ix, iy, iz, b, &mut ps);
+                match hit_parts(&ps, &self.tex, [ix, iy, iz], &o, &d, !bullet) {
+                    Some(h) => return Some((h.0, [ix, iy, iz], Self::normal(h.1, h.2))),
+                    None => continue,
+                }
+            }
             if bullet {
                 if b == WATER {
                     continue;
@@ -793,6 +925,12 @@ impl Farm {
             }
             return Some((t, [ix, iy, iz], n));
         }
+    }
+
+    fn normal(axis: usize, sign: i32) -> [i32; 3] {
+        let mut n = [0; 3];
+        n[axis] = sign;
+        n
     }
 
     /// Nearest entity hit by a ray (filter decides which count).
@@ -901,6 +1039,8 @@ impl Farm {
         self.dmg.retain(|d| d.0 != i);
         let col = match b {
             LEAVES | DLEAVES => 0x3e7c2c,
+            WHEAT0..=WHEAT3 => 0xc8b050,
+            IRONFENCE | TRAP => 0x505258,
             COBBLE => 0x787878,
             LAMP => 0xffd070,
             _ => 0x9a7a4c,
@@ -921,6 +1061,11 @@ impl Farm {
                 TROUGH | TROUGH_W => Some((I_TROUGH, 1)),
                 MANGER | MANGER_F => Some((I_MANGER, 1)),
                 HAY => Some((I_FEED, 2)),
+                IRONFENCE => Some((I_IRONF, 1)),
+                TRAP => Some((I_TRAP, 1)),
+                LADDER => Some((I_LADDER, 1)),
+                WHEAT0 | WHEAT1 | WHEAT2 => Some((I_SEEDS, 1)),
+                WHEAT3 => Some((I_FEED, 1)),
                 _ => None,
             };
             if let Some((it, n)) = give {
@@ -934,6 +1079,10 @@ impl Farm {
                     I_LAMP => "lamp",
                     I_TROUGH => "küna",
                     I_MANGER => "sõim",
+                    I_IRONF => "raudaed",
+                    I_TRAP => "püünis",
+                    I_LADDER => "redel",
+                    I_SEEDS => "seeme",
                     _ => "sööt",
                 };
                 self.say(&format!("+{} {}", n, name));
@@ -946,8 +1095,9 @@ impl Farm {
     /// How many axe hits a block takes (0: the axe can't break it).
     fn hardness(b: u8) -> i32 {
         match b {
-            LEAVES | DLEAVES | LAMP | GLASS => 1,
+            LEAVES | DLEAVES | LAMP | GLASS | WHEAT0 | WHEAT1 | WHEAT2 | WHEAT3 | TRAP | LADDER => 1,
             FENCE | GATE | GATE_O | TROUGH | TROUGH_W | MANGER | MANGER_F | HAY | TABLE | OLDWOOD => 2,
+            IRONFENCE => 6,
             PLANKS | DOOR | DOOR_O => 3,
             LOG => 4,
             COBBLE => 5,
@@ -973,7 +1123,7 @@ impl Farm {
         self.part(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5, 0x9a7a4c, 2.0, 0.1);
         if self.dmg[k].1 <= 0.0 {
             self.break_block(x, y, z, false);
-            if matches!(b, FENCE | GATE | GATE_O | DOOR | DOOR_O | PLANKS) {
+            if matches!(b, FENCE | GATE | GATE_O | DOOR | DOOR_O | PLANKS | IRONFENCE) {
                 self.say("Zombid lõhuvad aeda! Kaitse loomi!");
             }
         }
@@ -997,6 +1147,10 @@ impl Farm {
         if !free(&self.w, y) || (tall && !free(&self.w, y + 1)) {
             return true;
         }
+        if b == TRAP && coll_h(self.w.get(x, y - 1, z)) < 1.0 {
+            self.say("Püünis tuleb panna maa peale.");
+            return true;
+        }
         // not into the player or a creature
         let h = if tall { 2.0 } else { coll_h(b).max(1.0) };
         let overlaps = |bx: f32, by: f32, bz: f32, hw: f32, hh: f32| {
@@ -1016,6 +1170,7 @@ impl Farm {
         self.sfx(sound::PLACE);
         self.swing_t = 0.25;
         self.blocks_changed();
+        self.task_event(tasks::BUILD, 1);
         true
     }
 
@@ -1039,14 +1194,38 @@ impl Farm {
         }
     }
 
+    /// A skinwalker drops its sheep skin.
+    fn reveal(&mut self, i: usize) {
+        if !self.ents[i].disg {
+            return;
+        }
+        self.ents[i].disg = false;
+        self.ents[i].cool = 0.6;
+        let (x, y, z) = (self.ents[i].b.x, self.ents[i].b.y + 1.0, self.ents[i].b.z);
+        for _ in 0..24 {
+            let c = if self.rnd() < 0.5 { 0x30282a } else { 0xe4e0d4 };
+            self.part(x, y, z, c, 3.0, 0.12);
+        }
+        self.sfx(sound::MAGIC);
+        self.say("See polnud lammas! Skinwalker!");
+    }
+
     fn hurt_monster(&mut self, i: usize, d: f32, dir: [f32; 3]) {
+        if self.ents[i].disg {
+            self.reveal(i);
+        }
         let e = &mut self.ents[i];
         e.hp -= d;
         e.hurt = 0.2;
-        e.kx += dir[0] * 3.0;
-        e.kz += dir[2] * 3.0;
+        let push = if e.k == EK::Boss { 0.6 } else { 3.0 };
+        e.kx += dir[0] * push;
+        e.kz += dir[2] * push;
         let (x, y, z) = (e.b.x, e.b.y + 1.2, e.b.z);
-        let col = if e.k == EK::Zombie { 0x4a8030 } else { 0x501818 };
+        let col = match e.k {
+            EK::Zombie => 0x4a8030,
+            EK::Boss => 0x305a24,
+            _ => 0x501818,
+        };
         let dead = e.hp <= 0.0;
         let k = e.k;
         for _ in 0..5 {
@@ -1056,22 +1235,49 @@ impl Farm {
         if dead {
             self.ents[i].dead = true;
             self.kills += 1;
-            for _ in 0..14 {
+            for _ in 0..if k == EK::Boss { 50 } else { 14 } {
                 self.part(x, y - 0.4, z, col, 3.5, 0.14);
             }
-            if k == EK::Zombie {
-                self.drop_coins(x, y - 1.2, z, 3, 3);
-            } else {
-                self.drop_coins(x, y - 1.2, z, 5, 5);
+            match k {
+                EK::Zombie => self.drop_coins(x, y - 1.2, z, 3, 3),
+                EK::Boss => {
+                    self.drop_coins(x, y - 1.2, z, 15, 10);
+                    self.say("Hiidzombi on alistatud! Korja mündid!");
+                    self.task_event(tasks::BOSS, 1);
+                }
+                _ => {
+                    self.drop_coins(x, y - 1.2, z, 5, 5);
+                    self.task_event(tasks::SKIN, 1);
+                }
             }
+            self.task_event(tasks::KILL, 1);
             self.sfx(sound::DIE);
         } else {
             self.sfx(sound::HIT);
         }
     }
 
+    /// A gun with the smith's upgrades: name, damage, cooldown, pellets,
+    /// spread, ammunition.
+    fn gun_stats(&self, g: usize) -> (&'static str, f32, f32, u32, f32, usize) {
+        let (name, mut dmg, mut cd, mut pellets, spread, ammo) = GUNS[g];
+        match g {
+            0 if self.ups[UP_PISTOL] => {
+                dmg *= 1.6;
+                cd = 0.26;
+            }
+            1 if self.ups[UP_SHOTGUN] => {
+                pellets = 12;
+                cd = 0.75;
+            }
+            2 if self.ups[UP_RIFLE] => dmg *= 1.5,
+            _ => {}
+        }
+        (name, dmg, cd, pellets, spread, ammo)
+    }
+
     fn fire(&mut self) {
-        let (name, dmgv, cd, pellets, spread, ammo) = GUNS[self.gun];
+        let (name, dmgv, cd, pellets, spread, ammo) = self.gun_stats(self.gun);
         if self.inv[ammo] <= 0 {
             self.say(&format!("{}: laskemoon on otsas! Osta poest.", name));
             self.sfx(sound::NO);
@@ -1122,16 +1328,19 @@ impl Farm {
                 let (o, d) = (self.eye(), self.view_dir());
                 let wall = self.ray(o, d, 3.0, false).map_or(3.0, |h| h.0);
                 if let Some((i, _)) = self.ray_ent(o, d, wall.min(2.8), |e| e.k.monster()) {
-                    self.hurt_monster(i, 16.0, d);
+                    self.hurt_monster(i, if self.ups[UP_AXE] { 32.0 } else { 16.0 }, d);
                     return;
                 }
                 self.sfx(sound::SWING);
                 let l = self.look;
                 if l.hit && l.t < 4.5 {
                     let b = self.w.get(l.x, l.y, l.z);
-                    let hard = Self::hardness(b);
+                    let mut hard = Self::hardness(b);
                     if hard == 0 {
                         return;
+                    }
+                    if self.ups[UP_AXE] {
+                        hard = (hard + 1) / 2;
                     }
                     let i = idx(l.x, l.y, l.z);
                     if self.chop.0 != i {
@@ -1146,6 +1355,12 @@ impl Farm {
                 }
             }
             S_GUN => self.fire(),
+            S_SEEDS => {
+                if edge {
+                    self.plant();
+                    self.cool = 0.15;
+                }
+            }
             S_BUILD => {
                 if edge {
                     self.place();
@@ -1180,9 +1395,15 @@ impl Farm {
         }
         if let Some(i) = l.ent {
             let k = self.ents[i].k;
-            if k == EK::Keeper {
-                self.open_shop();
+            if self.ents[i].disg {
+                self.reveal(i);
                 return;
+            }
+            match k {
+                EK::Keeper => return self.open_shop(0),
+                EK::Smith => return self.open_shop(1),
+                EK::Malle => return self.talk_malle(),
+                _ => {}
             }
             if k == EK::Dog {
                 self.say("Muri liputab saba.");
@@ -1218,6 +1439,27 @@ impl Farm {
                     self.blocks_changed();
                     return;
                 }
+                WHEAT0 | WHEAT1 | WHEAT2 | WHEAT3 => {
+                    if self.bucket && b != WHEAT3 {
+                        self.water_field(l.x, l.y - 1, l.z);
+                    } else if b == WHEAT3 {
+                        self.harvest(l.x, l.y, l.z);
+                    } else {
+                        let g = self.crops.iter().find(|c| c.0 == l.x && c.1 == l.y && c.2 == l.z).map_or(0.0, |c| c.3);
+                        let pct = (((b - WHEAT0) as f32 * Self::STAGE + g) / (3.0 * Self::STAGE) * 100.0).min(99.0) as i32;
+                        let wet = if self.crop_wet(l.x, l.y, l.z) { "" } else { " Kasta ämbriga, siis kasvab kiiremini." };
+                        self.say(&format!("Nisu kasvab: {}%.{}", pct, wet));
+                    }
+                    return;
+                }
+                FARMLAND | FARMW if self.bucket && b == FARMLAND => {
+                    self.water_field(l.x, l.y, l.z);
+                    return;
+                }
+                FARMLAND | FARMW | GRASS | DIRT if self.slot == S_SEEDS => {
+                    self.plant();
+                    return;
+                }
                 WATER => {
                     if self.slot == S_BUCKET || from_use || !self.bucket {
                         if self.bucket {
@@ -1240,6 +1482,7 @@ impl Farm {
                                 self.feeders[i].lvl = (f.lvl + 50.0).min(100.0);
                                 self.sfx(sound::SPLASH);
                                 self.say(&format!("Küna: vett {}%", self.feeders[i].lvl as i32));
+                                self.task_event(tasks::WATER, 1);
                             } else {
                                 self.say(&format!("Küna: vett {}%. Too kaevust ämbriga vett.", f.lvl as i32));
                             }
@@ -1248,6 +1491,7 @@ impl Farm {
                             self.feeders[i].lvl = (f.lvl + 50.0).min(100.0);
                             self.sfx(sound::PLACE);
                             self.say(&format!("Sõim: sööta {}%", self.feeders[i].lvl as i32));
+                            self.task_event(tasks::FEED, 1);
                         } else {
                             self.say(&format!("Sõim: sööta {}%{}", f.lvl as i32, if self.inv[I_FEED] == 0 { ". Sööt on otsas, osta poest." } else { "" }));
                         }
@@ -1286,8 +1530,8 @@ impl Farm {
                 _ => {}
             }
         }
-        if self.zone == SHOP && !from_use {
-            self.open_shop();
+        if (self.zone == SHOP || self.zone == SMITHY) && !from_use {
+            self.open_shop(if self.zone == SHOP { 0 } else { 1 });
             return;
         }
         if !from_use && self.slot == S_BUILD {
@@ -1299,6 +1543,7 @@ impl Farm {
                 S_BUCKET => self.say(if self.bucket { "Vala vesi künasse või anna loomale." } else { "Täida ämber kaevust või tiigist." }),
                 S_FEED => self.say("Anna sööta loomale või pane sõime."),
                 S_DYN => self.say("Dünamiit on vana maja keldris oleva pimeduse kivi jaoks."),
+                S_SEEDS => self.say("Külva seemned põllule (muru või muld sobib ka): klõpsa maa peal."),
                 _ => {}
             }
         }
@@ -1317,6 +1562,7 @@ impl Farm {
             self.inv[it] += n;
             self.sfx(sound::PICK);
             self.say(&format!("{}: +{} {}. Müü poes!", name, n, what));
+            self.task_event(tasks::COLLECT, n);
             return;
         }
         if self.slot == S_FEED || (self.slot != S_BUCKET && e.hunger < e.thirst) {
@@ -1332,6 +1578,7 @@ impl Farm {
             self.ents[i].hunger = 100.0;
             self.sfx(Self::voice(e.k));
             self.say(&format!("{} sõi kõhu täis.", name));
+            self.task_event(tasks::FEED, 1);
             return;
         }
         if self.bucket {
@@ -1387,6 +1634,17 @@ impl Farm {
                 self.inv[I_MED] += 2;
                 "Keldri kirst: 80 kr, 10 haavlit, 2 ravimit"
             }
+            4 => {
+                self.inv[I_SEEDS] += 12;
+                self.inv[I_FEED] += 4;
+                "Aida kirst: 12 seemet, 4 kotti sööta"
+            }
+            5 => {
+                self.money += 40;
+                self.inv[I_TRAP] += 2;
+                self.inv[I_BULLETS] += 20;
+                "Vana kirst: 40 kr, 2 karupüünist, 20 padrunit"
+            }
             _ => "Kirst on tühi.",
         };
         self.w.set(x, y, z, CHEST_O);
@@ -1394,13 +1652,26 @@ impl Farm {
         self.say(text);
     }
 
-    fn open_shop(&mut self) {
+    fn open_shop(&mut self, which: usize) {
+        if self.shop != which {
+            self.shop_sel = 0;
+        }
+        self.shop = which;
         self.st = St::Shop;
         self.sfx(sound::DOOR);
     }
 
+    /// The wares of the open shop.
+    fn wares(&self) -> &'static [Ware] {
+        if self.shop == 1 {
+            &SMITH_WARES
+        } else {
+            &WARES
+        }
+    }
+
     fn buy(&mut self, n: usize) {
-        let ware = &WARES[n];
+        let ware = &self.wares()[n];
         let (price, name, buy) = (ware.price, ware.name, ware.buy);
         match buy {
             Buy::Gun(g) if self.guns[g] => {
@@ -1425,6 +1696,18 @@ impl Farm {
             }
             Buy::Armor(_) if self.armor >= 100.0 => {
                 self.say("Soomus on juba täis.");
+                return;
+            }
+            Buy::Up(u) if self.ups[u] => {
+                self.say("See täiendus on sul juba olemas.");
+                return;
+            }
+            Buy::Up(UP_SHOTGUN) if !self.guns[1] => {
+                self.say("Priidu: Sul pole haavlipüssi. Leia see jahionnist või osta Mardi poest.");
+                return;
+            }
+            Buy::Up(UP_RIFLE) if !self.guns[2] => {
+                self.say("Priidu: Sul pole vintpüssi. Mart müüb seda.");
                 return;
             }
             _ => {}
@@ -1454,6 +1737,10 @@ impl Farm {
             Buy::Lantern => self.lantern = true,
             Buy::Pump => self.pump = true,
             Buy::Feeder => self.feeder = true,
+            Buy::Up(u) => {
+                self.ups[u] = true;
+                self.task_event(tasks::SMITH, 1);
+            }
         }
         self.sfx(sound::CASH);
         let extra = match buy {
@@ -1461,8 +1748,13 @@ impl Farm {
             Buy::Animal(_) => " Loom ootab karjamaal.",
             Buy::Pump => " Künad täituvad nüüd ise.",
             Buy::Feeder => " Sõimed täituvad ise (sööt läheb sinu kotist).",
+            Buy::Up(_) => " Priidu tagub ja lihvib: valmis!",
+            Buy::Item(I_TRAP, _) => " Pane püünis koletiste teele (ehitus, 5).",
             _ => "",
         };
+        if matches!(buy, Buy::Up(_)) {
+            self.sfx(sound::CLANG);
+        }
         self.say(&format!("Ostsid: {}.{}", name, extra));
     }
 
@@ -1478,6 +1770,133 @@ impl Farm {
         self.money += v;
         self.sfx(sound::CASH);
         self.say(&format!("Müüsid tooted: +{} kr", v));
+        self.task_event(tasks::SELL, v);
+    }
+
+    // ------------------------------------------------------------ the field
+
+    /// Seconds a wheat stage takes (half that on watered land).
+    const STAGE: f32 = 60.0;
+
+    /// Watered land, or water near it.
+    fn crop_wet(&self, x: i32, y: i32, z: i32) -> bool {
+        if self.w.get(x, y - 1, z) == FARMW {
+            return true;
+        }
+        (-4..=4).any(|dz| (-4..=4).any(|dx| self.w.get(x + dx, y - 1, z + dz) == WATER))
+    }
+
+    /// Sow a seed where Alex looks (grass and dirt turn into a field), or
+    /// harvest ripe wheat and sow again.
+    fn plant(&mut self) {
+        let l = self.look;
+        if !l.hit {
+            self.say("Külva seemned põllule: vaata maa poole ja klõpsa.");
+            return;
+        }
+        let b = self.w.get(l.x, l.y, l.z);
+        if b == WHEAT3 {
+            self.harvest(l.x, l.y, l.z);
+            if self.inv[I_SEEDS] > 0 {
+                self.sow(l.x, l.y - 1, l.z);
+            }
+            return;
+        }
+        if (WHEAT0..WHEAT3).contains(&b) {
+            self.say("Siin juba kasvab nisu.");
+            return;
+        }
+        if !matches!(b, GRASS | DIRT | FARMLAND | FARMW) || l.ny != 1 || self.w.get(l.x, l.y + 1, l.z) != AIR {
+            self.say("Seemneid saab külvata maa peale (muru, muld või põld).");
+            self.sfx(sound::NO);
+            return;
+        }
+        if self.inv[I_SEEDS] <= 0 {
+            self.say("Seemned on otsas. Mart müüb seemneid, küps nisu annab neid juurde.");
+            self.sfx(sound::NO);
+            return;
+        }
+        self.sow(l.x, l.y, l.z);
+        let wet = if self.crop_wet(l.x, l.y + 1, l.z) { "" } else { " Kasta ämbriga, siis kasvab kiiremini." };
+        self.say(&format!("Külvatud! Seemneid: {}.{}", self.inv[I_SEEDS], wet));
+    }
+
+    /// One seed into the ground at x, y, z (the ground block).
+    fn sow(&mut self, x: i32, y: i32, z: i32) {
+        if matches!(self.w.get(x, y, z), GRASS | DIRT) {
+            self.w.set(x, y, z, FARMLAND);
+        }
+        self.w.set(x, y + 1, z, WHEAT0);
+        self.inv[I_SEEDS] -= 1;
+        self.crops.push((x, y + 1, z, 0.0));
+        self.sfx(sound::PLACE);
+        self.swing_t = 0.25;
+        self.topc_dirty = true;
+        self.task_event(tasks::PLANT, 1);
+    }
+
+    fn harvest(&mut self, x: i32, y: i32, z: i32) {
+        self.w.set(x, y, z, AIR);
+        if self.w.get(x, y - 1, z) == FARMW {
+            self.w.set(x, y - 1, z, FARMLAND);
+        }
+        self.crops.retain(|c| !(c.0 == x && c.1 == y && c.2 == z));
+        let seeds = 1 + (self.rnd() < 0.5) as i32;
+        self.inv[I_FEED] += 1;
+        self.inv[I_SEEDS] += seeds;
+        for _ in 0..8 {
+            self.part(x as f32 + 0.5, y as f32 + 0.4, z as f32 + 0.5, 0xd8b850, 2.0, 0.07);
+        }
+        self.sfx(sound::RUSTLE);
+        self.swing_t = 0.25;
+        self.topc_dirty = true;
+        self.say(&format!("Nisu lõigatud: +1 kott sööta, +{} seemet", seeds));
+        self.task_event(tasks::HARVEST, 1);
+    }
+
+    /// Pour the bucket on the field: the land around turns wet.
+    fn water_field(&mut self, x: i32, y: i32, z: i32) {
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                if self.w.get(x + dx, y, z + dz) == FARMLAND {
+                    self.w.set(x + dx, y, z + dz, FARMW);
+                }
+            }
+        }
+        self.bucket = false;
+        self.sfx(sound::SPLASH);
+        self.topc_dirty = true;
+        for _ in 0..10 {
+            self.part(x as f32 + 0.5, y as f32 + 1.2, z as f32 + 0.5, 0x5080e0, 2.0, 0.06);
+        }
+        self.say("Põld on kastetud: nisu kasvab nüüd kaks korda kiiremini.");
+    }
+
+    fn update_crops(&mut self, dt: f32) {
+        self.crop_t += dt;
+        if self.crop_t < 0.5 {
+            return;
+        }
+        let step = self.crop_t;
+        self.crop_t = 0.0;
+        let mut k = 0;
+        while k < self.crops.len() {
+            let (x, y, z, t) = self.crops[k];
+            let b = self.w.get(x, y, z);
+            if !(WHEAT0..WHEAT3).contains(&b) {
+                self.crops.swap_remove(k);
+                continue;
+            }
+            let t = t + step * if self.crop_wet(x, y, z) { 2.0 } else { 1.0 };
+            if t >= Self::STAGE {
+                self.w.set(x, y, z, b + 1);
+                self.topc_dirty = true;
+                self.crops[k].3 = 0.0;
+            } else {
+                self.crops[k].3 = t;
+            }
+            k += 1;
+        }
     }
 
     // ------------------------------------------------------------ walking maps
@@ -1640,6 +2059,8 @@ impl Farm {
         }
         self.update_ents(dt);
         self.update_feeders(dt);
+        self.update_crops(dt);
+        self.task_check();
         // particles
         for p in self.parts.iter_mut() {
             p.vy -= 12.0 * dt;
@@ -1720,6 +2141,7 @@ impl Farm {
             let out = self.ents.iter().filter(|e| e.k.animal() && !e.dead).count();
             if self.dark_alive {
                 self.say(if out > 0 { "Päike loojub! Vii loomad lauta ja pane uks kinni." } else { "Päike loojub!" });
+                self.hide_skinwalker();
             } else {
                 self.say("Päike loojub. Pimeduse kivi on hävitatud: öö on rahulik.");
             }
@@ -1738,6 +2160,7 @@ impl Farm {
             }
             self.spawn_z = 0;
             self.spawn_s = 0;
+            self.blood = false;
             if any {
                 self.say("Päike tõuseb: koletised põlevad!");
             }
@@ -1746,7 +2169,7 @@ impl Farm {
             self.tod -= 1.0;
             self.new_day();
         }
-        // spawning
+        // spawning: the old house, and from night 3 the graveyard too
         if self.spawn_z + self.spawn_s > 0 {
             self.spawn_t -= dt;
             if self.spawn_t <= 0.0 {
@@ -1758,31 +2181,65 @@ impl Farm {
                     } else {
                         self.spawn_z -= 1;
                     }
-                    let (x, z) = (MONSTER_SPOT.0 + self.rnd() * 2.0 - 1.0, MONSTER_SPOT.1 + self.rnd() * 2.0 - 1.0);
+                    let grave = !skin && self.day >= 3 && self.rnd() < 0.4;
+                    let (sx, sz) = if grave { GRAVE_SPOT } else { MONSTER_SPOT };
+                    let (x, z) = (sx + self.rnd() * 2.0 - 1.0, sz + self.rnd() * 2.0 - 1.0);
                     let mut e = Ent::new(if skin { EK::Skin } else { EK::Zombie }, x, G as f32, z);
                     e.a = core::f32::consts::PI;
                     self.ents.push(e);
                 }
-                self.spawn_t = 5.0;
+                self.spawn_t = if self.blood { 3.5 } else { 5.0 };
             }
         }
     }
 
     fn start_night(&mut self) {
+        // the hidden skinwalker drops its sheep skin
+        for i in 0..self.ents.len() {
+            if self.ents[i].disg && !self.ents[i].dead {
+                self.reveal(i);
+            }
+        }
         if !self.dark_alive {
             return;
         }
         let n = self.day;
+        self.blood = n % 5 == 0;
         self.spawn_z = (3 + n * 2).min(18);
         self.spawn_s = if n >= 2 { (n - 1).min(6) } else { 0 };
+        if self.blood {
+            self.spawn_z = (self.spawn_z * 3 / 2).min(24);
+            let (x, z) = MONSTER_SPOT;
+            let mut e = Ent::new(EK::Boss, x, G as f32, z);
+            e.a = core::f32::consts::PI;
+            self.ents.push(e);
+        }
         self.spawn_t = 4.0;
-        self.sfx(sound::BELL);
-        let txt = if self.spawn_s > 0 {
+        self.sfx(if self.blood { sound::ROAR } else { sound::BELL });
+        let txt = if self.blood {
+            format!("VEREKUU! Öö {}: Hiidzombi tuleb koos koletiste hordiga!", n)
+        } else if n == 3 {
+            format!("Öö {}: zombid tõusevad nüüd ka kalmistult! Kaitse loomi!", n)
+        } else if self.spawn_s > 0 {
             format!("Öö {}: zombid ja skinwalkerid tulevad! Kaitse loomi!", n)
         } else {
             format!("Öö {}: zombid tulevad vanast majast! Kaitse loomi!", n)
         };
         self.say(&txt);
+    }
+
+    /// From the second evening: a skinwalker in a sheep skin walks with the
+    /// flock (it shows at nightfall, or when someone comes too close).
+    fn hide_skinwalker(&mut self) {
+        if self.day < 2 || self.disg_day == self.day {
+            return;
+        }
+        self.disg_day = self.day;
+        let near: Vec<(f32, f32)> = self.ents.iter().filter(|e| e.k == EK::Sheep && !e.dead).map(|e| (e.b.x, e.b.z)).collect();
+        let (x, z) = if near.is_empty() { PEN_SPOT } else { near[(self.rnd() * near.len() as f32) as usize % near.len()] };
+        let mut e = Ent::new(EK::Skin, x + self.rnd() * 2.0 - 1.0, G as f32 + 0.5, z + self.rnd() * 2.0 - 1.0);
+        e.disg = true;
+        self.ents.push(e);
     }
 
     fn new_day(&mut self) {
@@ -1809,7 +2266,7 @@ impl Farm {
     }
 
     fn damage(&mut self, d: f32) {
-        let mut d = d;
+        let mut d = if self.ups[UP_HELMET] { d * 0.75 } else { d };
         if self.armor > 0.0 {
             let a = (d * 0.6).min(self.armor);
             self.armor -= a;
@@ -1857,6 +2314,11 @@ impl Farm {
                 self.p.vy = 8.0;
                 self.p.ground = false;
             }
+        }
+        if self.on_ladder(&self.p) {
+            // climb: forward or jump up, back down, otherwise hold on
+            let up = fwd > 0 || self.held(&[U_SPACE], A_JUMP, now);
+            self.p.vy = if up { 3.2 } else if fwd < 0 { -3.2 } else { 0.0 };
         }
         let mut b = self.p;
         let y0 = b.y;
@@ -1947,7 +2409,7 @@ impl Farm {
                     self.ents[i] = e;
                     continue;
                 }
-                EK::Keeper => {
+                EK::Keeper | EK::Malle | EK::Smith => {
                     let (dx, dz) = (self.p.x - e.b.x, self.p.z - e.b.z);
                     if dx * dx + dz * dz < 100.0 {
                         e.a = atan2f(dz, dx);
@@ -1968,7 +2430,7 @@ impl Farm {
                         }
                     }
                     // flee from monsters
-                    let threat = self.ents.iter().filter(|m| m.k.monster() && !m.dead).map(|m| (m.b.x, m.b.z, (m.b.x - e.b.x) * (m.b.x - e.b.x) + (m.b.z - e.b.z) * (m.b.z - e.b.z))).fold(None, |a: Option<(f32, f32, f32)>, m| if a.map_or(true, |a| m.2 < a.2) { Some(m) } else { a });
+                    let threat = self.ents.iter().filter(|m| m.k.monster() && !m.dead && !m.disg).map(|m| (m.b.x, m.b.z, (m.b.x - e.b.x) * (m.b.x - e.b.x) + (m.b.z - e.b.z) * (m.b.z - e.b.z))).fold(None, |a: Option<(f32, f32, f32)>, m| if a.map_or(true, |a| m.2 < a.2) { Some(m) } else { a });
                     if let Some((mx, mz, d2)) = threat.filter(|t| t.2 < 30.0) {
                         let d = sqrtf(d2).max(0.1);
                         goal = Some((e.b.x - (mx - e.b.x) / d * 3.0, e.b.z - (mz - e.b.z) / d * 3.0, 1.8));
@@ -2060,7 +2522,51 @@ impl Farm {
                         }
                     }
                 }
-                EK::Zombie | EK::Skin => {
+                EK::Skin if e.disg => {
+                    // a sheep, nearly: walks with the flock, into the barn
+                    // at dusk; shows itself when Alex comes close
+                    let (dpx, dpz) = (self.p.x - e.b.x, self.p.z - e.b.z);
+                    if dpx * dpx + dpz * dpz < 2.0 * 2.0 && self.st == St::Play {
+                        events.push((7, i, 0.0));
+                    }
+                    if night && !Self::in_barn(e.b.x, e.b.z) {
+                        if let Some((gx, gz)) = self.follow(&self.flow_home, e.b.x, e.b.z) {
+                            goal = Some((gx, gz, 0.28));
+                        }
+                    }
+                    if goal.is_none() {
+                        e.gt -= dt;
+                        if e.gt <= 0.0 {
+                            e.gt = 3.0 + self.rnd() * 5.0;
+                            e.gx = e.b.x + (self.rnd() - 0.5) * 6.0;
+                            e.gz = e.b.z + (self.rnd() - 0.5) * 6.0;
+                            if Self::in_barn(e.b.x, e.b.z) {
+                                let bz = &ZONES[BARN];
+                                e.gx = e.gx.clamp(bz.x0 as f32 + 1.5, bz.x1 as f32 - 0.5);
+                                e.gz = e.gz.clamp(bz.z0 as f32 + 1.5, bz.z1 as f32 - 0.5);
+                            }
+                        }
+                        goal = Some((e.gx, e.gz, 0.15));
+                    }
+                }
+                EK::Zombie | EK::Skin | EK::Boss => {
+                    // caught in a trap
+                    if e.trap > 0.0 {
+                        e.trap -= dt;
+                        let mut b = e.b;
+                        self.phys(&mut b, hw, h, 0.0, 0.0, 0.0, dt);
+                        e.b = b;
+                        self.ents[i] = e;
+                        continue;
+                    }
+                    let (tx, ty, tz) = (floorf(e.b.x) as i32, floorf(e.b.y + 0.05) as i32, floorf(e.b.z) as i32);
+                    if self.w.get(tx, ty, tz) == TRAP && e.hurt < 50.0 {
+                        e.trap = if e.k == EK::Boss { 1.5 } else { 4.0 };
+                        events.push((8, idx(tx, ty, tz), 0.0));
+                        events.push((9, i, if e.k == EK::Boss { 60.0 } else { 35.0 }));
+                        self.ents[i] = e;
+                        continue;
+                    }
                     if e.hurt > 50.0 {
                         // burning in the sunrise
                         e.hp -= dt * 25.0;
@@ -2088,16 +2594,22 @@ impl Farm {
                             }
                         }
                     }
-                    let reach = 1.5;
+                    let reach = if e.k == EK::Boss { 2.1 } else { 1.5 };
+                    // damage to Alex, to an animal; time between blows
+                    let (hit_p, hit_a, cd_p, cd_a) = match e.k {
+                        EK::Skin => (14.0, 16.0, 0.9, 1.0),
+                        EK::Boss => (22.0, 30.0, 1.3, 1.3),
+                        _ => (9.0, 9.0, 1.2, 1.4),
+                    };
                     if player_ok && dp2 < reach * reach && fabsf(self.p.y - e.b.y) < 1.6 {
                         if e.cool <= 0.0 {
-                            e.cool = if e.k == EK::Skin { 0.9 } else { 1.2 };
-                            events.push((3, i, if e.k == EK::Skin { 14.0 } else { 9.0 }));
+                            e.cool = cd_p;
+                            events.push((3, i, hit_p));
                         }
                     } else if let Some((_, _, d2, j)) = prey.filter(|p| p.2 < reach * reach) {
                         if e.cool <= 0.0 {
-                            e.cool = if e.k == EK::Skin { 1.0 } else { 1.4 };
-                            events.push((4, j, if e.k == EK::Skin { 16.0 } else { 9.0 }));
+                            e.cool = cd_a;
+                            events.push((4, j, hit_a));
                         }
                         let _ = d2;
                     } else if player_ok && dp2 < chase * chase {
@@ -2156,7 +2668,7 @@ impl Farm {
                 self.phys(&mut b, hw, h, kx, kz, 0.0, dt);
                 e.b = b;
             }
-            if e.k.monster() {
+            if e.k.monster() && !e.disg {
                 if blocked {
                     e.stuck += dt;
                     if e.k == EK::Skin && e.b.ground {
@@ -2164,11 +2676,17 @@ impl Farm {
                         e.b.ground = false;
                     }
                     // hit what is in the way
-                    if e.cool <= 0.0 && (e.k == EK::Zombie || !e.b.ground) {
-                        let (fx, fz) = (floorf(e.b.x + dir.0 * 0.8) as i32, floorf(e.b.z + dir.1 * 0.8) as i32);
+                    if e.cool <= 0.0 && (e.k != EK::Skin || !e.b.ground) {
+                        let ahead = if e.k == EK::Boss { 1.1 } else { 0.8 };
+                        let (fx, fz) = (floorf(e.b.x + dir.0 * ahead) as i32, floorf(e.b.z + dir.1 * ahead) as i32);
                         let fy = floorf(e.b.y + 0.1) as i32;
                         e.cool = 1.0;
-                        events.push((5, idx(fx.clamp(0, WX - 1), fy.clamp(0, WY - 1), fz.clamp(0, WZ - 1)), if e.k == EK::Skin { 8.0 } else { 6.0 }));
+                        let d = match e.k {
+                            EK::Skin => 8.0,
+                            EK::Boss => 30.0,
+                            _ => 6.0,
+                        };
+                        events.push((5, idx(fx.clamp(0, WX - 1), fy.clamp(0, WY - 1), fz.clamp(0, WZ - 1)), d));
                     }
                 } else if moved {
                     e.stuck = (e.stuck - dt * 2.0).max(0.0);
@@ -2223,7 +2741,25 @@ impl Farm {
                 }
                 6 => {
                     let k = self.ents[i].k;
-                    self.sfx(if k == EK::Skin { sound::SCREECH } else { sound::GROAN });
+                    if !self.ents[i].disg {
+                        self.sfx(match k {
+                            EK::Skin => sound::SCREECH,
+                            EK::Boss => sound::ROAR,
+                            _ => sound::GROAN,
+                        });
+                    }
+                }
+                7 => self.reveal(i),
+                8 => {
+                    let (x, y, z) = (i as i32 % WX, i as i32 / (WX * WZ), (i as i32 / WX) % WZ);
+                    self.w.set(x, y, z, AIR);
+                    self.topc_dirty = true;
+                    self.sfx(sound::SNAP);
+                }
+                9 => {
+                    if !self.ents[i].dead {
+                        self.hurt_monster(i, v, [0.0, 0.0, 0.0]);
+                    }
                 }
                 _ => {}
             }
@@ -2366,17 +2902,40 @@ impl Surface for Farm {
                     (Key::Tab, _) | (_, 'm') => self.automap = !self.automap,
                     // test keys ('set farm_test=on'): F8 on to the evening,
                     // the night or the morning; F9 a zombie (Shift: a
-                    // skinwalker) in front of Alex, F10 the shop
+                    // skinwalker) in front of Alex, F10 the shop (Shift:
+                    // the smith), F11 the giant (Shift: a skinwalker in a
+                    // sheep skin), F12 the next task
                     (Key::F(8), _) if Self::test_keys() => {
                         self.tod = if self.tod < DUSK - 0.01 { DUSK - 0.005 } else if self.tod < NIGHT { NIGHT - 0.002 } else { DAWN - 0.002 };
                     }
-                    (Key::F(10), _) if Self::test_keys() => self.open_shop(),
-                    (Key::F(9), _) if Self::test_keys() => {
-                        let k = if ev.shift { EK::Skin } else { EK::Zombie };
+                    (Key::F(10), _) if Self::test_keys() => self.open_shop(ev.shift as usize),
+                    // F7: to the middle of the next place;
+                    // Shift+F7: the next day
+                    (Key::F(7), _) if Self::test_keys() && ev.shift => self.day += 1,
+                    (Key::F(7), _) if Self::test_keys() => {
+                        self.tp = self.tp.wrapping_add(1) % ZONES.len();
+                        let k = self.tp;
+                        let z = &ZONES[k];
+                        self.p = Body { x: (z.x0 + z.x1) as f32 * 0.5 + 0.5, y: G as f32, z: (z.z0 + z.z1) as f32 * 0.5 + 0.5, vy: 0.0, ground: true };
+                        self.yaw = -core::f32::consts::FRAC_PI_2;
+                        self.pitch = 0.1;
+                    }
+                    (Key::F(9) | Key::F(11), _) if Self::test_keys() => {
+                        let k = match (ev.key, ev.shift) {
+                            (Key::F(9), false) => EK::Zombie,
+                            (Key::F(11), false) => EK::Boss,
+                            _ => EK::Skin,
+                        };
                         let (x, z) = (self.p.x + cosf(self.yaw) * 6.0, self.p.z + sinf(self.yaw) * 6.0);
                         let mut e = Ent::new(k, x, self.p.y + 0.5, z);
                         e.a = self.yaw + core::f32::consts::PI;
+                        e.disg = ev.key == Key::F(11) && ev.shift;
                         self.ents.push(e);
+                    }
+                    (Key::F(12), _) if Self::test_keys() && self.task < tasks::TASKS.len() => {
+                        self.task_n = 1000;
+                        let k = tasks::TASKS[self.task].kind;
+                        self.task_event(k, 0);
                     }
                     (Key::Enter, _) | (_, 'e') => self.interact(false),
                     (_, 'f') => {
@@ -2396,13 +2955,13 @@ impl Surface for Farm {
                             }
                         } else {
                             self.slot = S_BUILD;
-                            self.blk = (self.blk + 1) % BUILD.len();
+                            self.next_block();
                         }
                     }
-                    (_, c @ '1'..='7') => {
+                    (_, c @ '1'..='8') => {
                         let s = c as usize - '1' as usize;
                         if s == self.slot && s == S_BUILD {
-                            self.blk = (self.blk + 1) % BUILD.len();
+                            self.next_block();
                         } else if s == self.slot && s == S_GUN {
                             for k in 1..=3 {
                                 let g = (self.gun + k) % 3;
@@ -2430,29 +2989,34 @@ impl Surface for Farm {
                 }
                 _ => {}
             },
-            St::Shop => match (ev.key, ch) {
-                (Key::Esc, _) | (_, 'e') => {
-                    self.st = St::Play;
-                    self.last = 0;
-                }
-                (Key::Up, _) => self.shop_sel = (self.shop_sel + WARES.len()) % (WARES.len() + 1),
-                (Key::Down, _) => self.shop_sel = (self.shop_sel + 1) % (WARES.len() + 1),
-                (Key::Left, _) | (Key::Right, _) => {
-                    let half = WARES.len().div_ceil(2);
-                    if self.shop_sel < WARES.len() {
-                        self.shop_sel = if self.shop_sel < half { (self.shop_sel + half).min(WARES.len() - 1) } else { self.shop_sel - half };
+            St::Shop => {
+                let n = self.wares().len();
+                match (ev.key, ch) {
+                    (Key::Esc, _) | (_, 'e') => {
+                        self.st = St::Play;
+                        self.last = 0;
                     }
-                }
-                (Key::Enter, _) | (_, ' ') => {
-                    if self.shop_sel == WARES.len() {
-                        self.sell_all();
-                    } else {
-                        self.buy(self.shop_sel);
+                    (Key::Up, _) => self.shop_sel = (self.shop_sel + n) % (n + 1),
+                    (Key::Down, _) => self.shop_sel = (self.shop_sel + 1) % (n + 1),
+                    (Key::Left, _) | (Key::Right, _) => {
+                        let half = n.div_ceil(2);
+                        if self.shop_sel < n {
+                            self.shop_sel = if self.shop_sel < half { (self.shop_sel + half).min(n - 1) } else { self.shop_sel - half };
+                        }
                     }
+                    (Key::Enter, _) | (_, ' ') => {
+                        if self.shop_sel >= n {
+                            if self.shop == 0 {
+                                self.sell_all();
+                            }
+                        } else {
+                            self.buy(self.shop_sel);
+                        }
+                    }
+                    (_, 'm') if self.shop == 0 => self.sell_all(),
+                    _ => {}
                 }
-                (_, 'm') => self.sell_all(),
-                _ => {}
-            },
+            }
             St::Dead => {
                 if matches!(ev.key, Key::Enter) || ch == ' ' {
                     self.respawn();
@@ -2490,10 +3054,13 @@ impl Surface for Farm {
             }
             St::Shop => {
                 if let Some(k) = self.shop_hit(x, y) {
+                    let n = self.wares().len();
                     self.shop_sel = k;
-                    if k == WARES.len() {
-                        self.sell_all();
-                    } else if k == WARES.len() + 1 {
+                    if k == n {
+                        if self.shop == 0 {
+                            self.sell_all();
+                        }
+                    } else if k == n + 1 {
                         self.st = St::Play;
                         self.last = 0;
                     } else {

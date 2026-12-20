@@ -255,11 +255,13 @@ How it is kept (see CLAUDE.md):
 - **More levels**: the maps are ASCII in `ui/apps/breach.rs`; a level file
   format (/aios/games/breach/*.txt) would let users and Juku make levels.
   (2026-12-19)
-- **Alexi talu: more to do** (2026-12-20): wheat fields (grow feed instead
-  of buying it), a skinwalker that hides as a sheep in the dusk, a boss
-  night, more houses with jobs (the smithy: weapon upgrades). The view is
-  one ray per pixel on the UI core (~27 ms a frame at 1000x700 on the
-  EliteDesk): splitting rows over idle cores would allow full resolution.
+- **Alexi talu: render on more cores** (2026-12-20): the view is one ray
+  per pixel on the UI core (~27 ms a frame at 1000x700 on the EliteDesk);
+  splitting rows over cores would allow full resolution, but the other
+  cores belong to the AI pool (`ai::cores`): it needs a way to borrow idle
+  claimed cores for short UI jobs first. (The wheat field, the disguised
+  skinwalker, the blood-moon boss night and the smithy were done the same
+  day.)
 - **Remote keys**: `tools/aios keys` sends F1-F12 as '\ue011'..'\ue01c'
   (2026-12-20); the arrow codes were garbled before that day (the shell
   passed real characters, which were re-read as Latin-1): fixed in the tool.
