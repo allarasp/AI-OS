@@ -157,3 +157,7 @@ impl Layout {
 pub fn count_add() {
     MICE.fetch_add(1, Ordering::Relaxed);
 }
+
+pub fn count_sub() {
+    let _ = MICE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+}

@@ -579,6 +579,7 @@ fn run_loop(mut app: ui::App) -> ! {
         service_remote(&mut app);
         app.service();
         drivers::xhci::poll();
+        drivers::xhci::hotplug();
         drivers::hda::poll();
         drivers::iwl::maybe_autoconnect();
         net::poll();

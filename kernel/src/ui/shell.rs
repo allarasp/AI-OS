@@ -851,7 +851,12 @@ pub fn hw() -> Entry {
             }
         },
         format!("firmware  {} rev {:#x}", m.firmware, m.firmware_rev),
-        format!("input     {}", m.keyboard),
+        {
+            // live: USB devices may be set up (or plugged in) after boot
+            let usb = crate::drivers::xhci::keyboards();
+            let kb = if usb > 0 && !m.keyboard.starts_with("USB") { "USB keyboard (xHCI) + PS/2" } else { m.keyboard };
+            format!("input     {}; {} USB keyboard(s), mouse {}", kb, usb, if crate::hw::mouse::present() { "yes" } else { "no" })
+        },
     ];
     if let Some(s) = &m.smbios {
         v.push(format!("bios      {} {} ({})", s.bios_vendor, s.bios_version, s.bios_date));

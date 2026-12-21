@@ -3,6 +3,8 @@
 //! The EliteDesk 800 G3 Mini has no PS/2 port, so this is how the OS gets a
 //! keyboard on real hardware. Polled: the main loop drains the event ring.
 //! Supports keyboards on root ports (not yet behind external hubs).
+//! Devices are set up at boot and again whenever they are plugged in; one
+//! that fails to answer during setup is tried again a few times.
 
 use crate::hw::keyboard;
 use crate::hw::pci::Device;
@@ -10,6 +12,7 @@ use crate::mm::regions::alloc_dma32;
 use crate::sys::sync::IrqLock;
 use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 
@@ -19,12 +22,27 @@ const TRB_DATA: u32 = 3;
 const TRB_STATUS: u32 = 4;
 const TRB_LINK: u32 = 6;
 const TRB_ENABLE_SLOT: u32 = 9;
+const TRB_DISABLE_SLOT: u32 = 10;
 const TRB_ADDRESS_DEVICE: u32 = 11;
 const TRB_CONFIGURE_EP: u32 = 12;
 const EV_TRANSFER: u32 = 32;
 const EV_CMD_DONE: u32 = 33;
 
 const RING_TRBS: usize = 256;
+
+/// Setup attempts per plug-in (the first at boot or on the plug event).
+const MAX_TRIES: u8 = 5;
+
+/// What a root port has.
+#[derive(Clone, Copy, Default)]
+struct PortSt {
+    /// the device's slot (0: none set up)
+    slot: u8,
+    /// failed setup attempts since it was plugged in
+    tries: u8,
+    /// when to try again (uptime ms; 0: not waiting)
+    next: u64,
+}
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Default)]
@@ -103,9 +121,16 @@ pub struct Xhci {
     ev_cycle: u32,
     kbds: Vec<Kbd>,
     led_gen: u32,
+    ports: Vec<PortSt>,
+    /// the slot being set up by `attach` (to free it if setup fails)
+    cur_slot: u8,
     pub devices: Vec<String>,
     pub name: String,
 }
+
+/// PORTSC bits that are safe to write back (power, indicator, wake):
+/// never echo the write-1-to-clear bits or PED (writing 1 disables).
+const PORT_KEEP: u32 = (1 << 9) | (3 << 14) | (7 << 25);
 
 unsafe impl Send for Xhci {}
 
@@ -163,6 +188,8 @@ impl Xhci {
             ev_cycle: 1,
             kbds: Vec::new(),
             led_gen: 0,
+            ports: vec![PortSt::default(); (hcs1 >> 24) as usize + 1],
+            cur_slot: 0,
             devices: Vec::new(),
             name: String::from(d.name()),
         };
@@ -211,16 +238,117 @@ impl Xhci {
             return Err("controller did not start".into());
         }
         crate::info!("xhci: {} ports, {} slots, {}-byte contexts, {} scratchpads", x.max_ports, max_slots, if x.ctx64 { 64 } else { 32 }, n_scratch);
-        crate::time::spin_us(50_000); // let ports settle
+        crate::time::spin_us(100_000); // let ports settle (USB debounce time)
         for p in 1..=x.max_ports {
-            let sc = r32(x.portsc(p));
+            let ps = x.portsc(p);
+            let sc = r32(ps);
+            // the connection is known now: forget the change flag
+            w32(ps, (sc & PORT_KEEP) | (1 << 17));
             if sc & 1 != 0 {
-                if let Err(e) = x.attach(p) {
-                    crate::warn!("xhci: port {}: {}", p, e);
-                }
+                x.try_attach(p, false);
             }
         }
         Ok(x)
+    }
+
+    /// Set a device up; on failure free its slot and plan another try.
+    fn try_attach(&mut self, port: u32, reset: bool) -> bool {
+        self.cur_slot = 0;
+        let pi = port as usize;
+        match self.attach(port, reset) {
+            Ok(()) => {
+                self.ports[pi] = PortSt { slot: self.cur_slot, tries: 0, next: 0 };
+                true
+            }
+            Err(e) => {
+                self.free_slot(self.cur_slot);
+                self.cur_slot = 0;
+                let pre = format!("port {}:", port);
+                self.devices.retain(|d| !d.starts_with(&pre));
+                let st = &mut self.ports[pi];
+                st.slot = 0;
+                st.tries += 1;
+                if st.tries < MAX_TRIES {
+                    // 0.5 s, 1 s, 2 s, 4 s
+                    st.next = crate::time::uptime_ms() + (250u64 << st.tries.min(4));
+                    crate::warn!("xhci: port {}: {} (try {} of {}, trying again)", port, e, st.tries, MAX_TRIES);
+                } else {
+                    st.next = 0;
+                    crate::warn!("xhci: port {}: {} (gave up; plug it in again to retry)", port, e);
+                }
+                false
+            }
+        }
+    }
+
+    fn free_slot(&mut self, slot: u8) {
+        if slot == 0 {
+            return;
+        }
+        let _ = self.command(0, 0, (TRB_DISABLE_SLOT << 10) | ((slot as u32) << 24));
+        unsafe { *self.dcbaa.add(slot as usize) = 0 };
+    }
+
+    /// The device on a port went away: forget it.
+    fn detach(&mut self, port: u32) {
+        let pi = port as usize;
+        let slot = self.ports[pi].slot;
+        self.ports[pi] = PortSt::default();
+        let pre = format!("port {}:", port);
+        self.devices.retain(|d| !d.starts_with(&pre));
+        if slot == 0 {
+            return;
+        }
+        for k in self.kbds.iter().filter(|k| k.slot == slot) {
+            if k.mouse.is_some() {
+                crate::hw::mouse::count_sub();
+            } else {
+                // let go of any key it was holding
+                for &u in &k.prev[2..8] {
+                    if u > 3 {
+                        keyboard::set_held(u, false);
+                    }
+                }
+                keyboard::set_hid_modifiers(0);
+            }
+        }
+        self.kbds.retain(|k| k.slot != slot);
+        self.free_slot(slot);
+        crate::info!("xhci: port {}: device unplugged", port);
+    }
+
+    /// Plug and unplug, and the retries of devices that failed setup.
+    fn hotplug(&mut self) {
+        let now = crate::time::uptime_ms();
+        for p in 1..=self.max_ports {
+            let pi = p as usize;
+            let ps = self.portsc(p);
+            let sc = r32(ps);
+            if sc & (1 << 17) != 0 {
+                // connect status changed: ack it, then see what is there
+                w32(ps, (sc & PORT_KEEP) | (1 << 17));
+                if self.ports[pi].slot != 0 || self.ports[pi].tries > 0 {
+                    self.detach(p);
+                }
+                if sc & 1 != 0 {
+                    // give it the debounce time before setting it up
+                    self.ports[pi].next = now + 150;
+                    crate::info!("xhci: port {}: device plugged in", p);
+                }
+                continue;
+            }
+            let st = self.ports[pi];
+            if sc & 1 == 0 {
+                if st.slot != 0 {
+                    self.detach(p);
+                }
+                continue;
+            }
+            if st.slot == 0 && st.next != 0 && now >= st.next {
+                // a fresh plug-in gets a normal setup, a retry a port reset
+                self.try_attach(p, st.tries > 0);
+            }
+        }
     }
 
     /// Take the controller from the BIOS (USB legacy support capability).
@@ -306,18 +434,20 @@ impl Xhci {
         }
     }
 
-    fn attach(&mut self, port: u32) -> Result<(), String> {
+    fn attach(&mut self, port: u32, reset: bool) -> Result<(), String> {
         let ps = self.portsc(port);
         // USB2 ports need an explicit reset; USB3 ports enable themselves
-        if r32(ps) & 2 == 0 {
-            // preserve PP, PIC and wake bits only; never echo RW1C bits or PED
-            const KEEP: u32 = (1 << 9) | (3 << 14) | (7 << 25);
+        // (a retry resets either kind, to start the device over)
+        if reset || r32(ps) & 2 == 0 {
+            const KEEP: u32 = PORT_KEEP;
             w32(ps, (r32(ps) & KEEP) | (1 << 4));
             if !wait(|| r32(ps) & (1 << 21) != 0, 500) {
                 return Err("port reset timed out".into());
             }
-            w32(ps, (r32(ps) & KEEP) | (1 << 21) | (1 << 17)); // ack PRC, CSC
-            crate::time::spin_us(20_000);
+            // ack PRC, WRC and CSC (a reset may flag a connect change)
+            w32(ps, (r32(ps) & KEEP) | (1 << 21) | (1 << 19) | (1 << 17));
+            // reset recovery (USB 2.0 asks for 10 ms; slow keyboards like more)
+            crate::time::spin_us(50_000);
         }
         let sc = r32(ps);
         if sc & 2 == 0 {
@@ -332,6 +462,7 @@ impl Xhci {
 
         let ev = self.command(0, 0, TRB_ENABLE_SLOT << 10)?;
         let slot = (ev.c >> 24) as u8;
+        self.cur_slot = slot;
         let csz = self.csz();
         let out = alloc_dma32(32 * csz as u64, 4096).ok_or("oom")?;
         unsafe { *self.dcbaa.add(slot as usize) = out };
@@ -348,17 +479,19 @@ impl Xhci {
             *(ep.add(2) as *mut u64) = ep0.addr() | 1;
             *ep.add(4) = 8;
         }
-        self.command(input, 0, (TRB_ADDRESS_DEVICE << 10) | ((slot as u32) << 24))?;
+        self.command(input, 0, (TRB_ADDRESS_DEVICE << 10) | ((slot as u32) << 24)).map_err(|e| format!("set address: {}", e))?;
+        // SET_ADDRESS recovery time
+        crate::time::spin_us(10_000);
 
         let buf = alloc_dma32(4096, 4096).ok_or("oom")?;
         // device descriptor
-        self.control(slot, &mut ep0, 0x80, 6, 0x0100, 0, 18, buf)?;
+        self.control(slot, &mut ep0, 0x80, 6, 0x0100, 0, 18, buf).map_err(|e| format!("device descriptor: {}", e))?;
         let dd = unsafe { core::slice::from_raw_parts(buf as *const u8, 18) };
         let (vid, pid) = (u16::from_le_bytes([dd[8], dd[9]]), u16::from_le_bytes([dd[10], dd[11]]));
         // configuration descriptor (header, then full)
-        self.control(slot, &mut ep0, 0x80, 6, 0x0200, 0, 9, buf)?;
+        self.control(slot, &mut ep0, 0x80, 6, 0x0200, 0, 9, buf).map_err(|e| format!("configuration: {}", e))?;
         let total = unsafe { u16::from_le_bytes([*(buf as *const u8).add(2), *(buf as *const u8).add(3)]) }.min(1024);
-        self.control(slot, &mut ep0, 0x80, 6, 0x0200, 0, total, buf)?;
+        self.control(slot, &mut ep0, 0x80, 6, 0x0200, 0, total, buf).map_err(|e| format!("configuration: {}", e))?;
         let cfg = unsafe { core::slice::from_raw_parts(buf as *const u8, total as usize) }.to_vec();
         let cfg_value = cfg[5];
 
@@ -411,7 +544,7 @@ impl Xhci {
         let Some((ifc, ep_addr, mps, interval)) = found else {
             return Ok(()); // not a keyboard; leave it addressed
         };
-        self.control(slot, &mut ep0, 0x00, 9, cfg_value as u16, 0, 0, buf)?; // SET_CONFIGURATION
+        self.control(slot, &mut ep0, 0x00, 9, cfg_value as u16, 0, 0, buf).map_err(|e| format!("set configuration: {}", e))?;
         let mut layout = None;
         if is_mouse {
             // report protocol with the device's own layout (gives the wheel);
@@ -451,7 +584,7 @@ impl Xhci {
             *(ep.add(2) as *mut u64) = ring.addr() | 1;
             *ep.add(4) = (mps as u32) << 16 | 8;
         }
-        self.command(input, 0, (TRB_CONFIGURE_EP << 10) | ((slot as u32) << 24))?;
+        self.command(input, 0, (TRB_CONFIGURE_EP << 10) | ((slot as u32) << 24)).map_err(|e| format!("configure endpoint: {}", e))?;
         let bufs = alloc_dma32(4096, 4096).ok_or("oom")?;
         let xfer = if layout.is_some() { mps.clamp(1, 64) } else { 8 };
         let mut k = Kbd { slot, dci, mouse: layout, mps: xfer, ep0: Some(ep0), iface: ifc, ctl_buf: buf, ring, bufs, prev: [0; 8], held: None, next_repeat: 0 };
@@ -480,7 +613,9 @@ impl Xhci {
         }
         let st = ring.push(0, 0, (TRB_STATUS << 10) | (1 << 5) | (((!input || len == 0) as u32) << 16));
         self.ring_db(slot, 1);
-        self.wait_event(EV_TRANSFER, st, 150).map(|_| ())
+        // a device may take up to 500 ms to answer a standard request
+        let ms = if rt == 0x21 && req == 0x09 { 150 } else { 500 };
+        self.wait_event(EV_TRANSFER, st, ms).map(|_| ())
     }
 
     fn handle_transfer(&mut self, e: Trb) {
@@ -605,6 +740,22 @@ pub fn poll() {
     if let Some(mut g) = XHCI.try_lock() {
         for x in g.iter_mut() {
             x.poll();
+        }
+    }
+}
+
+/// Plug-in, unplug and setup retries: from the main loop only (a setup
+/// can take a while), at most every 250 ms.
+pub fn hotplug() {
+    static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let now = crate::time::uptime_ms();
+    if now < NEXT.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    NEXT.store(now + 250, core::sync::atomic::Ordering::Relaxed);
+    if let Some(mut g) = XHCI.try_lock() {
+        for x in g.iter_mut() {
+            x.hotplug();
         }
     }
 }

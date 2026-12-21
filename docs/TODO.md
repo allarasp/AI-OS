@@ -268,6 +268,12 @@ How it is kept (see CLAUDE.md):
   full screen on the EliteDesk it runs at about 75%: the land march
   (`render::terrain`) is most of the frame and is the next thing to speed
   up.
+- **USB port 7 on the EliteDesk** (2026-12-21): an internal device there
+  never answers GET_DESCRIPTOR (probably the AC 3168's Bluetooth); setup
+  now retries 5 times (~11 s after boot, each try stalls the UI ~0.5 s)
+  and gives up. Find out what it is and skip it, or move USB setup off the
+  UI core. (The same day: the Dell keyboard sometimes misses SET_ADDRESS
+  at boot: retries and hot-plug fixed the dead keyboard/mouse.)
 - **Remote keys**: `tools/aios keys` sends F1-F12 as '\ue011'..'\ue01c'
   (2026-12-20); the arrow codes were garbled before that day (the shell
   passed real characters, which were re-read as Latin-1): fixed in the tool.
